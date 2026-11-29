@@ -304,15 +304,17 @@ async fn updates(app: Arc<App>) {
             note: None,
         });
 
-        match install(
+        // A download on a slow line takes minutes (it has ten of its own):
+        // the heartbeat goes on, or the daemon would restart mid-download
+        // and never finish updating.
+        let installing = install(
             &app.paths.binary,
             &app.paths.state_dir,
             app.build.version,
             &candidate,
             |host| updates.permits_host(&panel_host, host),
-        )
-        .await
-        {
+        );
+        match app.supervisor.during("updates", installing).await {
             Ok(installed) => {
                 *app.pending_update.lock().unwrap() = None;
                 let _ = app.audit.record(daemon_audit::Entry {

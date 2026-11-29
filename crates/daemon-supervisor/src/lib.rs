@@ -52,6 +52,22 @@ impl Supervisor {
         }
     }
 
+    /// Runs one long step of a worker (a download, say) and keeps the
+    /// worker's heartbeat going while it does, so a slow step that is still
+    /// making progress isn't taken for a stall. The step needs a time limit
+    /// of its own: this never ends one.
+    pub async fn during<F: std::future::Future>(&self, worker: &'static str, step: F) -> F::Output {
+        tokio::pin!(step);
+        let mut heartbeat = tokio::time::interval(WORKER_STALL / 4);
+
+        loop {
+            tokio::select! {
+                done = &mut step => return done,
+                _ = heartbeat.tick() => self.tick(worker),
+            }
+        }
+    }
+
     pub fn worker_health(&self) -> BTreeMap<&'static str, WorkerHealth> {
         self.ticks
             .lock()
@@ -193,6 +209,28 @@ mod tests {
             Some(&WorkerHealth::Ok)
         );
         assert_eq!(supervisor.assess(0), Verdict::Fine);
+    }
+
+    #[tokio::test]
+    async fn a_long_step_keeps_its_worker_ticking_and_gives_its_answer() {
+        let supervisor = Supervisor::new();
+        supervisor.ticks.lock().unwrap().insert(
+            "updates",
+            Instant::now() - WORKER_STALL - Duration::from_secs(1),
+        );
+
+        let answer = supervisor
+            .during("updates", async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                7
+            })
+            .await;
+
+        assert_eq!(answer, 7);
+        assert_eq!(
+            supervisor.worker_health().get("updates"),
+            Some(&WorkerHealth::Ok)
+        );
     }
 
     #[test]

@@ -10,6 +10,10 @@ use std::time::Duration;
 pub const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 
 pub const LIVENESS_TIMEOUT: Duration = Duration::from_secs(45);
+/// How long one message may take to write. A connection that has gone dead
+/// without closing accepts nothing: past this the link is dropped and
+/// dialled again, rather than everything that sends waiting behind it.
+pub const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 

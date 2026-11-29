@@ -11,7 +11,9 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::Connector;
 use tracing::{debug, info, warn};
 
-use crate::{tls, CONNECT_TIMEOUT, HANDSHAKE_TIMEOUT, HEARTBEAT_INTERVAL, LIVENESS_TIMEOUT};
+use crate::{
+    tls, CONNECT_TIMEOUT, HANDSHAKE_TIMEOUT, HEARTBEAT_INTERVAL, LIVENESS_TIMEOUT, WRITE_TIMEOUT,
+};
 
 #[derive(Debug, Error)]
 pub enum LinkError {
@@ -167,13 +169,20 @@ impl Link {
                     }
                 };
 
-                if let Err(e) = sink.send(Message::Text(text)).await {
-                    debug!(error = %e, "outbound pump ending");
-                    break;
+                match tokio::time::timeout(WRITE_TIMEOUT, sink.send(Message::Text(text))).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        debug!(error = %e, "outbound pump ending");
+                        break;
+                    }
+                    Err(_) => {
+                        warn!(after = ?WRITE_TIMEOUT, "the panel stopped taking messages; dropping the connection");
+                        break;
+                    }
                 }
             }
 
-            let _ = sink.close().await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), sink.close()).await;
         });
 
         let read_driver = Arc::clone(&driver);
