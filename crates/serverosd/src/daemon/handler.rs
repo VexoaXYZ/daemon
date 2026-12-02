@@ -461,6 +461,17 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
             let result = lifecycle(&managed, Some(action), None)
                 .await
                 .map_err(explain_wings_mount);
+            if let (Ok(_), RunBy::Docker { container }) = (&result, &managed.run_by) {
+                let verb = match action {
+                    ServiceAction::Start => Some("start"),
+                    ServiceAction::Stop => Some("stop"),
+                    ServiceAction::Restart => Some("restart"),
+                    ServiceAction::Reload => None,
+                };
+                if let Some(verb) = verb {
+                    super::service_ops::act_on_copies(&app, &ctx, container, verb).await;
+                }
+            }
             grant.finish(&result.as_ref().map(|_| ()), None);
             result
         }

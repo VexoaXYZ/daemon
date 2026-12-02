@@ -102,6 +102,9 @@ pub async fn remove(
                 Vec::new()
             };
 
+            // A scaled app's copies go with its release's container.
+            let copies = release_copies(app, container).await;
+
             let mut args = vec!["rm", "-f"];
             if delete_data {
                 args.push("-v");
@@ -110,6 +113,17 @@ pub async fn remove(
             docker(&args).await?;
             let _ = registry.remove(&service.key);
             progress.line(format!("removed {container}")).await;
+            if let Some((app_name, commit, copies)) = copies {
+                for copy in &copies {
+                    let _ = docker(&["rm", "-f", copy]).await;
+                    progress.line(format!("removed {copy}, a copy of it")).await;
+                }
+                let _ = daemon_deploy::releases::ReleaseLedger::new(&app.state).set_copies(
+                    &app_name,
+                    &commit,
+                    Vec::new(),
+                );
+            }
 
             let mut deleted = usize::from(delete_data);
             for volume in &app_volumes {
@@ -501,6 +515,51 @@ fn sanitise(service: &str) -> String {
             }
         })
         .collect()
+}
+
+/// The copies of an app's live release, when `container` is that
+/// release's own container: its app, commit and copies' names.
+pub async fn release_copies(app: &App, container: &str) -> Option<(String, String, Vec<String>)> {
+    let format = format!("{{{{index .Config.Labels \"{APP_LABEL}\"}}}}");
+    let service = docker(&["inspect", "--format", &format, container])
+        .await
+        .ok()?
+        .trim()
+        .to_string();
+    if service.is_empty() {
+        return None;
+    }
+    let live = daemon_deploy::releases::ReleaseLedger::new(&app.state).current(&service)?;
+    (live.container == container && !live.copies.is_empty()).then(|| {
+        let copies = live.copies.iter().map(|c| c.container.clone()).collect();
+        (service, live.commit, copies)
+    })
+}
+
+/// Starts, stops or restarts a scaled app's copies with its own container,
+/// so stopping the app takes it offline rather than leaving the proxy
+/// sending its requests to the copies.
+pub async fn act_on_copies(app: &App, ctx: &JobContext, container: &str, verb: &str) {
+    let Some((_, _, copies)) = release_copies(app, container).await else {
+        return;
+    };
+    for copy in copies {
+        match docker(&[verb, &copy]).await {
+            Ok(_) => {
+                ctx.progress
+                    .line(format!("{verb}: {copy}, a copy of it"))
+                    .await
+            }
+            Err(failure) => {
+                ctx.progress
+                    .line(format!(
+                        "couldn't {verb} {copy}, a copy of it: {}",
+                        failure.message
+                    ))
+                    .await
+            }
+        }
+    }
 }
 
 async fn docker(args: &[&str]) -> Result<String, Failure> {
