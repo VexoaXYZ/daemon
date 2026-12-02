@@ -110,6 +110,24 @@ impl<'a> ReleaseLedger<'a> {
             .kv_set(&Self::key(service), &serde_json::to_string(releases)?)
     }
 
+    /// Every app's live release, by app. Other keys under `deploy.` (an
+    /// app's saved domains) don't read as a ledger and are skipped.
+    pub fn live_releases(&self) -> Vec<(String, Release)> {
+        self.state
+            .kv_keys("deploy.")
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|key| {
+                let service = key.strip_prefix("deploy.")?.to_string();
+                let json = self.state.kv_get(&key).ok()??;
+                let all: ServiceReleases = serde_json::from_str(&json).ok()?;
+                let current = all.current.as_ref()?;
+                let live = all.releases.into_iter().find(|r| &r.commit == current)?;
+                Some((service, live))
+            })
+            .collect()
+    }
+
     pub fn current(&self, service: &str) -> Option<Release> {
         let all = self.load(service);
         all.current
@@ -246,6 +264,30 @@ mod tests {
             compose_file: None,
             copies: Vec::new(),
         }
+    }
+
+    #[test]
+    fn every_apps_live_release_is_listed() {
+        let state = State::in_memory().unwrap();
+        let ledger = ReleaseLedger::new(&state);
+        ledger.promote("app", release("a"), 3).unwrap();
+        ledger.promote("app", release("b"), 3).unwrap();
+        ledger.promote("web", release("c"), 3).unwrap();
+        state
+            .kv_set("deploy.app.domains", r#"["a.test","b.test"]"#)
+            .unwrap();
+        state
+            .kv_set("deploy.app.railpack_build", r#""abc""#)
+            .unwrap();
+        let live: Vec<(String, String)> = ledger
+            .live_releases()
+            .into_iter()
+            .map(|(s, r)| (s, r.commit))
+            .collect();
+        assert_eq!(
+            live,
+            vec![("app".to_string(), "b".to_string()), ("web".to_string(), "c".to_string())]
+        );
     }
 
     #[test]
