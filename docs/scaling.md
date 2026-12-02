@@ -139,5 +139,13 @@ state.db). The proxy is changed first and the ledger after; when the
 ledger can't be written, the proxy is pointed back at the copies on record
 and any new ones are removed. Every `scale` job also compares the two, and
 when the proxy sends the app anywhere but the copies on record, it's
-pointed at them again. Copies the ledger doesn't know of, left by a daemon stopped
-partway, are removed the next time the app is scaled.
+pointed at them again. Copies the ledger doesn't know of, left by a daemon
+stopped partway, are removed the next time the app is scaled.
+
+When the daemon starts, it also removes every container that carries an
+app's label and is named as a copy of one of its releases
+(`serveros-<app>-<commit>-c2` and on), when it's neither a copy the ledger
+keeps for the live release nor on a port the proxy sends the app to: left
+by a daemon stopped, or a job cut off, partway through a scale, or by a
+deploy killed before its release was recorded. An app with a job running
+is left alone, and so is a copy whose ports can't be read.
