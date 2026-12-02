@@ -1,0 +1,13 @@
+#!/bin/sh
+# Stands in for systemd, for Caddy only: what the daemon asks systemd about
+# the proxy, answered the way Caddy's unit would.
+unit() { for a in "$@"; do last=$a; done; echo "${last%.service}"; }
+running() { pgrep -x caddy >/dev/null 2>&1; }
+start() { running || caddy start --config /etc/caddy/Caddyfile --adapter caddyfile >>/var/log/caddy.log 2>&1; }
+case "$1" in
+    cat) [ "$(unit "$@")" = caddy ] ;;
+    is-active) [ "$(unit "$@")" = caddy ] && running ;;
+    start|enable|restart) [ "$(unit "$@")" = caddy ] && start ;;
+    reload) [ "$(unit "$@")" = caddy ] && caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile ;;
+    *) exit 0 ;;
+esac
