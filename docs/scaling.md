@@ -55,10 +55,12 @@ published on a 127.0.0.1 port of its own. Copies join the shared network
 under the app's name, so other apps reach all of them by that name.
 
 Before a copy starts, the daemon checks the machine's memory, one app at a
-time, from the check until its copies have started: it keeps a
-tenth of it (256 MB at least) free for everything else, and counts each copy
-as needing its memory limit, or what the running copy uses with a quarter on
-top (64 MB at least). It starts as many as fit, says how many didn't in
+time: it keeps a tenth of it (256 MB at least) free for everything else,
+and counts each copy as needing its memory limit, or what the running copy
+uses with a quarter on top (64 MB at least). The memory for the copies it
+allows is promised to them until they've started or failed, so another
+app's check counts it as taken; that app waits for the check itself only,
+90 seconds at the most, and fails as `busy` after that. It starts as many as fit, says how many didn't in
 `note`, and fails with phase `memory` when none do.
 
 ## Scaling up
