@@ -1847,9 +1847,30 @@ impl Deployer {
             }
         }
 
-        ledger
-            .promote(service, release.clone(), RETAINED_RELEASES)
-            .map_err(|e| Failure::new("record", e.to_string()))?;
+        if let Err(e) = ledger.promote(service, release.clone(), RETAINED_RELEASES) {
+            // The ledger still has the live release: the proxy goes back
+            // to it, and what this started goes.
+            let (_tx, mut never) = never();
+            if current.is_some()
+                && !domains.is_empty()
+                && proxy.backend != daemon_core::config::ProxyBackend::None
+            {
+                let _ = self
+                    .point_proxy_back(service, domains, current.as_ref(), &mut never, progress)
+                    .await;
+            }
+            for copy in &copies {
+                container::remove(&copy.container, progress).await;
+            }
+            let _ = container::stop(
+                &release.container,
+                Duration::from_secs(60),
+                &mut never,
+                progress,
+            )
+            .await;
+            return Err(Failure::new("record", e.to_string()));
+        }
 
         if let Some(prev) = &current {
             progress.phase("drain", Some(95)).await;
