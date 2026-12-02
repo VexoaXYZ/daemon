@@ -110,6 +110,8 @@ const MIN_COPY_MB: u64 = 64;
 pub struct ScaleResult {
     pub service: String,
     pub commit: String,
+    /// The local port of the release's own container.
+    pub port: u16,
     /// How many copies run now, the release's own container included.
     pub replicas: u32,
     /// How many were asked for.
@@ -421,21 +423,56 @@ fn strays(all: &[String], releases: &[String], keep: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// The containers of `all`'s releases other than the live one that are
+/// still running: a release a `keep_previous` deploy left for another
+/// machine's proxy until a `retire` job stops it. Its copies aren't the
+/// ledger's (only the live release's are), but they're still sent
+/// requests, so nothing but `retire` removes them.
+fn held_for_retire(all: &releases::ServiceReleases, running: &[String]) -> Vec<String> {
+    all.releases
+        .iter()
+        .filter(|r| all.current.as_deref() != Some(r.commit.as_str()))
+        .filter(|r| running.contains(&r.container))
+        .map(|r| r.container.clone())
+        .collect()
+}
+
+/// The copies in `names` of one of the `held` releases' containers.
+fn copies_held(names: &[String], held: &[String]) -> Vec<String> {
+    names
+        .iter()
+        .filter(|n| held.iter().any(|h| copy_number(h, n).is_some()))
+        .cloned()
+        .collect()
+}
+
 /// The copies the ledger doesn't know of are removed (within the app's
-/// lock, so never one a deploy is starting).
+/// lock, so never one a deploy is starting), except those of a release
+/// still running until it's retired.
 pub(super) async fn sweep_strays(
     service: &str,
-    releases: &[String],
+    all: &releases::ServiceReleases,
     keep: &[String],
     progress: &Progress,
 ) {
     let label = format!("label={}={service}", container::APP_LABEL);
-    let Ok(names) = docker_text(&["ps", "-a", "--filter", &label, "--format", "{{.Names}}"]).await
+    let Ok(listed) = docker_text(&[
+        "ps",
+        "-a",
+        "--filter",
+        &label,
+        "--format",
+        "{{.Names}}\t{{.State}}",
+    ])
+    .await
     else {
         return;
     };
-    let names: Vec<String> = names.lines().map(|l| l.trim().to_string()).collect();
-    for stray in strays(&names, releases, keep) {
+    let (names, running) = names_and_running(&listed);
+    let releases: Vec<String> = all.releases.iter().map(|r| r.container.clone()).collect();
+    let mut keep = keep.to_vec();
+    keep.extend(copies_held(&names, &held_for_retire(all, &running)));
+    for stray in strays(&names, &releases, &keep) {
         progress
             .line(format!(
                 "removing {stray}, a copy left from before that nothing sends requests to"
@@ -443,6 +480,24 @@ pub(super) async fn sweep_strays(
             .await;
         container::remove(&stray, progress).await;
     }
+}
+
+/// Container names, and those running, from `docker ps` lines of a name, a
+/// tab, then the state.
+fn names_and_running(listed: &str) -> (Vec<String>, Vec<String>) {
+    let mut names = Vec::new();
+    let mut running = Vec::new();
+    for line in listed.lines() {
+        let (name, state) = line.trim().split_once('\t').unwrap_or((line.trim(), ""));
+        if name.is_empty() {
+            continue;
+        }
+        if state == "running" {
+            running.push(name.to_string());
+        }
+        names.push(name.to_string());
+    }
+    (names, running)
 }
 
 /// Whether `name`, by its name alone, is a copy of one of `service`'s
@@ -764,7 +819,7 @@ impl Deployer {
     /// starts. An app a job holds is left alone. Returns what was removed.
     pub async fn reconcile_copies(&self) -> Vec<String> {
         let format = format!(
-            "{{{{.Names}}}}\t{{{{.Label \"{}\"}}}}",
+            "{{{{.Names}}}}\t{{{{.State}}}}\t{{{{.Label \"{}\"}}}}",
             container::APP_LABEL
         );
         let filter = format!("label={}", container::APP_LABEL);
@@ -772,21 +827,31 @@ impl Deployer {
         else {
             return Vec::new();
         };
-        let mut by_app: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        // Every container of each app, by name, then which are running.
+        let mut by_app: BTreeMap<String, (Vec<String>, Vec<String>)> = BTreeMap::new();
         for line in list.lines() {
-            if let Some((name, service)) = line.trim().split_once('\t') {
-                if !service.is_empty() && is_copy_name(service, name) {
-                    by_app
-                        .entry(service.to_string())
-                        .or_default()
-                        .push(name.to_string());
-                }
+            let mut parts = line.trim().splitn(3, '\t');
+            let (Some(name), Some(state), Some(service)) =
+                (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            if service.is_empty() {
+                continue;
+            }
+            let (names, running) = by_app.entry(service.to_string()).or_default();
+            names.push(name.to_string());
+            if state == "running" {
+                running.push(name.to_string());
             }
         }
         let ledger = ReleaseLedger::new(&self.state);
         let sites = self.proxy().our_sites();
         let mut removed = Vec::new();
-        for (service, names) in by_app {
+        for (service, (names, running)) in by_app {
+            if !names.iter().any(|n| is_copy_name(&service, n)) {
+                continue;
+            }
             let lock = std::sync::Arc::clone(
                 APP_LOCKS
                     .lock()
@@ -797,17 +862,25 @@ impl Deployer {
             let Ok(_lock) = lock.try_lock_owned() else {
                 continue;
             };
-            let kept: Vec<String> = ledger
-                .current(&service)
-                .map(|r| r.copies.into_iter().map(|c| c.container).collect())
+            // An app whose ledger can't be read keeps everything: copies
+            // for another machine's proxy have no site here to go by.
+            let Ok(all) = ledger.try_load(&service) else {
+                continue;
+            };
+            let mut kept: Vec<String> = all
+                .current
+                .as_ref()
+                .and_then(|c| all.releases.iter().find(|r| &r.commit == c))
+                .map(|r| r.copies.iter().map(|c| c.container.clone()).collect())
                 .unwrap_or_default();
+            kept.extend(copies_held(&names, &held_for_retire(&all, &running)));
             let routed: Vec<u16> = sites
                 .iter()
                 .find(|(stem, _)| *stem == crate::git::sanitise(&service))
                 .map(|(_, site)| site.ports())
                 .unwrap_or_default();
             let mut containers = Vec::new();
-            for name in names {
+            for name in names.into_iter().filter(|n| is_copy_name(&service, n)) {
                 // A copy whose ports can't be read is kept.
                 let Ok(json) = docker_text(&[
                     "container",
@@ -831,17 +904,20 @@ impl Deployer {
         removed
     }
 
-    /// Runs the app's live release as `replicas` copies.
+    /// Runs the app's live release as `replicas` copies. `elsewhere`: they
+    /// are served by another machine's proxy, so nothing is published
+    /// here, and 0 stops them all.
     pub async fn scale(
         &self,
         ctx: &JobContext,
         service: &str,
         replicas: u32,
         drain: Option<u32>,
+        elsewhere: bool,
     ) -> Result<ScaleResult, Failure> {
         let progress = &ctx.progress;
         let mut cancel = ctx.cancel.clone();
-        if replicas == 0 {
+        if replicas == 0 && !elsewhere {
             return Err(
                 Failure::new("scale", "an app runs as one copy at the least")
                     .with_next_step("Stop the app instead to take it offline."),
@@ -881,7 +957,8 @@ impl Deployer {
                     .with_next_step("Set replicas in the Compose file instead."),
             );
         }
-        if !release.http {
+        // Stopping them all starts nothing, so needs no health check.
+        if !release.http && replicas > 0 {
             return Err(Failure::new(
                 "scale",
                 format!("{service} has no health check, so a copy can't be told to be up before it's sent requests"),
@@ -890,13 +967,20 @@ impl Deployer {
         }
         let proxy = self.proxy();
         // Its domains as the proxy serves them now, read within the app's
-        // lock: the list a deploy saved may not be written yet.
-        let served = proxy
-            .our_sites()
-            .into_iter()
-            .find(|(stem, _)| *stem == crate::git::sanitise(service))
-            .map(|(_, site)| site);
-        if served.is_none() || proxy.backend == daemon_core::config::ProxyBackend::None {
+        // lock: the list a deploy saved may not be written yet. Copies for
+        // another machine's proxy have none here.
+        let served = if elsewhere {
+            None
+        } else {
+            proxy
+                .our_sites()
+                .into_iter()
+                .find(|(stem, _)| *stem == crate::git::sanitise(service))
+                .map(|(_, site)| site)
+        };
+        if !elsewhere
+            && (served.is_none() || proxy.backend == daemon_core::config::ProxyBackend::None)
+        {
             return Err(Failure::new(
                 "scale",
                 format!("{service} isn't served by ServerOS's reverse proxy, which shares requests between copies"),
@@ -907,7 +991,7 @@ impl Deployer {
             Some(site) if site.port == release.port => &site.domains,
             _ => &[],
         };
-        if served.as_ref().is_none_or(|site| site.port != release.port) {
+        if !elsewhere && served.as_ref().is_none_or(|site| site.port != release.port) {
             return Err(Failure::new(
                 "scale",
                 format!("the proxy isn't sending {service}'s domains to its live release"),
@@ -916,6 +1000,9 @@ impl Deployer {
         }
         match container::state(&release.container).await {
             Ok((status, _)) if status == "running" => {}
+            // Stopping them all again after its container stopped but the
+            // ledger wasn't written: what's left is recording it.
+            _ if replicas == 0 => {}
             other => {
                 return Err(Failure::new(
                     "scale",
@@ -959,13 +1046,17 @@ impl Deployer {
                         .join(", ")
                 ))
                 .await;
-            proxy.ensure_installed(&mut cancel, progress).await?;
-            let ports: Vec<u16> = std::iter::once(release.port)
-                .chain(alive.iter().map(|c| c.port))
-                .collect();
-            proxy
-                .publish(service, domains, &ports, None, &mut cancel, progress)
-                .await?;
+            // Copies for another machine's proxy: that machine's panel
+            // takes the address out of its list.
+            if !elsewhere {
+                proxy.ensure_installed(&mut cancel, progress).await?;
+                let ports: Vec<u16> = std::iter::once(release.port)
+                    .chain(alive.iter().map(|c| c.port))
+                    .collect();
+                proxy
+                    .publish(service, domains, &ports, None, &mut cancel, progress)
+                    .await?;
+            }
             ledger
                 .set_copies(service, &release.commit, alive.clone())
                 .map_err(|e| Failure::new("record", e.to_string()))?;
@@ -1000,19 +1091,14 @@ impl Deployer {
         }
         // Only once the proxy sends nothing to them.
         let keep: Vec<String> = release.copies.iter().map(|c| c.container.clone()).collect();
-        let releases: Vec<String> = ledger
-            .load(service)
-            .releases
-            .iter()
-            .map(|r| r.container.clone())
-            .collect();
-        sweep_strays(service, &releases, &keep, progress).await;
+        sweep_strays(service, &ledger.load(service), &keep, progress).await;
 
         let have = release.replicas();
         let short = &release.commit[..7.min(release.commit.len())];
         let mut result = ScaleResult {
             service: service.to_string(),
             commit: release.commit.clone(),
+            port: release.port,
             replicas: have,
             wanted: replicas,
             copies: release.copies.clone(),
@@ -1033,7 +1119,9 @@ impl Deployer {
 
         // A proxy set up by an older daemon may lack what sharing requests
         // needs (Apache's balancer modules): the install check turns it on.
-        proxy.ensure_installed(&mut cancel, progress).await?;
+        if !elsewhere {
+            proxy.ensure_installed(&mut cancel, progress).await?;
+        }
 
         if replicas > have {
             progress.phase("start", Some(20)).await;
@@ -1096,7 +1184,6 @@ impl Deployer {
                 )
                 .await?;
 
-            progress.phase("proxy", Some(80)).await;
             let all: Vec<Copy> = release
                 .copies
                 .iter()
@@ -1106,48 +1193,117 @@ impl Deployer {
             let ports: Vec<u16> = std::iter::once(release.port)
                 .chain(all.iter().map(|c| c.port))
                 .collect();
-            if let Err(failure) = proxy
-                .publish(service, domains, &ports, None, &mut cancel, progress)
-                .await
-            {
-                for copy in &new {
-                    container::remove(&copy.container, progress).await;
+            if !elsewhere {
+                progress.phase("proxy", Some(80)).await;
+                if let Err(failure) = proxy
+                    .publish(service, domains, &ports, None, &mut cancel, progress)
+                    .await
+                {
+                    for copy in &new {
+                        container::remove(&copy.container, progress).await;
+                    }
+                    return Err(failure);
                 }
-                return Err(failure);
             }
             if let Err(e) = ledger.set_copies(service, &release.commit, all.clone()) {
                 // Back as it was: the proxy sends to the copies on record,
-                // and the new ones go.
-                let (_tx, mut never) = super::never();
-                let back = proxy
-                    .publish(
-                        service,
-                        domains,
-                        &release.ports(),
-                        None,
-                        &mut never,
-                        progress,
-                    )
-                    .await;
+                // and the new ones go. Copies for another machine's proxy
+                // weren't offered to it yet, so there's no proxy to move.
+                let back = if elsewhere {
+                    None
+                } else {
+                    let (_tx, mut never) = super::never();
+                    proxy
+                        .publish(
+                            service,
+                            domains,
+                            &release.ports(),
+                            None,
+                            &mut never,
+                            progress,
+                        )
+                        .await
+                        .err()
+                };
                 for copy in &new {
                     container::remove(&copy.container, progress).await;
                 }
-                return Err(record_failure(e, back.err()));
+                return Err(record_failure(e, back));
             }
             result.replicas = 1 + all.len() as u32;
             result.started = new.iter().map(|c| c.container.clone()).collect();
             result.copies = all;
             progress
-                .line(format!(
-                    "{service} runs as {} {} now, and the proxy shares requests between them",
-                    result.replicas,
-                    copies_word(result.replicas)
-                ))
+                .line(if elsewhere {
+                    format!(
+                        "{service} runs as {} {} here now, for another machine's proxy to share requests with",
+                        result.replicas,
+                        copies_word(result.replicas)
+                    )
+                } else {
+                    format!(
+                        "{service} runs as {} {} now, and the proxy shares requests between them",
+                        result.replicas,
+                        copies_word(result.replicas)
+                    )
+                })
                 .await;
             return Ok(result);
         }
 
-        progress.phase("proxy", Some(30)).await;
+        let drain = drain_time(drain);
+        if replicas == 0 {
+            // Another machine's proxy has stopped sending here: all of it
+            // goes, its own container kept stopped like any old release.
+            progress
+                .line(format!(
+                    "stopping all {have} {} of {service} here",
+                    copies_word(have)
+                ))
+                .await;
+            ledger
+                .set_copies(service, &release.commit, Vec::new())
+                .map_err(|e| Failure::new("record", e.to_string()))?;
+            let (_tx, mut never) = super::never();
+            // Its own container gets the same time to finish as its copies.
+            if release.copies.is_empty() {
+                progress
+                    .line(format!(
+                        "giving {} {} seconds to finish its requests before it stops",
+                        release.container,
+                        drain.as_secs()
+                    ))
+                    .await;
+                tokio::time::sleep(drain).await;
+            }
+            result.stopped = self
+                .drain_copies(&release.copies, drain, &mut never, progress)
+                .await;
+            if let Err(e) = container::stop(
+                &release.container,
+                Duration::from_secs(90),
+                &mut never,
+                progress,
+            )
+            .await
+            {
+                if !stopped_or_gone(container::state(&release.container).await) {
+                    return Err(Failure::new(
+                        "scale",
+                        format!("{} didn't stop: {}", release.container, e.message),
+                    )
+                    .with_next_step("Scale it to 0 again."));
+                }
+            }
+            result.stopped.push(release.container.clone());
+            ledger
+                .retire(service, &release.commit)
+                .map_err(|e| Failure::new("record", e.to_string()))?;
+            result.replicas = 0;
+            result.copies = Vec::new();
+            return Ok(result);
+        }
+
         let drop = (have - replicas) as usize;
         let keep_count = release.copies.len() - drop;
         let (kept, leaving) = release.copies.split_at(keep_count);
@@ -1164,28 +1320,35 @@ impl Deployer {
         let ports: Vec<u16> = std::iter::once(release.port)
             .chain(kept.iter().map(|c| c.port))
             .collect();
-        proxy
-            .publish(service, domains, &ports, None, &mut cancel, progress)
-            .await?;
+        if !elsewhere {
+            progress.phase("proxy", Some(30)).await;
+            proxy
+                .publish(service, domains, &ports, None, &mut cancel, progress)
+                .await?;
+        }
         if let Err(e) = ledger.set_copies(service, &release.commit, kept.to_vec()) {
             // Back as it was: the copies still run, and the proxy sends to
-            // them again.
-            let (_tx, mut never) = super::never();
-            let back = proxy
-                .publish(
-                    service,
-                    domains,
-                    &release.ports(),
-                    None,
-                    &mut never,
-                    progress,
-                )
-                .await;
-            return Err(record_failure(e, back.err()));
+            // them again. Another machine's proxy was never moved here.
+            let back = if elsewhere {
+                None
+            } else {
+                let (_tx, mut never) = super::never();
+                proxy
+                    .publish(
+                        service,
+                        domains,
+                        &release.ports(),
+                        None,
+                        &mut never,
+                        progress,
+                    )
+                    .await
+                    .err()
+            };
+            return Err(record_failure(e, back));
         }
 
         progress.phase("drain", Some(60)).await;
-        let drain = drain_time(drain);
         let (_tx, mut never) = super::never();
         result.stopped = self
             .drain_copies(leaving, drain, &mut never, progress)
@@ -1199,6 +1362,172 @@ impl Deployer {
             ))
             .await;
         Ok(result)
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RetireResult {
+    pub service: String,
+    /// Old releases' own containers, stopped and kept for a rollback.
+    pub stopped: Vec<String>,
+    /// Old releases' copies, removed.
+    pub removed: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UpstreamsResult {
+    pub service: String,
+    pub remote: Vec<String>,
+}
+
+impl Deployer {
+    /// Stops what of the app isn't its live release: after a
+    /// `keep_previous` deploy, once another machine's proxy has moved to
+    /// the new release. Old releases' own containers are stopped and kept
+    /// for a rollback; copies of them are removed.
+    pub async fn retire(&self, ctx: &JobContext, service: &str) -> Result<RetireResult, Failure> {
+        let progress = &ctx.progress;
+        let mut cancel = ctx.cancel.clone();
+        let until = std::time::Instant::now() + super::deploy_budget(ctx.timeout);
+        let _lock = super::lock_app(service, until, &mut cancel, progress).await?;
+        let ledger = ReleaseLedger::new(&self.state);
+        // Unreadable, every container could look old: nothing is stopped.
+        let all = ledger.try_load(service).map_err(|e| {
+            Failure::new("retire", format!("couldn't read {service}'s releases: {e}"))
+        })?;
+        let live: Vec<String> = all
+            .current
+            .as_ref()
+            .and_then(|c| all.releases.iter().find(|r| &r.commit == c))
+            .map(|r| {
+                std::iter::once(r.container.clone())
+                    .chain(r.copies.iter().map(|c| c.container.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let label = format!("label={}={service}", container::APP_LABEL);
+        // Stopped ones too: a copy stopped by a retire cut off before it
+        // was removed.
+        let listed = docker_text(&[
+            "ps",
+            "-a",
+            "--filter",
+            &label,
+            "--format",
+            "{{.Names}} {{.State}}",
+        ])
+        .await
+        .map_err(|e| {
+            Failure::new(
+                "retire",
+                format!("couldn't list {service}'s containers: {e}"),
+            )
+        })?;
+        let mut result = RetireResult {
+            service: service.to_string(),
+            stopped: Vec::new(),
+            removed: Vec::new(),
+        };
+        let mut still_running = Vec::new();
+        let (_tx, mut never) = super::never();
+        for (name, state) in listed.lines().filter_map(|l| l.trim().split_once(' ')) {
+            if live.iter().any(|l| l == name) {
+                continue;
+            }
+            let copy = all
+                .releases
+                .iter()
+                .any(|r| copy_number(&r.container, name).is_some())
+                || name
+                    .rsplit_once("-c")
+                    .is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+            let running = matches!(state, "running" | "restarting" | "paused");
+            // Old releases already stopped stay as they are, for a rollback.
+            if !running && !copy {
+                continue;
+            }
+            if running {
+                if let Err(e) =
+                    container::stop(name, Duration::from_secs(90), &mut never, progress).await
+                {
+                    progress
+                        .line(format!("{name} did not stop cleanly: {}", e.message))
+                        .await;
+                }
+            }
+            if copy {
+                container::remove(name, progress).await;
+                result.removed.push(name.to_string());
+            } else if stopped_or_gone(container::state(name).await) {
+                result.stopped.push(name.to_string());
+            } else {
+                still_running.push(name.to_string());
+            }
+        }
+        if !still_running.is_empty() {
+            return Err(Failure::new(
+                "retire",
+                format!("{} didn't stop", still_running.join(", ")),
+            )
+            .with_next_step("Retire it again."));
+        }
+        progress
+            .line(format!(
+                "stopped {} old release(s) of {service} and removed {} old copies",
+                result.stopped.len(),
+                result.removed.len()
+            ))
+            .await;
+        Ok(result)
+    }
+
+    /// Sends the app's site here to its copies on other machines too.
+    pub async fn upstreams(
+        &self,
+        ctx: &JobContext,
+        service: &str,
+        remote: &[String],
+    ) -> Result<UpstreamsResult, Failure> {
+        let progress = &ctx.progress;
+        let mut cancel = ctx.cancel.clone();
+        let until = std::time::Instant::now() + super::deploy_budget(ctx.timeout);
+        let _lock = super::lock_app(service, until, &mut cancel, progress).await?;
+        let proxy = self.proxy();
+        if proxy.backend == daemon_core::config::ProxyBackend::None {
+            return Err(Failure::new(
+                "upstreams",
+                "this machine uses an external proxy, so ServerOS can't share its requests with other machines",
+            ));
+        }
+        if !remote.is_empty() {
+            proxy.ensure_installed(&mut cancel, progress).await?;
+        }
+        progress
+            .line(if remote.is_empty() {
+                format!("{service}'s site sends nothing to other machines now")
+            } else {
+                format!(
+                    "{service}'s site also sends requests to {} on other machines",
+                    remote.join(", ")
+                )
+            })
+            .await;
+        proxy
+            .set_remote(service, remote, &mut cancel, progress)
+            .await?;
+        Ok(UpstreamsResult {
+            service: service.to_string(),
+            remote: remote.to_vec(),
+        })
+    }
+}
+
+/// Whether a container is confirmed stopped, or no longer there, from
+/// `container::state`.
+fn stopped_or_gone(state: Result<(String, u64), String>) -> bool {
+    match state {
+        Ok((status, _)) => !matches!(status.as_str(), "running" | "restarting" | "paused"),
+        Err(e) => e.contains("No such container"),
     }
 }
 
@@ -1514,6 +1843,59 @@ mod tests {
         );
         assert_eq!(running.network, None);
         assert!(running.limits.is_empty());
+    }
+
+    #[test]
+    fn a_container_counts_as_stopped_only_when_docker_says_so() {
+        assert!(stopped_or_gone(Ok(("exited".into(), 0))));
+        assert!(stopped_or_gone(Err(
+            "Error response from daemon: No such container: shop-abc".into()
+        )));
+        assert!(!stopped_or_gone(Ok(("running".into(), 0))));
+        assert!(!stopped_or_gone(Ok(("restarting".into(), 3))));
+        assert!(!stopped_or_gone(Err(
+            "Cannot connect to the Docker daemon".into()
+        )));
+    }
+
+    #[test]
+    fn copies_of_a_release_waiting_to_be_retired_are_kept() {
+        let release = |commit: &str| Release {
+            commit: commit.into(),
+            image: "x".into(),
+            container: format!("serveros-shop-{commit}"),
+            port: 21000,
+            deployed_at: 0,
+            status: "standby".into(),
+            http: true,
+            compose: false,
+            health: None,
+            container_port: None,
+            network: None,
+            compose_file: None,
+            copies: Vec::new(),
+        };
+        let all = releases::ServiceReleases {
+            current: Some("bbbbbbbbbbbb".into()),
+            releases: vec![
+                release("aaaaaaaaaaaa"),
+                release("cccccccccccc"),
+                release("bbbbbbbbbbbb"),
+            ],
+        };
+        let (names, running) = names_and_running(
+            "serveros-shop-aaaaaaaaaaaa\trunning\nserveros-shop-aaaaaaaaaaaa-c2\trunning\nserveros-shop-bbbbbbbbbbbb\trunning\nserveros-shop-bbbbbbbbbbbb-c2\trunning\nserveros-shop-cccccccccccc\texited\nserveros-shop-cccccccccccc-c2\trunning\nserveros-shop-dddddddddddd-c2\trunning\n",
+        );
+        assert_eq!(names.len(), 7);
+        assert_eq!(running.len(), 6);
+        // The live release isn't held, nor one already stopped, nor one
+        // the ledger doesn't know.
+        let held = held_for_retire(&all, &running);
+        assert_eq!(held, vec!["serveros-shop-aaaaaaaaaaaa".to_string()]);
+        assert_eq!(
+            copies_held(&names, &held),
+            vec!["serveros-shop-aaaaaaaaaaaa-c2".to_string()]
+        );
     }
 
     #[test]
