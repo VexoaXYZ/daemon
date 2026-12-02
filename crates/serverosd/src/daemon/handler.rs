@@ -1151,16 +1151,9 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
             let grant = authorize(Operation::Deploy(DeployOp::Scale {
                 service: service.clone(),
             }))?;
-            let domains: Vec<String> = app
-                .state
-                .kv_get(&format!("deploy.{service}.domains"))
-                .ok()
-                .flatten()
-                .and_then(|j| serde_json::from_str(&j).ok())
-                .unwrap_or_default();
             let result = app
                 .deployer
-                .scale(&ctx, &service, replicas, drain_secs, &domains)
+                .scale(&ctx, &service, replicas, drain_secs)
                 .await;
             grant.finish(
                 &result.as_ref().map(|_| ()),

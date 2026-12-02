@@ -639,7 +639,6 @@ impl Deployer {
         service: &str,
         replicas: u32,
         drain: Option<u32>,
-        domains: &[String],
     ) -> Result<ScaleResult, Failure> {
         let progress = &ctx.progress;
         let mut cancel = ctx.cancel.clone();
@@ -699,20 +698,20 @@ impl Deployer {
             .with_next_step("Give the app a health check and deploy it, then scale it."));
         }
         let proxy = self.proxy();
-        if domains.is_empty() || proxy.backend == daemon_core::config::ProxyBackend::None {
+        // Its domains as the proxy serves them now, read within the app's
+        // lock: the list a deploy saved may not be written yet.
+        let served = proxy
+            .our_sites()
+            .into_iter()
+            .find(|(stem, _)| *stem == crate::git::sanitise(service))
+            .map(|(_, site)| site);
+        if served.is_none() || proxy.backend == daemon_core::config::ProxyBackend::None {
             return Err(Failure::new(
                 "scale",
                 format!("{service} isn't served by ServerOS's reverse proxy, which shares requests between copies"),
             )
             .with_next_step("Give the app a domain served by Caddy, nginx, Apache or Traefik, then scale it."));
         }
-        let served = proxy
-            .our_sites()
-            .into_iter()
-            .find(|(stem, _)| *stem == crate::git::sanitise(service))
-            .map(|(_, site)| site);
-        // Its domains as the proxy serves them now: the list a deploy saved
-        // may not be written yet.
         let domains: &[String] = match &served {
             Some(site) if site.port == release.port => &site.domains,
             _ => &[],
