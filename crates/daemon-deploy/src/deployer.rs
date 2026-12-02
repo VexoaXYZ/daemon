@@ -457,6 +457,22 @@ impl Deployer {
         let ledger = ReleaseLedger::new(&self.state);
         let previous = ledger.current(&service);
         let slot = slot_for(&service, &commit, previous.as_ref());
+        // A release a `keep_previous` deploy left running may still be sent
+        // requests by another machine's proxy until it's retired, so its
+        // container isn't replaced before then.
+        if spec.keep_previous
+            && previous.as_ref().is_none_or(|p| p.container != slot.name)
+            && matches!(container::state(&slot.name).await, Ok((status, _)) if status == "running")
+        {
+            return Err(Failure::new(
+                "deploy",
+                format!(
+                    "{} still runs until it's retired, so it wasn't replaced",
+                    slot.name
+                ),
+            )
+            .with_next_step("Retire the release before, then deploy again."));
+        }
         // The live commit deployed again runs beside it: that release is
         // still serving if this one fails, so it isn't marked failed.
         let live_again =
@@ -1246,8 +1262,10 @@ impl Deployer {
         let mut copies: Vec<Copy> = Vec::new();
         let mut replicas_note = None;
         if replicas > 1 {
-            let proxied = !spec.domains.is_empty()
-                && self.proxy().backend != daemon_core::config::ProxyBackend::None;
+            // Copies for another machine's proxy need none here.
+            let proxied = spec.elsewhere
+                || (!spec.domains.is_empty()
+                    && self.proxy().backend != daemon_core::config::ProxyBackend::None);
             let why_not = if spec.health.is_none() {
                 Some("it has no health check")
             } else if !proxied {
@@ -1439,7 +1457,13 @@ impl Deployer {
             }
         }
 
-        if !detached {
+        if spec.keep_previous {
+            if previous.is_some() {
+                progress
+                    .line("the release before keeps running until it's retired: another machine's proxy still sends to it")
+                    .await;
+            }
+        } else if !detached {
             if let Some(prev) = to_drain(previous, &name) {
                 progress.phase("drain", Some(95)).await;
                 tokio::time::sleep(Duration::from_secs(5)).await;
