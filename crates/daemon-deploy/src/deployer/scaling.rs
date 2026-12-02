@@ -678,7 +678,7 @@ impl Deployer {
         };
 
         let ledger = ReleaseLedger::new(&self.state);
-        let release = ledger.current(service).ok_or_else(|| {
+        let mut release = ledger.current(service).ok_or_else(|| {
             Failure::new("scale", format!("{service} has no live release to scale"))
                 .with_next_step("Deploy it first.")
         })?;
@@ -741,6 +741,43 @@ impl Deployer {
                 )
                 .with_next_step("Start the app or deploy it again, then scale it."));
             }
+        }
+
+        // A copy that died (it crashed, or Docker or the machine restarted
+        // without it) still counts as a copy in the ledger. Take it out of
+        // the proxy and forget it, so the steps below start a new one.
+        let mut alive = Vec::new();
+        let mut dead = Vec::new();
+        for copy in &release.copies {
+            match container::state(&copy.container).await {
+                Ok((status, _)) if status == "running" => alive.push(copy.clone()),
+                _ => dead.push(copy.clone()),
+            }
+        }
+        if !dead.is_empty() {
+            progress
+                .line(format!(
+                    "{} of {service} isn't running: taking it out of the proxy so it can be replaced",
+                    dead.iter()
+                        .map(|c| c.container.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ))
+                .await;
+            proxy.ensure_installed(&mut cancel, progress).await?;
+            let ports: Vec<u16> = std::iter::once(release.port)
+                .chain(alive.iter().map(|c| c.port))
+                .collect();
+            proxy
+                .publish(service, domains, &ports, None, &mut cancel, progress)
+                .await?;
+            ledger
+                .set_copies(service, &release.commit, alive.clone())
+                .map_err(|e| Failure::new("record", e.to_string()))?;
+            for copy in &dead {
+                container::remove(&copy.container, progress).await;
+            }
+            release.copies = alive;
         }
 
         let have = release.replicas();

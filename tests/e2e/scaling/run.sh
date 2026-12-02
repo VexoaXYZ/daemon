@@ -232,6 +232,21 @@ wait $DEPLOYING
 check "the deploy went on" succeeded "$(cat "$answer_file")"
 check "with the app's 2 copies" field_is "$(cat "$answer_file")" .result.replicas 2
 
+scenario 6b "a copy that died is replaced by scaling to the same count"
+dead=$(msh "docker ps --filter label=com.serveros.app=web --format '{{.Names}}' | grep -- '-c[0-9]*\$' | head -1")
+m docker rm -f "$dead" >/dev/null
+check "the copy is gone" copies_are web 0
+start_load repair
+answer=$(job "$(scale_json web 2)")
+check "it scales" succeeded "$answer"
+check "saying the dead copy is taken out of the proxy" log_has "$answer" "isn't running: taking it out of the proxy"
+check "starting 1 in its place" field_is "$answer" '.result.started | length' 1
+check "to 2 copies" field_is "$answer" .result.replicas 2
+check "1 copy runs beside the release" copies_are web 1
+sleep 3
+stop_load repair
+check "requests reached both copies" answered_by_at_least repair 2
+
 scenario 7 "apps that aren't safe to copy are refused"
 answer=$(job "$(deploy_json data "$ONE" '{"volumes":[{"name":"files","path":"/files"}],"domains":["data.test"]}')")
 check "an app with a volume deploys" succeeded "$answer"
