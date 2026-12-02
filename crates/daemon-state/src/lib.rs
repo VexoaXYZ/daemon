@@ -132,7 +132,8 @@ impl State {
     /// The keys that start with `prefix`, in order.
     pub fn kv_keys(&self, prefix: &str) -> Result<Vec<String>> {
         self.with(|c| {
-            let mut stmt = c.prepare("SELECT key FROM kv WHERE substr(key, 1, ?2) = ?1 ORDER BY key")?;
+            let mut stmt =
+                c.prepare("SELECT key FROM kv WHERE substr(key, 1, ?2) = ?1 ORDER BY key")?;
             let keys = stmt
                 .query_map(params![prefix, prefix.chars().count() as i64], |r| r.get(0))?
                 .collect::<std::result::Result<Vec<String>, _>>()?;
