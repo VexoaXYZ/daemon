@@ -1263,21 +1263,19 @@ impl Deployer {
                 }
                 None => {
                     progress.phase("copies", Some(74)).await;
-                    let mut count = replicas - 1;
+                    let count = replicas - 1;
                     // The live release's copies run until the new ones are
-                    // serving: room is counted with them still there.
+                    // serving: room is counted with them still there. A
+                    // deploy never runs fewer copies than asked for, so one
+                    // without room for all of them fails and the live
+                    // release keeps serving.
                     let sized_by = previous
                         .filter(|p| !p.is_compose())
                         .map(|p| p.container.clone())
                         .unwrap_or_else(|| name.clone());
                     let _admit = scaling::ADMIT.lock().await;
                     if let Some(room) = scaling::room(&sized_by, limits.as_ref()).await {
-                        if room.fits() < count {
-                            let note = scaling::memory_note(service, count, room);
-                            progress.line(note.clone()).await;
-                            replicas_note = Some(note);
-                            count = room.fits();
-                        }
+                        scaling::room_for_all(service, count, room)?;
                     }
                     let plan = scaling::CopyPlan {
                         service,
@@ -1781,10 +1779,7 @@ impl Deployer {
                 )
                 .await
             {
-                Ok((new, note)) => {
-                    copies = new;
-                    replicas_note = note;
-                }
+                Ok(new) => copies = new,
                 Err(failure) if failure.phase == "scale" => {
                     // Not safe to copy (it keeps data on the machine): it
                     // runs once, as it did when it was live before.

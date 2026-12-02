@@ -581,7 +581,7 @@ impl Deployer {
 
     /// Starts copies of a release that's running on its own (just rolled
     /// back to) until it runs `total`, reading how to start them from its
-    /// container.
+    /// container. Fails when the machine hasn't room for all of them.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn copies_of_running(
         &self,
@@ -592,22 +592,16 @@ impl Deployer {
         started: &std::sync::Mutex<Vec<String>>,
         cancel: &mut watch::Receiver<bool>,
         progress: &Progress,
-    ) -> Result<(Vec<Copy>, Option<String>), Failure> {
+    ) -> Result<Vec<Copy>, Failure> {
         let wanted = total.saturating_sub(release.replicas());
         if wanted == 0 {
-            return Ok((Vec::new(), None));
+            return Ok(Vec::new());
         }
         let (running, env, env_file) = self.plan_from_running(service, release).await?;
         let limits = (!running.limits.is_empty()).then_some(&running.limits);
         let _admit = ADMIT.lock().await;
-        let (count, note) = match room(&release.container, limits).await {
-            Some(room) if room.fits() < wanted => {
-                (room.fits(), Some(memory_note(service, wanted, room)))
-            }
-            _ => (wanted, None),
-        };
-        if let Some(note) = &note {
-            progress.line(note.clone()).await;
+        if let Some(room) = room(&release.container, limits).await {
+            room_for_all(service, wanted, room)?;
         }
         let container_port = release.container_port.unwrap_or(80);
         let health = release.health.clone().unwrap_or_else(health::default_check);
@@ -629,13 +623,13 @@ impl Deployer {
                 &release.container,
                 release.port,
                 &release.copies,
-                count,
+                wanted,
                 started,
                 cancel,
                 progress,
             )
             .await?;
-        Ok((copies, note))
+        Ok(copies)
     }
 
     /// Runs the app's live release as `replicas` copies.
@@ -955,6 +949,25 @@ fn copies_word(n: u32) -> &'static str {
     }
 }
 
+/// A deploy or rollback starts the new release's copies beside the live
+/// release's, and never runs fewer than it was asked for: without room for
+/// all of them it fails, before anything is moved.
+pub(super) fn room_for_all(service: &str, wanted: u32, room: Room) -> Result<(), Failure> {
+    if room.fits() >= wanted {
+        return Ok(());
+    }
+    Err(Failure::new(
+        "memory",
+        format!(
+            "{}, and the new release's copies start beside the live ones, so the live release was left serving",
+            memory_note(service, wanted, room)
+        ),
+    )
+    .with_next_step(
+        "Scale the app down, or free some memory on the machine, then deploy again.",
+    ))
+}
+
 pub(super) fn memory_note(service: &str, wanted: u32, room: Room) -> String {
     let fits = room.fits();
     let what = match fits {
@@ -1027,6 +1040,20 @@ mod tests {
         assert_eq!(full.fits(), 0);
         assert!(memory_note("shop", 4, room).contains("only 3 fit"));
         assert!(memory_note("shop", 1, full).contains("none fit"));
+    }
+
+    #[test]
+    fn a_deploy_without_room_for_every_copy_fails_rather_than_run_fewer() {
+        let room = Room {
+            available_mb: 1000,
+            reserve_mb: 256,
+            per_copy_mb: 200,
+        };
+        assert!(room_for_all("shop", 3, room).is_ok());
+        let failure = room_for_all("shop", 4, room).unwrap_err();
+        assert_eq!(failure.phase, "memory");
+        assert!(failure.message.contains("only 3 fit"), "{}", failure.message);
+        assert!(failure.message.contains("left serving"), "{}", failure.message);
     }
 
     #[test]

@@ -112,13 +112,18 @@ all keep them. A site with one copy is written as it always was.
 
 A deploy runs the new release as `replicas` copies when the job says, else
 as many as the live release runs, so leaving `replicas` out never asks for
-fewer. Copies are started beside the live release's, so when the machine
-hasn't the memory for all of them it runs as many as fit, and
-`replicas_note` says how many didn't; a rollback does the same. The copies are started and checked after the release's own
-container, the proxy moves to all of them at once, and the old release's
-copies are stopped and removed after the usual drain; only its own
-container is kept, stopped, for a rollback. An app that can't run copies (no
-health check, no proxy, volumes) runs once, and `replicas_note` says why.
+fewer. Copies are started beside the live release's, so the machine needs
+the memory for both sets at once. A deploy never runs fewer copies than it
+was asked for: when they don't all fit it fails with phase `memory` before
+the proxy moves, the new release is removed, and the live release keeps
+serving with all its copies. Scale the app down first, or free memory, and
+deploy again. A rollback does the same.
+
+The copies are started and checked after the release's own container, the
+proxy moves to all of them at once, and the old release's copies are
+stopped and removed after the usual drain; only its own container is kept,
+stopped, for a rollback. An app that can't run copies (no health check, no
+proxy, volumes) runs once, and `replicas_note` says why.
 
 A rollback starts the release, then as many copies as the live release ran,
 from the release's container, before the proxy moves. The result has
