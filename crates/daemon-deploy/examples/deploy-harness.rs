@@ -51,13 +51,22 @@ impl Handler for DeployHandler {
                     }
                     result.map(|r| value(serde_json::to_value(r)))
                 }
+                Job::Upstreams { service, remote } => deployer
+                    .upstreams(&ctx, &service, &remote)
+                    .await
+                    .map(|r| value(serde_json::to_value(r))),
+                Job::Retire { service } => deployer
+                    .retire(&ctx, &service)
+                    .await
+                    .map(|r| value(serde_json::to_value(r))),
                 Job::Scale {
                     service,
                     replicas,
                     drain_secs,
+                    elsewhere,
                 } => {
                     deployer
-                        .scale(&ctx, &service, replicas, drain_secs)
+                        .scale(&ctx, &service, replicas, drain_secs, elsewhere)
                         .await
                         .map(|r| value(serde_json::to_value(r)))
                 }

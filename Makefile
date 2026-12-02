@@ -34,7 +34,7 @@ endif
 
 TARGETS := x86_64-unknown-linux-musl aarch64-unknown-linux-musl
 
-.PHONY: build test check clippy fmt release gateway linux-check messy-check e2e-networks e2e-deploys e2e-scaling clean
+.PHONY: build test check clippy fmt release gateway linux-check messy-check e2e-networks e2e-deploys e2e-scaling e2e-multi proxy-configs clean
 
 build:
 	cargo build --workspace
@@ -96,6 +96,19 @@ e2e-deploys:
 ## one that fails fails the test.
 e2e-scaling:
 	tests/e2e/scaling/run.sh
+
+## A scaled app's site, in every mode, loaded in real nginx, Apache, Caddy
+## and Traefik in Docker: each proxy's own check, then requests that must
+## reach every copy.
+proxy-configs:
+	tests/e2e/proxy-configs/run.sh
+
+## Copies on other machines end to end: three machines joined over real
+## WireGuard, one serving the domain with Caddy and two running copies for
+## it, under steady load while copies are added, taken away, moved to a new
+## version and one machine is switched off. One failed request fails it.
+e2e-multi:
+	tests/e2e/multi/run.sh
 
 clean:
 	cargo clean

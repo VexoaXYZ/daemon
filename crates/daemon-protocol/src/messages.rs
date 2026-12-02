@@ -846,6 +846,24 @@ pub enum Job {
         /// was doing before it's stopped. Missing means 10.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         drain_secs: Option<u32>,
+        /// The app's copies here are served by another machine's proxy
+        /// (see `DeploySpec::elsewhere`): nothing here is published, the
+        /// panel has taken copies out of that proxy before it scales down,
+        /// and 0 stops them all.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        elsewhere: bool,
+    },
+    /// Sends the app's site here to its copies on other machines too, as
+    /// `address:port` on a project network, keeping everything else about
+    /// the site. Replaces the list; empty takes them all out.
+    Upstreams {
+        service: String,
+        remote: Vec<String>,
+    },
+    /// Stops the app's containers that aren't its live release's: the
+    /// release a `keep_previous` deploy left running, and copies of it.
+    Retire {
+        service: String,
     },
     Rollback {
         service: String,
@@ -1373,6 +1391,16 @@ pub struct DeploySpec {
     /// scaled), so a deploy never scales an app down by leaving it out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replicas: Option<u32>,
+    /// The release is copies for another machine's proxy, which reaches
+    /// them over a project network: they run without domains or a proxy
+    /// here.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub elsewhere: bool,
+    /// The release that was live keeps running, with its copies, until a
+    /// `retire` job: another machine's proxy still sends to it until it's
+    /// moved to the new one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_previous: bool,
 }
 
 /// How an app's image is made.

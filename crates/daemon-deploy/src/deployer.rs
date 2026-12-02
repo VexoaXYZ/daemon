@@ -457,6 +457,22 @@ impl Deployer {
         let ledger = ReleaseLedger::new(&self.state);
         let previous = ledger.current(&service);
         let slot = slot_for(&service, &commit, previous.as_ref());
+        // A release a `keep_previous` deploy left running may still be sent
+        // requests by another machine's proxy until it's retired, so its
+        // container isn't replaced before then.
+        if spec.keep_previous
+            && previous.as_ref().is_none_or(|p| p.container != slot.name)
+            && matches!(container::state(&slot.name).await, Ok((status, _)) if status == "running")
+        {
+            return Err(Failure::new(
+                "deploy",
+                format!(
+                    "{} still runs until it's retired, so it wasn't replaced",
+                    slot.name
+                ),
+            )
+            .with_next_step("Retire the release before, then deploy again."));
+        }
         // The live commit deployed again runs beside it: that release is
         // still serving if this one fails, so it isn't marked failed.
         let live_again =
@@ -1243,8 +1259,10 @@ impl Deployer {
         let mut copies: Vec<Copy> = Vec::new();
         let mut replicas_note = None;
         if replicas > 1 {
-            let proxied = !spec.domains.is_empty()
-                && self.proxy().backend != daemon_core::config::ProxyBackend::None;
+            // Copies for another machine's proxy need none here.
+            let proxied = spec.elsewhere
+                || (!spec.domains.is_empty()
+                    && self.proxy().backend != daemon_core::config::ProxyBackend::None);
             let why_not = if spec.health.is_none() {
                 Some("it has no health check")
             } else if !proxied {
@@ -1262,22 +1280,21 @@ impl Deployer {
                 }
                 None => {
                     progress.phase("copies", Some(74)).await;
-                    let mut count = replicas - 1;
+                    let count = replicas - 1;
                     // The live release's copies run until the new ones are
-                    // serving: room is counted with them still there.
+                    // serving: room is counted with them still there. A
+                    // deploy never runs fewer copies than asked for, so one
+                    // without room for all of them fails and the live
+                    // release keeps serving.
                     let sized_by = previous
                         .filter(|p| !p.is_compose())
                         .map(|p| p.container.clone())
                         .unwrap_or_else(|| name.clone());
-                    let _admit = scaling::ADMIT.lock().await;
-                    if let Some(room) = scaling::room(&sized_by, limits.as_ref()).await {
-                        if room.fits() < count {
-                            let note = scaling::memory_note(service, count, room);
-                            progress.line(note.clone()).await;
-                            replicas_note = Some(note);
-                            count = room.fits();
-                        }
+                    let admission = scaling::admit(service, &sized_by, limits.as_ref()).await?;
+                    if let Some(room) = admission.room {
+                        scaling::room_for_all(service, count, room)?;
                     }
+                    let _promise = admission.promise(count);
                     let plan = scaling::CopyPlan {
                         service,
                         image: &tag,
@@ -1437,7 +1454,13 @@ impl Deployer {
             }
         }
 
-        if !detached {
+        if spec.keep_previous {
+            if previous.is_some() {
+                progress
+                    .line("the release before keeps running until it's retired: another machine's proxy still sends to it")
+                    .await;
+            }
+        } else if !detached {
             if let Some(prev) = to_drain(previous, &name) {
                 progress.phase("drain", Some(95)).await;
                 tokio::time::sleep(Duration::from_secs(5)).await;
@@ -1780,10 +1803,7 @@ impl Deployer {
                 )
                 .await
             {
-                Ok((new, note)) => {
-                    copies = new;
-                    replicas_note = note;
-                }
+                Ok(new) => copies = new,
                 Err(failure) if failure.phase == "scale" => {
                     // Not safe to copy (it keeps data on the machine): it
                     // runs once, as it did when it was live before.
@@ -1852,9 +1872,30 @@ impl Deployer {
             }
         }
 
-        ledger
-            .promote(service, release.clone(), RETAINED_RELEASES)
-            .map_err(|e| Failure::new("record", e.to_string()))?;
+        if let Err(e) = ledger.promote(service, release.clone(), RETAINED_RELEASES) {
+            // The ledger still has the live release: the proxy goes back
+            // to it, and what this started goes.
+            let (_tx, mut never) = never();
+            if current.is_some()
+                && !domains.is_empty()
+                && proxy.backend != daemon_core::config::ProxyBackend::None
+            {
+                let _ = self
+                    .point_proxy_back(service, domains, current.as_ref(), &mut never, progress)
+                    .await;
+            }
+            for copy in &copies {
+                container::remove(&copy.container, progress).await;
+            }
+            let _ = container::stop(
+                &release.container,
+                Duration::from_secs(60),
+                &mut never,
+                progress,
+            )
+            .await;
+            return Err(Failure::new("record", e.to_string()));
+        }
 
         if let Some(prev) = &current {
             progress.phase("drain", Some(95)).await;
