@@ -324,31 +324,33 @@ pub async fn inspect_running(container: &str) -> Result<Running, Failure> {
     parse_running(&json, &image_env).ok_or_else(|| fail("unexpected docker output".into()))
 }
 
-/// The app's other containers that look like copies of a release but
-/// aren't any the ledger knows of: left by a daemon stopped mid-scale.
-fn strays(all: &[String], service: &str, keep: &[String]) -> Vec<String> {
-    let prefix = format!("serveros-{}-", crate::git::sanitise(service));
+/// The app's containers that are copies of one of its releases (by name:
+/// a release's container with `-c2` and on) but aren't copies the ledger
+/// knows of: left by a daemon stopped mid-scale. A release's own container
+/// is never one, whatever its commit looks like.
+fn strays(all: &[String], releases: &[String], keep: &[String]) -> Vec<String> {
     all.iter()
-        .filter(|n| n.starts_with(&prefix))
-        .filter(|n| {
-            n.rsplit_once("-c")
-                .is_some_and(|(_, nth)| !nth.is_empty() && nth.bytes().all(|b| b.is_ascii_digit()))
-        })
-        .filter(|n| !keep.contains(n))
+        .filter(|n| !releases.contains(n) && !keep.contains(n))
+        .filter(|n| releases.iter().any(|r| copy_number(r, n).is_some()))
         .cloned()
         .collect()
 }
 
 /// The copies the ledger doesn't know of are removed (within the app's
 /// lock, so never one a deploy is starting).
-pub(super) async fn sweep_strays(service: &str, keep: &[String], progress: &Progress) {
+pub(super) async fn sweep_strays(
+    service: &str,
+    releases: &[String],
+    keep: &[String],
+    progress: &Progress,
+) {
     let label = format!("label={}={service}", container::APP_LABEL);
     let Ok(names) = docker_text(&["ps", "-a", "--filter", &label, "--format", "{{.Names}}"]).await
     else {
         return;
     };
     let names: Vec<String> = names.lines().map(|l| l.trim().to_string()).collect();
-    for stray in strays(&names, service, keep) {
+    for stray in strays(&names, releases, keep) {
         progress
             .line(format!(
                 "removing {stray}, a copy left from before that nothing sends requests to"
@@ -660,7 +662,13 @@ impl Deployer {
                 .with_next_step("Deploy it first.")
         })?;
         let keep: Vec<String> = release.copies.iter().map(|c| c.container.clone()).collect();
-        sweep_strays(service, &keep, progress).await;
+        let releases: Vec<String> = ledger
+            .load(service)
+            .releases
+            .iter()
+            .map(|r| r.container.clone())
+            .collect();
+        sweep_strays(service, &releases, &keep, progress).await;
         if release.is_compose() {
             return Err(
                 Failure::new("scale", "apps run from a Compose file can't be scaled here")
@@ -730,6 +738,10 @@ impl Deployer {
                 .await;
             return Ok(result);
         }
+
+        // A proxy set up by an older daemon may lack what sharing requests
+        // needs (Apache's balancer modules): the install check turns it on.
+        proxy.ensure_installed(&mut cancel, progress).await?;
 
         if replicas > have {
             progress.phase("start", Some(20)).await;
@@ -1007,16 +1019,27 @@ mod tests {
 
     #[test]
     fn strays_are_copies_the_ledger_does_not_know() {
+        // A release whose commit starts with c and digits looks like a
+        // copy by its name alone, and is never taken for one.
         let all = vec![
             "serveros-shop-abc".to_string(),
             "serveros-shop-abc-c2".to_string(),
             "serveros-shop-abc-c3".to_string(),
             "serveros-shop-abc-b".to_string(),
             "serveros-shop-abc-release".to_string(),
+            "serveros-shop-c12345678901".to_string(),
+            "serveros-shop-c12345678901-c2".to_string(),
+        ];
+        let releases = vec![
+            "serveros-shop-abc".to_string(),
+            "serveros-shop-c12345678901".to_string(),
         ];
         assert_eq!(
-            strays(&all, "shop", &["serveros-shop-abc-c2".to_string()]),
-            vec!["serveros-shop-abc-c3".to_string()]
+            strays(&all, &releases, &["serveros-shop-abc-c2".to_string()]),
+            vec![
+                "serveros-shop-abc-c3".to_string(),
+                "serveros-shop-c12345678901-c2".to_string()
+            ]
         );
     }
 }

@@ -1384,8 +1384,13 @@ impl Deployer {
             container_port: Some(container_port),
             build_method: Some(method.name().into()),
             proxy_note: proxy_route.as_ref().and_then(ProxyRoute::note),
-            replicas: Some(1 + copies.len() as u32),
-            copies: copies.clone(),
+            // Left alone, the release before it is the one serving.
+            replicas: Some(if detached {
+                previous.map(Release::replicas).unwrap_or(1)
+            } else {
+                1 + copies.len() as u32
+            }),
+            copies: if detached { Vec::new() } else { copies.clone() },
             replicas_note,
         };
         if !detached {
@@ -1803,17 +1808,23 @@ impl Deployer {
                     .await;
             } else {
                 progress.phase("proxy", Some(80)).await;
-                if let Err(failure) = proxy
-                    .publish(
-                        service,
-                        domains,
-                        &release.ports(),
-                        None,
-                        &mut cancel,
-                        progress,
-                    )
-                    .await
-                {
+                let published = async {
+                    // An older daemon's Apache may lack the balancer modules.
+                    if !copies.is_empty() {
+                        proxy.ensure_installed(&mut cancel, progress).await?;
+                    }
+                    proxy
+                        .publish(
+                            service,
+                            domains,
+                            &release.ports(),
+                            None,
+                            &mut cancel,
+                            progress,
+                        )
+                        .await
+                };
+                if let Err(failure) = published.await {
                     let (_tx, mut never) = never();
                     for copy in &copies {
                         container::remove(&copy.container, progress).await;
