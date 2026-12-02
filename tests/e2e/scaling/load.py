@@ -37,8 +37,7 @@ started = time.time()
 
 def send(conn):
     conn.request("GET", "/", headers={"Host": host})
-    res = conn.getresponse()
-    return res, res.read().decode(errors="replace").strip()
+    return conn.getresponse()
 
 
 def worker(keep_alive):
@@ -50,7 +49,7 @@ def worker(keep_alive):
             if conn is None:
                 conn = http.client.HTTPConnection("127.0.0.1", 80, timeout=15)
             try:
-                res, body = send(conn)
+                res = send(conn)
             except (http.client.RemoteDisconnected, ConnectionResetError, BrokenPipeError):
                 if not reused:
                     raise
@@ -59,7 +58,10 @@ def worker(keep_alive):
                 with lock:
                     retried += 1
                 conn = http.client.HTTPConnection("127.0.0.1", 80, timeout=15)
-                res, body = send(conn)
+                res = send(conn)
+            # Once an answer has started, losing the rest of it is a failure,
+            # never retried.
+            body = res.read().decode(errors="replace").strip()
             status = res.status
             if not keep_alive or res.getheader("Connection", "").lower() == "close":
                 conn.close()

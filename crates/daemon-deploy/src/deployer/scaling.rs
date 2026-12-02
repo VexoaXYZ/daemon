@@ -153,8 +153,9 @@ async fn used_mb(container: &str) -> Option<u64> {
 
 /// How much room the machine has for copies of `container`.
 pub async fn room(container: &str, limits: Option<&ResourceLimits>) -> Option<Room> {
-    let (total, available) = parse_meminfo(&std::fs::read_to_string("/proc/meminfo").ok()?)?;
     let used = used_mb(container).await;
+    // Read after docker stats, which can be slow, so it's what's free now.
+    let (total, available) = parse_meminfo(&std::fs::read_to_string("/proc/meminfo").ok()?)?;
     Some(Room {
         available_mb: available,
         reserve_mb: reserve_mb(total),
@@ -179,6 +180,9 @@ pub struct Running {
 
 #[derive(Deserialize)]
 struct Inspected {
+    /// The exact image it runs, which its tag may no longer name.
+    #[serde(rename = "Image", default)]
+    id: String,
     #[serde(rename = "Config")]
     config: InspectedConfig,
     #[serde(rename = "Mounts", default)]
@@ -269,7 +273,11 @@ pub fn parse_running(container_json: &str, image_env_json: &str) -> Option<Runni
         .filter(|m| *m > 0);
     let memory_mb = (inspected.host.memory > 0).then_some(inspected.host.memory / (1024 * 1024));
     Some(Running {
-        image: inspected.config.image,
+        image: if inspected.id.is_empty() {
+            inspected.config.image
+        } else {
+            inspected.id
+        },
         env,
         mounts,
         network,
@@ -413,13 +421,21 @@ impl Deployer {
             .iter()
             .filter_map(|c| copy_number(primary, &c.container))
             .collect();
-        let mut new = Vec::new();
+        let mut new: Vec<Copy> = Vec::new();
         let log_rotation = !container::docker_sets_logging();
         for _ in 0..count {
             let nth = (2..).find(|n| !used.contains(n)).unwrap_or(2);
             used.push(nth);
             let name = copy_name(primary, nth);
-            let port = copy_port(primary, nth, &taken).await?;
+            let port = match copy_port(primary, nth, &taken).await {
+                Ok(port) => port,
+                Err(failure) => {
+                    for copy in &new {
+                        container::remove(&copy.container, progress).await;
+                    }
+                    return Err(failure);
+                }
+            };
             taken.push(port);
             progress
                 .line(format!(
@@ -695,6 +711,12 @@ impl Deployer {
             .into_iter()
             .find(|(stem, _)| *stem == crate::git::sanitise(service))
             .map(|(_, site)| site);
+        // Its domains as the proxy serves them now: the list a deploy saved
+        // may not be written yet.
+        let domains: &[String] = match &served {
+            Some(site) if site.port == release.port => &site.domains,
+            _ => &[],
+        };
         if served.as_ref().is_none_or(|site| site.port != release.port) {
             return Err(Failure::new(
                 "scale",
@@ -984,7 +1006,8 @@ mod tests {
         }]"#;
         let image = r#"["PATH=/usr/bin","LANG=en_US.UTF-8"]"#;
         let running = parse_running(container, image).unwrap();
-        assert_eq!(running.image, "serveros/shop:abc");
+        // Its exact image, not the tag, which a rebuild may have moved.
+        assert_eq!(running.image, "sha256:abc");
         assert_eq!(
             running.env,
             BTreeMap::from([

@@ -375,7 +375,7 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
                 },
             };
             let grant = authorize(Operation::Service(op))?;
-            let result = lifecycle(&managed, Some(action), None)
+            let mut result = lifecycle(&managed, Some(action), None)
                 .await
                 .map_err(explain_wings_mount);
             if let (Ok(_), RunBy::Docker { container }) = (&result, &managed.run_by) {
@@ -386,7 +386,11 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
                     ServiceAction::Reload => None,
                 };
                 if let Some(verb) = verb {
-                    super::service_ops::act_on_copies(&app, &ctx, container, verb).await;
+                    if let Err(failure) =
+                        super::service_ops::act_on_copies(&app, &ctx, container, verb).await
+                    {
+                        result = Err(failure);
+                    }
                 }
             }
             grant.finish(&result.as_ref().map(|_| ()), None);
@@ -1082,6 +1086,17 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
                 .rollback(&ctx, &service, release.as_deref(), &domains)
                 .await;
             grant.finish(&result.as_ref().map(|_| ()), None);
+            if let Ok(rolled) = &result {
+                let manifest = app.paths.manifest_file();
+                for copy in &rolled.copies {
+                    let _ = daemon_uninstall::Manifest::record(
+                        &manifest,
+                        daemon_uninstall::Artifact::Container {
+                            name: copy.container.clone(),
+                        },
+                    );
+                }
+            }
             let mut value = serde_json::to_value(result?).unwrap_or(Value::Null);
 
             // Then the data, from before the deploy that's been undone. Each

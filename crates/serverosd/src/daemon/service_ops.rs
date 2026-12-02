@@ -520,17 +520,18 @@ fn sanitise(service: &str) -> String {
 /// The copies of an app's live release, when `container` is that
 /// release's own container: its app, commit and copies' names.
 pub async fn release_copies(app: &App, container: &str) -> Option<(String, String, Vec<String>)> {
-    let format = format!("{{{{index .Config.Labels \"{APP_LABEL}\"}}}}");
-    let service = docker(&["inspect", "--format", &format, container])
+    // By name: `container` may be the container's id.
+    let format = format!("{{{{.Name}}}} {{{{index .Config.Labels \"{APP_LABEL}\"}}}}");
+    let out = docker(&["inspect", "--format", &format, container])
         .await
-        .ok()?
-        .trim()
-        .to_string();
+        .ok()?;
+    let (name, service) = out.trim().split_once(' ')?;
+    let (name, service) = (name.trim_start_matches('/'), service.trim().to_string());
     if service.is_empty() {
         return None;
     }
     let live = daemon_deploy::releases::ReleaseLedger::new(&app.state).current(&service)?;
-    (live.container == container && !live.copies.is_empty()).then(|| {
+    (live.container == name && !live.copies.is_empty()).then(|| {
         let copies = live.copies.iter().map(|c| c.container.clone()).collect();
         (service, live.commit, copies)
     })
@@ -539,10 +540,17 @@ pub async fn release_copies(app: &App, container: &str) -> Option<(String, Strin
 /// Starts, stops or restarts a scaled app's copies with its own container,
 /// so stopping the app takes it offline rather than leaving the proxy
 /// sending its requests to the copies.
-pub async fn act_on_copies(app: &App, ctx: &JobContext, container: &str, verb: &str) {
+/// Every copy is tried; any that didn't follow fail the job.
+pub async fn act_on_copies(
+    app: &App,
+    ctx: &JobContext,
+    container: &str,
+    verb: &str,
+) -> Result<(), Failure> {
     let Some((_, _, copies)) = release_copies(app, container).await else {
-        return;
+        return Ok(());
     };
+    let mut failed = Vec::new();
     for copy in copies {
         match docker(&[verb, &copy]).await {
             Ok(_) => {
@@ -556,9 +564,18 @@ pub async fn act_on_copies(app: &App, ctx: &JobContext, container: &str, verb: &
                         "couldn't {verb} {copy}, a copy of it: {}",
                         failure.message
                     ))
-                    .await
+                    .await;
+                failed.push(copy);
             }
         }
+    }
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(Failure::new(
+            "copies",
+            format!("couldn't {verb} {}, copies of it", failed.join(", ")),
+        ))
     }
 }
 
