@@ -98,6 +98,15 @@ to another. Traefik only shares them: it has no retries without middleware
 of its own, so a copy that stops answering on its own gets requests until
 it's scaled away.
 
+There's no sticky routing: each request can go to any copy. An app that
+keeps sessions in memory, or files people upload on its own disk, breaks
+at two copies, since the next request may reach a copy that doesn't have
+them. Keep them in a database, Redis or object storage before scaling.
+
+Every scale that changes the copies rewrites the app's site and reloads the
+proxy, as a deploy does; so does one that finds a copy gone, or the proxy
+and the ledger disagreeing.
+
 Only a copy that can't be reached, or times out, is skipped. An answer the
 app gives, a 502 or 503 included (a rate limit, its own maintenance page),
 goes to the visitor as it is, and never benches the copy.
