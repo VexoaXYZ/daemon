@@ -29,6 +29,17 @@ pub const MAX_REPLICAS: u32 = 20;
 /// when the job doesn't say.
 const DEFAULT_DRAIN: Duration = Duration::from_secs(10);
 const MAX_DRAIN: Duration = Duration::from_secs(300);
+/// Traefik applies a changed site about two seconds after it's written, so
+/// a copy gets at least this long after the proxy is reloaded.
+const MIN_DRAIN: Duration = Duration::from_secs(3);
+
+/// How long copies taken out of the proxy get before they stop.
+fn drain_time(asked: Option<u32>) -> Duration {
+    asked
+        .map(|s| Duration::from_secs(s as u64))
+        .unwrap_or(DEFAULT_DRAIN)
+        .clamp(MIN_DRAIN, MAX_DRAIN)
+}
 
 /// Memory a copy is counted as needing at the least, when it has no
 /// limit and uses less than this.
@@ -963,10 +974,7 @@ impl Deployer {
         }
 
         progress.phase("drain", Some(60)).await;
-        let drain = drain
-            .map(|s| Duration::from_secs(s as u64))
-            .unwrap_or(DEFAULT_DRAIN)
-            .min(MAX_DRAIN);
+        let drain = drain_time(drain);
         let (_tx, mut never) = super::never();
         result.stopped = self
             .drain_copies(leaving, drain, &mut never, progress)
@@ -1143,6 +1151,15 @@ mod tests {
             "Cannot connect to the Docker daemon at unix:///var/run/docker.sock".into()
         ))
         .is_err());
+    }
+
+    #[test]
+    fn a_drain_outlasts_traefiks_reload_and_has_a_ceiling() {
+        assert_eq!(drain_time(None), Duration::from_secs(10));
+        assert_eq!(drain_time(Some(0)), Duration::from_secs(3));
+        assert_eq!(drain_time(Some(2)), Duration::from_secs(3));
+        assert_eq!(drain_time(Some(30)), Duration::from_secs(30));
+        assert_eq!(drain_time(Some(9000)), Duration::from_secs(300));
     }
 
     #[test]
