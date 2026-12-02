@@ -13,8 +13,9 @@ to end, with real Docker and Caddy under steady load, by `make e2e-scaling`.
 
 `replicas` counts the release's own container, so 1 is the app as it always
 ran, and 20 is the most. `drain_secs` is how long a copy taken out of the
-proxy gets to finish its requests before it's stopped: 10 when missing, 300
-at most.
+proxy gets to finish its requests before it's stopped: 10 when missing, 3
+at the least (Traefik applies a changed site about two seconds after it's
+written), and 300 at the most.
 
 ```json
 {
