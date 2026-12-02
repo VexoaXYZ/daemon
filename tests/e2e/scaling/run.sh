@@ -71,7 +71,7 @@ field_is() {
 }
 json_has() { printf '%s' "$1" | jq -r "$2" | grep -qF -- "$3" || { echo "$2 doesn't have $3"; printf '%s' "$1" | jq -r "$2"; return 1; }; }
 log_has() { printf '%s' "$1" | jq -r '.log[]' | grep -F -- "$2" >/dev/null || { echo "the log never says: $2"; printf '%s' "$1" | jq -r '.log[-20:][]'; return 1; }; }
-running_copies() { msh "docker ps --filter label=com.serveros.app=$1 --format '{{.Names}}' | grep -c -- '-c[0-9]*\$'"; }
+running_copies() { msh "docker ps --filter label=com.serveros.app=$1 --format '{{.Names}}' | grep -cE -- '-[0-9a-f]{12}-c[0-9]+\$'"; }
 copies_are() { local got; got=$(running_copies "$1"); [ "$got" = "$2" ] || { echo "$got copies of $1 run, wanted $2"; m docker ps -a; return 1; }; }
 site_has() { m grep -F -- "$1" /etc/caddy/serveros.d/web.caddy || { m cat /etc/caddy/serveros.d/web.caddy; return 1; }; }
 serves() { # text
@@ -233,7 +233,7 @@ check "the deploy went on" succeeded "$(cat "$answer_file")"
 check "with the app's 2 copies" field_is "$(cat "$answer_file")" .result.replicas 2
 
 scenario 6b "a copy that died is replaced by scaling to the same count"
-dead=$(msh "docker ps --filter label=com.serveros.app=web --format '{{.Names}}' | grep -- '-c[0-9]*\$' | head -1")
+dead=$(msh "docker ps --filter label=com.serveros.app=web --format '{{.Names}}' | grep -E -- '-[0-9a-f]{12}-c[0-9]+\$' | head -1")
 m docker rm -f "$dead" >/dev/null
 check "the copy is gone" copies_are web 0
 start_load repair
