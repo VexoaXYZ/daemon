@@ -676,7 +676,9 @@ fn nginx_proxy_to(target: &str, proto: &str) -> String {
 fn nginx_pass(switches: &Switches, upstream_port: u16, proto: &str) -> String {
     if switches.shared() {
         let mut out = nginx_proxy_to(&switches.upstream, proto);
-        out.push_str("        proxy_next_upstream error timeout;\n        proxy_next_upstream_tries 3;\n");
+        out.push_str(
+            "        proxy_next_upstream error timeout;\n        proxy_next_upstream_tries 3;\n",
+        );
         out
     } else {
         nginx_proxy(switches.port(upstream_port), proto)
@@ -4267,6 +4269,79 @@ mod tests {
                         "{label}: {port} in maintenance\n{text}"
                     );
                 }
+            }
+        }
+    }
+
+    /// Writes sites with copies, in every mode, for each proxy under
+    /// `$SERVEROS_SCALED_SITES/<proxy>`, for tests/e2e/proxy-configs/run.sh
+    /// to load in the real proxies. Run on its own with `--ignored`.
+    #[test]
+    #[ignore]
+    fn scaled_sites_for_the_real_proxies() {
+        let root = PathBuf::from(
+            std::env::var("SERVEROS_SCALED_SITES").expect("SERVEROS_SCALED_SITES is a folder"),
+        );
+        let switches = SiteOptions {
+            maintenance: false,
+            ..all_switches()
+        };
+        let maintenance = SiteOptions {
+            maintenance: true,
+            ..Default::default()
+        };
+        // stem, https, behind a tunnel, a certificate, switches.
+        let variants: [(&str, bool, bool, bool, SiteOptions); 6] = [
+            ("https", true, false, true, SiteOptions::default()),
+            ("nocert", true, false, false, SiteOptions::default()),
+            ("tunnel", true, true, false, SiteOptions::default()),
+            ("plain", false, false, false, SiteOptions::default()),
+            ("switches", true, false, true, switches),
+            ("maint", true, false, true, maintenance),
+        ];
+        for backend in [
+            ProxyBackend::Caddy,
+            ProxyBackend::Nginx,
+            ProxyBackend::Apache,
+            ProxyBackend::Traefik,
+        ] {
+            let dir = root.join(backend.label().to_lowercase());
+            let _ = std::fs::remove_dir_all(&dir);
+            let proxy = proxy_in(backend, &dir);
+            std::fs::create_dir_all(&proxy.include_dir).unwrap();
+            std::fs::create_dir_all(&proxy.sites_dir).unwrap();
+            std::fs::create_dir_all(&proxy.traffic_dir).unwrap();
+            // Traffic on, so the sites write their access logs too.
+            if backend != ProxyBackend::Traefik {
+                std::fs::write(proxy.sites_dir.join(TRAFFIC_MARKER), "").unwrap();
+            }
+            if backend == ProxyBackend::Nginx {
+                std::fs::write(proxy.include_dir.join(NGINX_SHARED_FILE), NGINX_SHARED).unwrap();
+            }
+            for (stem, https, plain_http, cert, options) in &variants {
+                site_options::save(&proxy.sites_dir, stem, options).unwrap();
+                if *cert {
+                    // The script puts a real certificate here.
+                    std::fs::create_dir_all(proxy.cert_dir(stem)).unwrap();
+                    std::fs::write(proxy.cert_dir(stem).join("fullchain.pem"), "").unwrap();
+                }
+                // Wildcards only where no certificate is asked for: Caddy
+                // needs the daemon's on-demand settings for them otherwise.
+                let mut domains = vec![format!("{stem}.acme.test")];
+                if !*https || *plain_http {
+                    domains.push(format!("*.{stem}.acme.test"));
+                }
+                let site = Site {
+                    domains,
+                    port: 4123,
+                    https: *https,
+                    copies: vec![4124, 4125],
+                };
+                let text = proxy.render_site(stem, &site, *plain_http).unwrap();
+                proxy
+                    .write_auth_file(stem, &site_options::load(&proxy.sites_dir, stem))
+                    .unwrap();
+                std::fs::write(proxy.site_file(stem), text).unwrap();
             }
         }
     }

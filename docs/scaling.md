@@ -118,6 +118,12 @@ goes to the visitor as it is, and never benches the copy.
 | Apache | a `balancer://` named for the app, `lbmethod=byrequests`, `retry=10` (the install turns on `proxy_balancer`, `lbmethod_byrequests` and `slotmem_shm`) |
 | Traefik | a server for each copy in the app's load balancer |
 
+`make proxy-configs` writes a scaled site in every mode (HTTPS with and
+without a certificate, behind a tunnel, plain HTTP, site switches,
+maintenance) for each proxy, loads it in the real one in Docker (`nginx -t`,
+Debian's Apache with `apache2ctl configtest`, `caddy validate`, Traefik's
+file provider), and checks requests reach every copy.
+
 The site's first line keeps the copies (`copies=23104,23105`), so switching
 proxy, turning HTTPS or site switches on and off, and the maintenance page
 all keep them. A site with one copy is written as it always was.
