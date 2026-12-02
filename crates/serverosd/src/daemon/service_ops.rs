@@ -102,6 +102,9 @@ pub async fn remove(
                 Vec::new()
             };
 
+            // A scaled app's copies go with its release's container.
+            let copies = release_copies(app, container).await;
+
             let mut args = vec!["rm", "-f"];
             if delete_data {
                 args.push("-v");
@@ -110,6 +113,17 @@ pub async fn remove(
             docker(&args).await?;
             let _ = registry.remove(&service.key);
             progress.line(format!("removed {container}")).await;
+            if let Some((app_name, commit, copies)) = copies {
+                for copy in &copies {
+                    let _ = docker(&["rm", "-f", copy]).await;
+                    progress.line(format!("removed {copy}, a copy of it")).await;
+                }
+                let _ = daemon_deploy::releases::ReleaseLedger::new(&app.state).set_copies(
+                    &app_name,
+                    &commit,
+                    Vec::new(),
+                );
+            }
 
             let mut deleted = usize::from(delete_data);
             for volume in &app_volumes {
@@ -501,6 +515,88 @@ fn sanitise(service: &str) -> String {
             }
         })
         .collect()
+}
+
+/// The copies of an app's live release, when `container` is that
+/// release's own container: its app, commit and copies' names.
+pub async fn release_copies(app: &App, container: &str) -> Option<(String, String, Vec<String>)> {
+    copies_of(app, container).await.ok().flatten()
+}
+
+/// As `release_copies`, failing when the container can't be read rather
+/// than saying it has no copies.
+async fn copies_of(
+    app: &App,
+    container: &str,
+) -> Result<Option<(String, String, Vec<String>)>, Failure> {
+    // By name: `container` may be the container's id.
+    let format = format!("{{{{.Name}}}} {{{{index .Config.Labels \"{APP_LABEL}\"}}}}");
+    let out = docker(&["inspect", "--format", &format, container]).await?;
+    Ok(copies_in(app, &out))
+}
+
+fn copies_in(app: &App, inspected: &str) -> Option<(String, String, Vec<String>)> {
+    let (name, service) = inspected.trim().split_once(' ')?;
+    let (name, service) = (name.trim_start_matches('/'), service.trim().to_string());
+    if service.is_empty() {
+        return None;
+    }
+    let live = daemon_deploy::releases::ReleaseLedger::new(&app.state).current(&service)?;
+    (live.container == name && !live.copies.is_empty()).then(|| {
+        let copies = live.copies.iter().map(|c| c.container.clone()).collect();
+        (service, live.commit, copies)
+    })
+}
+
+/// Starts, stops or restarts a scaled app's copies with its own container,
+/// so stopping the app takes it offline rather than leaving the proxy
+/// sending its requests to the copies.
+/// Every copy is tried; any that didn't follow fail the job.
+pub async fn act_on_copies(
+    app: &App,
+    ctx: &JobContext,
+    container: &str,
+    verb: &str,
+) -> Result<(), Failure> {
+    let Some((_, _, copies)) = copies_of(app, container).await.map_err(|failure| {
+        Failure::new(
+            "copies",
+            format!(
+                "couldn't tell whether {container} has copies to {verb} too: {}",
+                failure.message
+            ),
+        )
+    })?
+    else {
+        return Ok(());
+    };
+    let mut failed = Vec::new();
+    for copy in copies {
+        match docker(&[verb, &copy]).await {
+            Ok(_) => {
+                ctx.progress
+                    .line(format!("{verb}: {copy}, a copy of it"))
+                    .await
+            }
+            Err(failure) => {
+                ctx.progress
+                    .line(format!(
+                        "couldn't {verb} {copy}, a copy of it: {}",
+                        failure.message
+                    ))
+                    .await;
+                failed.push(copy);
+            }
+        }
+    }
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(Failure::new(
+            "copies",
+            format!("couldn't {verb} {}, copies of it", failed.join(", ")),
+        ))
+    }
 }
 
 async fn docker(args: &[&str]) -> Result<String, Failure> {

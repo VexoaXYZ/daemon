@@ -11,6 +11,7 @@
 //!
 //! Every job update is also appended to `/var/lib/serveros/harness.log`.
 
+use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -38,10 +39,41 @@ impl Handler for DeployHandler {
             let mut cancel = ctx.cancel.clone();
             let value = |v: serde_json::Result<serde_json::Value>| v.unwrap_or_default();
             match ctx.command.job.clone() {
-                Job::Deploy(spec) => deployer
-                    .deploy(&ctx, &spec)
-                    .await
-                    .map(|r| value(serde_json::to_value(r))),
+                Job::Deploy(spec) => {
+                    let result = deployer.deploy(&ctx, &spec).await;
+                    // As serverosd does: rollbacks and scaling read the
+                    // domains the app was last deployed with.
+                    if result.is_ok() {
+                        let _ = deployer.state.kv_set(
+                            &format!("deploy.{}.domains", spec.service),
+                            &serde_json::to_string(&spec.domains).unwrap_or_default(),
+                        );
+                    }
+                    result.map(|r| value(serde_json::to_value(r)))
+                }
+                Job::Scale {
+                    service,
+                    replicas,
+                    drain_secs,
+                } => {
+                    deployer
+                        .scale(&ctx, &service, replicas, drain_secs)
+                        .await
+                        .map(|r| value(serde_json::to_value(r)))
+                }
+                Job::Rollback { service, release, .. } => {
+                    let domains: Vec<String> = deployer
+                        .state
+                        .kv_get(&format!("deploy.{service}.domains"))
+                        .ok()
+                        .flatten()
+                        .and_then(|j| serde_json::from_str(&j).ok())
+                        .unwrap_or_default();
+                    deployer
+                        .rollback(&ctx, &service, release.as_deref(), &domains)
+                        .await
+                        .map(|r| value(serde_json::to_value(r)))
+                }
                 Job::RepoInspect {
                     service,
                     repo,
@@ -82,7 +114,7 @@ impl Handler for DeployHandler {
                     .map(|r| value(serde_json::to_value(r))),
                 _ => Err(Failure::new(
                     "harness",
-                    "only deploy, repo_inspect, docker_install and resolve_ref jobs here",
+                    "only deploy, scale, rollback, repo_inspect, docker_install and resolve_ref jobs here",
                 )),
             }
         })
@@ -150,12 +182,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     let (tx, mut updates) = mpsc::channel::<JobUpdate>(1024);
-    let runner = Runner::new(
+    let runner = Arc::new(Runner::new(
         Arc::clone(&state),
         Arc::new(DeployHandler { deployer }),
         tx,
         Duration::from_secs(3600),
-    );
+    ));
+
+    // Each job's updates go to the connection that sent it, so jobs run
+    // side by side (a scale sent while a deploy runs, say).
+    type Waiting = Arc<std::sync::Mutex<HashMap<uuid::Uuid, mpsc::UnboundedSender<JobUpdate>>>>;
+    let waiting: Waiting = Arc::default();
+    {
+        let waiting = Arc::clone(&waiting);
+        tokio::spawn(async move {
+            while let Some(update) = updates.recv().await {
+                if let Ok(text) = serde_json::to_string(&update) {
+                    log(&log_path, &text);
+                }
+                let to = waiting.lock().unwrap().get(&update.job_id).cloned();
+                if let Some(to) = to {
+                    let _ = to.send(update);
+                }
+            }
+        });
+    }
 
     let _ = std::fs::remove_file(&socket);
     let listener = UnixListener::bind(&socket)?;
@@ -163,61 +214,63 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     loop {
         let (stream, _) = listener.accept().await?;
-        let (read, mut write) = stream.into_split();
-        let mut line = String::new();
-        if BufReader::new(read).read_line(&mut line).await.is_err() {
-            continue;
-        }
-
-        let job: Job = match serde_json::from_str(&line) {
-            Ok(job) => job,
-            Err(e) => {
-                let answer = serde_json::json!({"state": "rejected", "error": e.to_string()});
-                let _ = write.write_all(format!("{answer}\n").as_bytes()).await;
-                continue;
+        let runner = Arc::clone(&runner);
+        let waiting = Arc::clone(&waiting);
+        tokio::spawn(async move {
+            let (read, mut write) = stream.into_split();
+            let mut line = String::new();
+            if BufReader::new(read).read_line(&mut line).await.is_err() {
+                return;
             }
-        };
-        let id = uuid::Uuid::new_v4();
-        runner
-            .submit(
-                id,
-                Command {
-                    actor: Actor {
-                        kind: ActorKind::Panel,
-                        name: "e2e".into(),
-                        id: None,
-                        via: None,
-                        client: None,
-                        tool: None,
-                        call: None,
+
+            let job: Job = match serde_json::from_str(&line) {
+                Ok(job) => job,
+                Err(e) => {
+                    let answer = serde_json::json!({"state": "rejected", "error": e.to_string()});
+                    let _ = write.write_all(format!("{answer}\n").as_bytes()).await;
+                    return;
+                }
+            };
+            let id = uuid::Uuid::new_v4();
+            let (to, mut mine) = mpsc::unbounded_channel();
+            waiting.lock().unwrap().insert(id, to);
+            runner
+                .submit(
+                    id,
+                    Command {
+                        actor: Actor {
+                            kind: ActorKind::Panel,
+                            name: "e2e".into(),
+                            id: None,
+                            via: None,
+                            client: None,
+                            tool: None,
+                            call: None,
+                        },
+                        confirmed: true,
+                        timeout_secs: None,
+                        job,
                     },
-                    confirmed: true,
-                    timeout_secs: None,
-                    job,
-                },
-            )
-            .await;
+                )
+                .await;
 
-        let mut lines = Vec::new();
-        while let Some(update) = updates.recv().await {
-            let text = serde_json::to_string(&update)?;
-            log(&log_path, &text);
-            if update.job_id != id {
-                continue;
+            let mut lines = Vec::new();
+            while let Some(update) = mine.recv().await {
+                lines.extend(update.log.clone());
+                if update.state.is_terminal() {
+                    let answer = serde_json::json!({
+                        "state": update.state,
+                        "result": update.result,
+                        "error": update.error,
+                        "log": lines,
+                    });
+                    // A client that went away doesn't stop the harness; the
+                    // answer is in harness.log either way.
+                    let _ = write.write_all(format!("{answer}\n").as_bytes()).await;
+                    break;
+                }
             }
-            lines.extend(update.log.clone());
-            if update.state.is_terminal() {
-                let answer = serde_json::json!({
-                    "state": update.state,
-                    "result": update.result,
-                    "error": update.error,
-                    "log": lines,
-                });
-                // A client that went away doesn't stop the harness; the
-                // answer is in harness.log either way.
-                let _ = write.write_all(format!("{answer}\n").as_bytes()).await;
-                break;
-            }
-        }
+            waiting.lock().unwrap().remove(&id);
+        });
     }
 }

@@ -1,0 +1,1074 @@
+//! Copies of an app's live release behind its proxy: started beside it and
+//! health checked before the proxy sends them anything, and taken out of
+//! the proxy and given time to finish what they were doing before they
+//! stop. Scaling shares the app's lock with deploys and rollbacks, and
+//! never waits for one: it's refused while one runs.
+
+use std::collections::BTreeMap;
+use std::sync::LazyLock;
+use std::time::Duration;
+
+use daemon_jobs::{Failure, JobContext, Progress};
+use daemon_protocol::{HealthCheck, ResourceLimits};
+use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
+
+use super::{Deployer, APP_LOCKS};
+use crate::container::{self, RunSpec};
+use crate::health::{self, Target};
+use crate::releases::{self, Copy, Release, ReleaseLedger};
+
+/// Held from reading free memory until the copies it allowed have started,
+/// by every app on the machine, so two never count the same memory.
+pub(super) static ADMIT: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(Default::default);
+
+/// The most copies an app runs.
+pub const MAX_REPLICAS: u32 = 20;
+
+/// How long a copy taken out of the proxy has to finish its requests
+/// when the job doesn't say.
+const DEFAULT_DRAIN: Duration = Duration::from_secs(10);
+const MAX_DRAIN: Duration = Duration::from_secs(300);
+
+/// Memory a copy is counted as needing at the least, when it has no
+/// limit and uses less than this.
+const MIN_COPY_MB: u64 = 64;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ScaleResult {
+    pub service: String,
+    pub commit: String,
+    /// How many copies run now, the release's own container included.
+    pub replicas: u32,
+    /// How many were asked for.
+    pub wanted: u32,
+    pub copies: Vec<Copy>,
+    pub started: Vec<String>,
+    pub stopped: Vec<String>,
+    /// Why fewer were started than asked for, when they were.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// What the machine had when copies were started.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub memory: Option<Room>,
+}
+
+/// The name of a release's `nth` copy (2 and up): the release's own
+/// container is the first.
+pub fn copy_name(container: &str, nth: u32) -> String {
+    format!("{container}-c{nth}")
+}
+
+/// The number in a copy's name, for one of `container`'s copies.
+fn copy_number(container: &str, name: &str) -> Option<u32> {
+    name.strip_prefix(container)?
+        .strip_prefix("-c")?
+        .parse()
+        .ok()
+        .filter(|n| *n >= 2)
+}
+
+/// Memory the machine has for more copies, in MB.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Room {
+    pub available_mb: u64,
+    /// Kept free for everything else on the machine.
+    pub reserve_mb: u64,
+    /// What one more copy is counted as needing.
+    pub per_copy_mb: u64,
+}
+
+impl Room {
+    /// How many more copies fit.
+    pub fn fits(&self) -> u32 {
+        let spare = self.available_mb.saturating_sub(self.reserve_mb);
+        (spare / self.per_copy_mb.max(1)).min(u32::MAX as u64) as u32
+    }
+}
+
+/// MemTotal and MemAvailable from /proc/meminfo, in MB.
+fn parse_meminfo(text: &str) -> Option<(u64, u64)> {
+    let field = |name: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(name))
+            .and_then(|rest| {
+                rest.trim()
+                    .trim_end_matches("kB")
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+            })
+            .map(|kb| kb / 1024)
+    };
+    Some((field("MemTotal:")?, field("MemAvailable:")?))
+}
+
+/// A tenth of the machine, at least 256 MB, is never given to copies.
+fn reserve_mb(total_mb: u64) -> u64 {
+    (total_mb / 10).max(256)
+}
+
+/// What one copy is counted as needing: its memory limit when it has
+/// one, else what the running copy uses with a quarter on top.
+fn per_copy_mb(limit_mb: Option<u64>, used_mb: Option<u64>) -> u64 {
+    let used = used_mb.map(|u| u + u / 4).unwrap_or(0);
+    limit_mb.unwrap_or(0).max(used).max(MIN_COPY_MB)
+}
+
+/// The first number of `docker stats`' MemUsage (`12.5MiB / 1.9GiB`), in
+/// MB.
+fn parse_mem_usage(text: &str) -> Option<u64> {
+    let used = text.split('/').next()?.trim();
+    let split = used.find(|c: char| c.is_ascii_alphabetic())?;
+    let (number, unit) = used.split_at(split);
+    let number: f64 = number.trim().parse().ok()?;
+    let bytes = match unit.trim() {
+        "B" => number,
+        "KiB" | "kB" | "KB" => number * 1024.0,
+        "MiB" | "MB" => number * 1024.0 * 1024.0,
+        "GiB" | "GB" => number * 1024.0 * 1024.0 * 1024.0,
+        "TiB" | "TB" => number * 1024.0 * 1024.0 * 1024.0 * 1024.0,
+        _ => return None,
+    };
+    Some((bytes / (1024.0 * 1024.0)).ceil() as u64)
+}
+
+async fn used_mb(container: &str) -> Option<u64> {
+    let out = tokio::time::timeout(
+        Duration::from_secs(30),
+        tokio::process::Command::new("docker")
+            .args([
+                "stats",
+                "--no-stream",
+                "--format",
+                "{{.MemUsage}}",
+                container,
+            ])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    out.status
+        .success()
+        .then(|| parse_mem_usage(&String::from_utf8_lossy(&out.stdout)))
+        .flatten()
+}
+
+/// How much room the machine has for copies of `container`.
+pub async fn room(container: &str, limits: Option<&ResourceLimits>) -> Option<Room> {
+    let used = used_mb(container).await;
+    // Read after docker stats, which can be slow, so it's what's free now.
+    let (total, available) = parse_meminfo(&std::fs::read_to_string("/proc/meminfo").ok()?)?;
+    Some(Room {
+        available_mb: available,
+        reserve_mb: reserve_mb(total),
+        per_copy_mb: per_copy_mb(limits.and_then(|l| l.memory_mb), used),
+    })
+}
+
+/// What a running container of the app was started with, read back from
+/// Docker, so a copy of it starts the same way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Running {
+    pub image: String,
+    /// The app's own settings: the container's, less what its image sets
+    /// to the same value.
+    pub env: BTreeMap<String, String>,
+    /// Folders kept in volumes or bind mounts, as `kind source:path`.
+    pub mounts: Vec<String>,
+    /// The shared network it's on, if any.
+    pub network: Option<String>,
+    pub limits: ResourceLimits,
+}
+
+#[derive(Deserialize)]
+struct Inspected {
+    /// The exact image it runs, which its tag may no longer name.
+    #[serde(rename = "Image", default)]
+    id: String,
+    #[serde(rename = "Config")]
+    config: InspectedConfig,
+    #[serde(rename = "Mounts", default)]
+    mounts: Vec<InspectedMount>,
+    #[serde(rename = "HostConfig")]
+    host: InspectedHost,
+    #[serde(rename = "NetworkSettings")]
+    network: InspectedNetworks,
+}
+
+#[derive(Deserialize)]
+struct InspectedConfig {
+    #[serde(rename = "Image")]
+    image: String,
+    #[serde(rename = "Env", default)]
+    env: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+struct InspectedMount {
+    #[serde(rename = "Type")]
+    kind: String,
+    #[serde(rename = "Name", default)]
+    name: String,
+    #[serde(rename = "Source", default)]
+    source: String,
+    #[serde(rename = "Destination")]
+    destination: String,
+}
+
+#[derive(Deserialize)]
+struct InspectedHost {
+    #[serde(rename = "NanoCpus", default)]
+    nano_cpus: u64,
+    #[serde(rename = "Memory", default)]
+    memory: u64,
+}
+
+#[derive(Deserialize)]
+struct InspectedNetworks {
+    #[serde(rename = "Networks", default)]
+    networks: Option<BTreeMap<String, serde_json::Value>>,
+}
+
+fn env_map(list: &[String]) -> BTreeMap<String, String> {
+    list.iter()
+        .filter_map(|e| e.split_once('='))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+}
+
+/// A container's `docker inspect` and its image's `Config.Env`, read
+/// into what a copy needs.
+pub fn parse_running(container_json: &str, image_env_json: &str) -> Option<Running> {
+    let inspected: Inspected = match serde_json::from_str::<Vec<Inspected>>(container_json.trim()) {
+        Ok(mut list) if !list.is_empty() => list.remove(0),
+        _ => serde_json::from_str(container_json.trim()).ok()?,
+    };
+    let image_env = serde_json::from_str::<Option<Vec<String>>>(image_env_json.trim())
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let image_env = env_map(&image_env);
+    let env = env_map(&inspected.config.env.unwrap_or_default())
+        .into_iter()
+        .filter(|(k, v)| image_env.get(k) != Some(v))
+        .collect();
+    let mounts = inspected
+        .mounts
+        .iter()
+        .map(|m| {
+            let source = if m.name.is_empty() {
+                &m.source
+            } else {
+                &m.name
+            };
+            format!("{} {source}:{}", m.kind, m.destination)
+        })
+        .collect();
+    let network = inspected
+        .network
+        .networks
+        .unwrap_or_default()
+        .into_keys()
+        .find(|n| !matches!(n.as_str(), "bridge" | "host" | "none"));
+    let cpu_millis = (inspected.host.nano_cpus > 0)
+        .then_some((inspected.host.nano_cpus / 1_000_000) as u32)
+        .filter(|m| *m > 0);
+    let memory_mb = (inspected.host.memory > 0).then_some(inspected.host.memory / (1024 * 1024));
+    Some(Running {
+        image: if inspected.id.is_empty() {
+            inspected.config.image
+        } else {
+            inspected.id
+        },
+        env,
+        mounts,
+        network,
+        limits: ResourceLimits {
+            cpu_millis,
+            memory_mb,
+        },
+    })
+}
+
+async fn docker_text(args: &[&str]) -> Result<String, String> {
+    let out = tokio::time::timeout(
+        Duration::from_secs(60),
+        tokio::process::Command::new("docker")
+            .args(args)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| format!("docker {} timed out", args.join(" ")))?
+    .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+pub async fn inspect_running(container: &str) -> Result<Running, Failure> {
+    let fail = |e: String| {
+        Failure::new(
+            "scale",
+            format!("couldn't read how {container} was started: {e}"),
+        )
+    };
+    let json = docker_text(&["container", "inspect", container])
+        .await
+        .map_err(fail)?;
+    let image = serde_json::from_str::<Vec<serde_json::Value>>(&json)
+        .ok()
+        .and_then(|l| l.first()?.get("Image")?.as_str().map(str::to_string))
+        .unwrap_or_default();
+    let image_env = docker_text(&[
+        "image",
+        "inspect",
+        "--format",
+        "{{json .Config.Env}}",
+        &image,
+    ])
+    .await
+    .unwrap_or_else(|_| "null".into());
+    parse_running(&json, &image_env).ok_or_else(|| fail("unexpected docker output".into()))
+}
+
+/// The app's containers that are copies of one of its releases (by name:
+/// a release's container with `-c2` and on) but aren't copies the ledger
+/// knows of: left by a daemon stopped mid-scale. A release's own container
+/// is never one, whatever its commit looks like.
+fn strays(all: &[String], releases: &[String], keep: &[String]) -> Vec<String> {
+    all.iter()
+        .filter(|n| !releases.contains(n) && !keep.contains(n))
+        .filter(|n| releases.iter().any(|r| copy_number(r, n).is_some()))
+        .cloned()
+        .collect()
+}
+
+/// The copies the ledger doesn't know of are removed (within the app's
+/// lock, so never one a deploy is starting).
+pub(super) async fn sweep_strays(
+    service: &str,
+    releases: &[String],
+    keep: &[String],
+    progress: &Progress,
+) {
+    let label = format!("label={}={service}", container::APP_LABEL);
+    let Ok(names) = docker_text(&["ps", "-a", "--filter", &label, "--format", "{{.Names}}"]).await
+    else {
+        return;
+    };
+    let names: Vec<String> = names.lines().map(|l| l.trim().to_string()).collect();
+    for stray in strays(&names, releases, keep) {
+        progress
+            .line(format!(
+                "removing {stray}, a copy left from before that nothing sends requests to"
+            ))
+            .await;
+        container::remove(&stray, progress).await;
+    }
+}
+
+/// The local port for a new copy: its usual one, or the next that's free.
+async fn copy_port(container: &str, nth: u32, also_taken: &[u16]) -> Result<u16, Failure> {
+    let claimed = container::claimed_ports().await;
+    container::pick_port(releases::copy_port(container, nth), |port| {
+        claimed.contains(&port) || also_taken.contains(&port) || !container::port_is_free(port)
+    })
+    .ok_or_else(|| {
+        Failure::new(
+            "start",
+            "every local port ServerOS gives apps (20000 to 29999) is in use",
+        )
+    })
+}
+
+/// Everything a copy of a release needs to start like the release's own
+/// container.
+pub(super) struct CopyPlan<'a> {
+    pub service: &'a str,
+    pub image: &'a str,
+    pub env: &'a container::EnvPlan,
+    pub env_file: Option<&'a std::path::Path>,
+    pub volumes: &'a [(String, String)],
+    pub network: Option<&'a str>,
+    pub container_port: u16,
+    pub limits: Option<&'a ResourceLimits>,
+    pub health: Option<&'a HealthCheck>,
+    pub domains: &'a [String],
+}
+
+impl Deployer {
+    /// Starts copies of a release, numbered after the ones it has, until
+    /// it runs `total`. Each is health checked before the next starts. On
+    /// a failure the copies this started are removed again. `started` has
+    /// each one's name as soon as its container is made.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn start_copies(
+        &self,
+        plan: &CopyPlan<'_>,
+        primary: &str,
+        primary_port: u16,
+        existing: &[Copy],
+        count: u32,
+        started: &std::sync::Mutex<Vec<String>>,
+        cancel: &mut watch::Receiver<bool>,
+        progress: &Progress,
+    ) -> Result<Vec<Copy>, Failure> {
+        let mut taken: Vec<u16> = std::iter::once(primary_port)
+            .chain(existing.iter().map(|c| c.port))
+            .collect();
+        let mut used: Vec<u32> = existing
+            .iter()
+            .filter_map(|c| copy_number(primary, &c.container))
+            .collect();
+        let mut new: Vec<Copy> = Vec::new();
+        let log_rotation = !container::docker_sets_logging();
+        for _ in 0..count {
+            let nth = (2..).find(|n| !used.contains(n)).unwrap_or(2);
+            used.push(nth);
+            let name = copy_name(primary, nth);
+            let port = match copy_port(primary, nth, &taken).await {
+                Ok(port) => port,
+                Err(failure) => {
+                    for copy in &new {
+                        container::remove(&copy.container, progress).await;
+                    }
+                    return Err(failure);
+                }
+            };
+            taken.push(port);
+            progress
+                .line(format!(
+                    "starting copy {nth} of {} as {name} on port {port}",
+                    plan.service
+                ))
+                .await;
+            started
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(name.clone());
+            container::remove(&name, progress).await;
+            let run = RunSpec {
+                name: &name,
+                image: plan.image,
+                service: plan.service,
+                env: plan.env,
+                env_file: plan.env_file,
+                volumes: plan.volumes,
+                network: plan.network,
+                log_rotation,
+            };
+            let ran = container::run(
+                &run,
+                port,
+                plan.container_port,
+                plan.limits,
+                Duration::from_secs(120),
+                cancel,
+                progress,
+            )
+            .await;
+            let target = Target {
+                host_port: port,
+                container_port: Some(plan.container_port),
+                domains: plan.domains,
+            };
+            let checked = match ran {
+                Ok(()) => {
+                    let check = plan.health.cloned().unwrap_or_else(health::default_check);
+                    Self::check(&name, target, Some(&check), cancel, progress).await
+                }
+                Err(failure) => Err(failure),
+            };
+            if let Err(failure) = checked {
+                for copy in new
+                    .iter()
+                    .map(|c: &Copy| c.container.as_str())
+                    .chain([name.as_str()])
+                {
+                    container::remove(copy, progress).await;
+                }
+                return Err(Failure {
+                    message: format!(
+                        "copy {nth} of {} didn't start: {}",
+                        plan.service, failure.message
+                    ),
+                    ..failure
+                });
+            }
+            new.push(Copy {
+                container: name,
+                port,
+            });
+        }
+        Ok(new)
+    }
+
+    /// Takes copies out of the proxy, gives them `drain` to finish, and
+    /// stops and removes them. The proxy already sends them nothing when
+    /// this is called.
+    pub(super) async fn drain_copies(
+        &self,
+        copies: &[Copy],
+        drain: Duration,
+        cancel: &mut watch::Receiver<bool>,
+        progress: &Progress,
+    ) -> Vec<String> {
+        if copies.is_empty() {
+            return Vec::new();
+        }
+        progress
+            .line(format!(
+                "giving {} {} seconds to finish their requests before they stop",
+                copies
+                    .iter()
+                    .map(|c| c.container.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                drain.as_secs()
+            ))
+            .await;
+        tokio::time::sleep(drain).await;
+        let mut stopped = Vec::new();
+        for copy in copies {
+            if let Err(e) =
+                container::stop(&copy.container, Duration::from_secs(90), cancel, progress).await
+            {
+                progress
+                    .line(format!(
+                        "{} did not stop cleanly: {}",
+                        copy.container, e.message
+                    ))
+                    .await;
+            }
+            container::remove(&copy.container, progress).await;
+            stopped.push(copy.container.clone());
+        }
+        stopped
+    }
+
+    /// A copy plan for `release`, from its running container: refused for
+    /// an app that keeps data in volumes or bind mounts, since copies would
+    /// share it.
+    async fn plan_from_running(
+        &self,
+        service: &str,
+        release: &Release,
+    ) -> Result<(Running, container::EnvPlan, Option<std::path::PathBuf>), Failure> {
+        let running = inspect_running(&release.container).await?;
+        if !running.mounts.is_empty() {
+            return Err(Failure::new(
+                "scale",
+                format!(
+                    "{service} keeps data on the machine ({}), and copies of it would share it",
+                    running.mounts.join(", ")
+                ),
+            )
+            .with_next_step(
+                "Keep the app's data in a database or object storage instead, then scale it.",
+            ));
+        }
+        let env = container::plan_env(&running.env)?;
+        let env_file =
+            self.write_env(service, &release.commit, &super::docker_env_file(&env.file))?;
+        Ok((running, env, env_file))
+    }
+
+    /// Starts copies of a release that's running on its own (just rolled
+    /// back to) until it runs `total`, reading how to start them from its
+    /// container.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn copies_of_running(
+        &self,
+        service: &str,
+        release: &Release,
+        total: u32,
+        domains: &[String],
+        started: &std::sync::Mutex<Vec<String>>,
+        cancel: &mut watch::Receiver<bool>,
+        progress: &Progress,
+    ) -> Result<(Vec<Copy>, Option<String>), Failure> {
+        let wanted = total.saturating_sub(release.replicas());
+        if wanted == 0 {
+            return Ok((Vec::new(), None));
+        }
+        let (running, env, env_file) = self.plan_from_running(service, release).await?;
+        let limits = (!running.limits.is_empty()).then_some(&running.limits);
+        let _admit = ADMIT.lock().await;
+        let (count, note) = match room(&release.container, limits).await {
+            Some(room) if room.fits() < wanted => {
+                (room.fits(), Some(memory_note(service, wanted, room)))
+            }
+            _ => (wanted, None),
+        };
+        if let Some(note) = &note {
+            progress.line(note.clone()).await;
+        }
+        let container_port = release.container_port.unwrap_or(80);
+        let health = release.health.clone().unwrap_or_else(health::default_check);
+        let plan = CopyPlan {
+            service,
+            image: &running.image,
+            env: &env,
+            env_file: env_file.as_deref(),
+            volumes: &[],
+            network: running.network.as_deref(),
+            container_port,
+            limits,
+            health: Some(&health),
+            domains,
+        };
+        let copies = self
+            .start_copies(
+                &plan,
+                &release.container,
+                release.port,
+                &release.copies,
+                count,
+                started,
+                cancel,
+                progress,
+            )
+            .await?;
+        Ok((copies, note))
+    }
+
+    /// Runs the app's live release as `replicas` copies.
+    pub async fn scale(
+        &self,
+        ctx: &JobContext,
+        service: &str,
+        replicas: u32,
+        drain: Option<u32>,
+    ) -> Result<ScaleResult, Failure> {
+        let progress = &ctx.progress;
+        let mut cancel = ctx.cancel.clone();
+        if replicas == 0 {
+            return Err(
+                Failure::new("scale", "an app runs as one copy at the least")
+                    .with_next_step("Stop the app instead to take it offline."),
+            );
+        }
+        if replicas > MAX_REPLICAS {
+            return Err(Failure::new(
+                "scale",
+                format!("an app runs as {MAX_REPLICAS} copies at the most"),
+            ));
+        }
+        // Never waits behind a deploy or rollback: the panel asks again
+        // once it's over.
+        let lock = std::sync::Arc::clone(
+            APP_LOCKS
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .entry(service.to_string())
+                .or_default(),
+        );
+        let Ok(_lock) = lock.try_lock_owned() else {
+            return Err(Failure::new(
+                "busy",
+                format!("a deploy, rollback or scale of {service} is running, so it wasn't scaled"),
+            )
+            .with_next_step("Scale it again once that's finished."));
+        };
+
+        let ledger = ReleaseLedger::new(&self.state);
+        let release = ledger.current(service).ok_or_else(|| {
+            Failure::new("scale", format!("{service} has no live release to scale"))
+                .with_next_step("Deploy it first.")
+        })?;
+        let keep: Vec<String> = release.copies.iter().map(|c| c.container.clone()).collect();
+        let releases: Vec<String> = ledger
+            .load(service)
+            .releases
+            .iter()
+            .map(|r| r.container.clone())
+            .collect();
+        sweep_strays(service, &releases, &keep, progress).await;
+        if release.is_compose() {
+            return Err(
+                Failure::new("scale", "apps run from a Compose file can't be scaled here")
+                    .with_next_step("Set replicas in the Compose file instead."),
+            );
+        }
+        if !release.http {
+            return Err(Failure::new(
+                "scale",
+                format!("{service} has no health check, so a copy can't be told to be up before it's sent requests"),
+            )
+            .with_next_step("Give the app a health check and deploy it, then scale it."));
+        }
+        let proxy = self.proxy();
+        // Its domains as the proxy serves them now, read within the app's
+        // lock: the list a deploy saved may not be written yet.
+        let served = proxy
+            .our_sites()
+            .into_iter()
+            .find(|(stem, _)| *stem == crate::git::sanitise(service))
+            .map(|(_, site)| site);
+        if served.is_none() || proxy.backend == daemon_core::config::ProxyBackend::None {
+            return Err(Failure::new(
+                "scale",
+                format!("{service} isn't served by ServerOS's reverse proxy, which shares requests between copies"),
+            )
+            .with_next_step("Give the app a domain served by Caddy, nginx, Apache or Traefik, then scale it."));
+        }
+        let domains: &[String] = match &served {
+            Some(site) if site.port == release.port => &site.domains,
+            _ => &[],
+        };
+        if served.as_ref().is_none_or(|site| site.port != release.port) {
+            return Err(Failure::new(
+                "scale",
+                format!("the proxy isn't sending {service}'s domains to its live release"),
+            )
+            .with_next_step("Deploy the app again so the proxy serves it, then scale it."));
+        }
+        match container::state(&release.container).await {
+            Ok((status, _)) if status == "running" => {}
+            other => {
+                return Err(Failure::new(
+                    "scale",
+                    format!(
+                        "{service}'s live release isn't running ({}), so it can't be copied",
+                        other.map(|(s, _)| s).unwrap_or_else(|e| e)
+                    ),
+                )
+                .with_next_step("Start the app or deploy it again, then scale it."));
+            }
+        }
+
+        let have = release.replicas();
+        let short = &release.commit[..7.min(release.commit.len())];
+        let mut result = ScaleResult {
+            service: service.to_string(),
+            commit: release.commit.clone(),
+            replicas: have,
+            wanted: replicas,
+            copies: release.copies.clone(),
+            started: Vec::new(),
+            stopped: Vec::new(),
+            note: None,
+            memory: None,
+        };
+        if replicas == have {
+            progress
+                .line(format!(
+                    "{service} already runs as {have} {}",
+                    copies_word(have)
+                ))
+                .await;
+            return Ok(result);
+        }
+
+        // A proxy set up by an older daemon may lack what sharing requests
+        // needs (Apache's balancer modules): the install check turns it on.
+        proxy.ensure_installed(&mut cancel, progress).await?;
+
+        if replicas > have {
+            progress.phase("start", Some(20)).await;
+            progress
+                .line(format!(
+                    "scaling {service} up from {have} to {replicas} copies of release {short}"
+                ))
+                .await;
+            let (running, env, env_file) = self.plan_from_running(service, &release).await?;
+            let limits = (!running.limits.is_empty()).then_some(&running.limits);
+            let mut count = replicas - have;
+            let _admit = ADMIT.lock().await;
+            if let Some(room) = room(&release.container, limits).await {
+                result.memory = Some(room);
+                progress
+                    .line(format!(
+                        "the machine has {} MB of memory free, keeps {} MB for everything else, and counts {} MB a copy",
+                        room.available_mb, room.reserve_mb, room.per_copy_mb
+                    ))
+                    .await;
+                if room.fits() == 0 {
+                    return Err(Failure::new("memory", memory_note(service, count, room))
+                        .with_next_step(
+                            "Free some memory on the machine, or give it more, then scale again.",
+                        ));
+                }
+                if room.fits() < count {
+                    let note = memory_note(service, count, room);
+                    progress.line(note.clone()).await;
+                    result.note = Some(note);
+                    count = room.fits();
+                }
+            }
+            let container_port = release.container_port.unwrap_or(80);
+            let health = release.health.clone().unwrap_or_else(health::default_check);
+            let plan = CopyPlan {
+                service,
+                image: &running.image,
+                env: &env,
+                env_file: env_file.as_deref(),
+                volumes: &[],
+                network: running.network.as_deref(),
+                container_port,
+                limits,
+                health: Some(&health),
+                domains,
+            };
+            let started = std::sync::Mutex::new(Vec::new());
+            let new = self
+                .start_copies(
+                    &plan,
+                    &release.container,
+                    release.port,
+                    &release.copies,
+                    count,
+                    &started,
+                    &mut cancel,
+                    progress,
+                )
+                .await?;
+
+            progress.phase("proxy", Some(80)).await;
+            let all: Vec<Copy> = release
+                .copies
+                .iter()
+                .cloned()
+                .chain(new.iter().cloned())
+                .collect();
+            let ports: Vec<u16> = std::iter::once(release.port)
+                .chain(all.iter().map(|c| c.port))
+                .collect();
+            if let Err(failure) = proxy
+                .publish(service, domains, &ports, None, &mut cancel, progress)
+                .await
+            {
+                for copy in &new {
+                    container::remove(&copy.container, progress).await;
+                }
+                return Err(failure);
+            }
+            ledger
+                .set_copies(service, &release.commit, all.clone())
+                .map_err(|e| Failure::new("record", e.to_string()))?;
+            result.replicas = 1 + all.len() as u32;
+            result.started = new.iter().map(|c| c.container.clone()).collect();
+            result.copies = all;
+            progress
+                .line(format!(
+                    "{service} runs as {} {} now, and the proxy shares requests between them",
+                    result.replicas,
+                    copies_word(result.replicas)
+                ))
+                .await;
+            return Ok(result);
+        }
+
+        progress.phase("proxy", Some(30)).await;
+        let drop = (have - replicas) as usize;
+        let keep_count = release.copies.len() - drop;
+        let (kept, leaving) = release.copies.split_at(keep_count);
+        progress
+            .line(format!(
+                "scaling {service} down from {have} to {replicas} copies: taking {} out of the proxy first",
+                leaving
+                    .iter()
+                    .map(|c| c.container.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))
+            .await;
+        let ports: Vec<u16> = std::iter::once(release.port)
+            .chain(kept.iter().map(|c| c.port))
+            .collect();
+        proxy
+            .publish(service, domains, &ports, None, &mut cancel, progress)
+            .await?;
+        ledger
+            .set_copies(service, &release.commit, kept.to_vec())
+            .map_err(|e| Failure::new("record", e.to_string()))?;
+
+        progress.phase("drain", Some(60)).await;
+        let drain = drain
+            .map(|s| Duration::from_secs(s as u64))
+            .unwrap_or(DEFAULT_DRAIN)
+            .min(MAX_DRAIN);
+        let (_tx, mut never) = super::never();
+        result.stopped = self
+            .drain_copies(leaving, drain, &mut never, progress)
+            .await;
+        result.replicas = replicas;
+        result.copies = kept.to_vec();
+        progress
+            .line(format!(
+                "{service} runs as {replicas} {} now",
+                copies_word(replicas)
+            ))
+            .await;
+        Ok(result)
+    }
+}
+
+fn copies_word(n: u32) -> &'static str {
+    if n == 1 {
+        "copy"
+    } else {
+        "copies"
+    }
+}
+
+pub(super) fn memory_note(service: &str, wanted: u32, room: Room) -> String {
+    let fits = room.fits();
+    let what = match fits {
+        0 => "none fit".to_string(),
+        1 => "only 1 fits".to_string(),
+        n => format!("only {n} fit"),
+    };
+    format!(
+        "{wanted} more {} of {service} would need about {} MB, and the machine has {} MB to spare after keeping {} MB free, so {what}",
+        copies_word(wanted),
+        room.per_copy_mb * wanted as u64,
+        room.available_mb.saturating_sub(room.reserve_mb),
+        room.reserve_mb
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copies_are_named_after_their_release_and_numbered_from_two() {
+        assert_eq!(copy_name("serveros-shop-abc", 2), "serveros-shop-abc-c2");
+        assert_eq!(
+            copy_number("serveros-shop-abc", "serveros-shop-abc-c3"),
+            Some(3)
+        );
+        assert_eq!(
+            copy_number("serveros-shop-abc", "serveros-shop-abc-b-c3"),
+            None
+        );
+        assert_eq!(
+            copy_number("serveros-shop-abc", "serveros-shop-abc-c1"),
+            None
+        );
+        assert_eq!(copy_number("serveros-shop-abc", "serveros-shop-abc"), None);
+    }
+
+    #[test]
+    fn memory_is_read_from_meminfo_and_a_tenth_is_kept_free() {
+        let text = "MemTotal:        4030000 kB\nMemFree:          100000 kB\nMemAvailable:    2048000 kB\n";
+        assert_eq!(parse_meminfo(text), Some((3935, 2000)));
+        assert_eq!(reserve_mb(3935), 393);
+        assert_eq!(reserve_mb(1000), 256);
+        assert_eq!(parse_meminfo("MemTotal: 1 kB\n"), None);
+    }
+
+    #[test]
+    fn a_copy_counts_its_limit_or_what_it_uses_with_room_to_grow() {
+        assert_eq!(per_copy_mb(Some(512), Some(100)), 512);
+        assert_eq!(per_copy_mb(None, Some(400)), 500);
+        assert_eq!(per_copy_mb(Some(256), Some(400)), 500);
+        assert_eq!(per_copy_mb(None, None), MIN_COPY_MB);
+        assert_eq!(per_copy_mb(None, Some(10)), MIN_COPY_MB);
+    }
+
+    #[test]
+    fn only_as_many_copies_as_fit_beside_the_reserve() {
+        let room = Room {
+            available_mb: 1000,
+            reserve_mb: 256,
+            per_copy_mb: 200,
+        };
+        assert_eq!(room.fits(), 3);
+        let full = Room {
+            available_mb: 200,
+            reserve_mb: 256,
+            per_copy_mb: 64,
+        };
+        assert_eq!(full.fits(), 0);
+        assert!(memory_note("shop", 4, room).contains("only 3 fit"));
+        assert!(memory_note("shop", 1, full).contains("none fit"));
+    }
+
+    #[test]
+    fn docker_stats_memory_reads_in_mb() {
+        assert_eq!(parse_mem_usage("12.5MiB / 1.944GiB"), Some(13));
+        assert_eq!(parse_mem_usage("1.5GiB / 4GiB"), Some(1536));
+        assert_eq!(parse_mem_usage("900KiB / 4GiB"), Some(1));
+        assert_eq!(parse_mem_usage("0B / 0B"), Some(0));
+        assert_eq!(parse_mem_usage("--"), None);
+    }
+
+    #[test]
+    fn a_running_container_reads_back_without_its_images_own_settings() {
+        let container = r#"[{
+            "Image": "sha256:abc",
+            "Config": {"Image": "serveros/shop:abc", "Env": ["PATH=/usr/bin", "PORT=3000", "SECRET=a=b", "LANG=C.UTF-8"]},
+            "Mounts": [],
+            "HostConfig": {"NanoCpus": 500000000, "Memory": 268435456},
+            "NetworkSettings": {"Networks": {"bridge": {}, "serveros": {}}}
+        }]"#;
+        let image = r#"["PATH=/usr/bin","LANG=en_US.UTF-8"]"#;
+        let running = parse_running(container, image).unwrap();
+        // Its exact image, not the tag, which a rebuild may have moved.
+        assert_eq!(running.image, "sha256:abc");
+        assert_eq!(
+            running.env,
+            BTreeMap::from([
+                ("LANG".to_string(), "C.UTF-8".to_string()),
+                ("PORT".to_string(), "3000".to_string()),
+                ("SECRET".to_string(), "a=b".to_string()),
+            ])
+        );
+        assert_eq!(running.network.as_deref(), Some("serveros"));
+        assert_eq!(running.limits.cpu_millis, Some(500));
+        assert_eq!(running.limits.memory_mb, Some(256));
+        assert!(running.mounts.is_empty());
+
+        let with_data = r#"[{
+            "Config": {"Image": "x", "Env": null},
+            "Mounts": [{"Type": "volume", "Name": "serveros-shop-data", "Source": "/var/lib/docker/volumes/x", "Destination": "/data"},
+                       {"Type": "bind", "Source": "/srv/uploads", "Destination": "/uploads"}],
+            "HostConfig": {},
+            "NetworkSettings": {"Networks": {"bridge": {}}}
+        }]"#;
+        let running = parse_running(with_data, "null").unwrap();
+        assert_eq!(
+            running.mounts,
+            vec![
+                "volume serveros-shop-data:/data",
+                "bind /srv/uploads:/uploads"
+            ]
+        );
+        assert_eq!(running.network, None);
+        assert!(running.limits.is_empty());
+    }
+
+    #[test]
+    fn strays_are_copies_the_ledger_does_not_know() {
+        // A release whose commit starts with c and digits looks like a
+        // copy by its name alone, and is never taken for one.
+        let all = vec![
+            "serveros-shop-abc".to_string(),
+            "serveros-shop-abc-c2".to_string(),
+            "serveros-shop-abc-c3".to_string(),
+            "serveros-shop-abc-b".to_string(),
+            "serveros-shop-abc-release".to_string(),
+            "serveros-shop-c12345678901".to_string(),
+            "serveros-shop-c12345678901-c2".to_string(),
+        ];
+        let releases = vec![
+            "serveros-shop-abc".to_string(),
+            "serveros-shop-c12345678901".to_string(),
+        ];
+        assert_eq!(
+            strays(&all, &releases, &["serveros-shop-abc-c2".to_string()]),
+            vec![
+                "serveros-shop-abc-c3".to_string(),
+                "serveros-shop-c12345678901-c2".to_string()
+            ]
+        );
+    }
+}

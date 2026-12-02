@@ -34,7 +34,7 @@ endif
 
 TARGETS := x86_64-unknown-linux-musl aarch64-unknown-linux-musl
 
-.PHONY: build test check clippy fmt release gateway linux-check messy-check e2e-networks e2e-deploys clean
+.PHONY: build test check clippy fmt release gateway linux-check messy-check e2e-networks e2e-deploys e2e-scaling clean
 
 build:
 	cargo build --workspace
@@ -90,6 +90,12 @@ e2e-networks:
 ## STORE=classic for Docker's pre-containerd image store.
 e2e-deploys:
 	tests/e2e/deploys/run.sh
+
+## Scaling end to end: an app behind real Caddy scaled up and down,
+## deployed and rolled back under steady load, with every request counted:
+## one that fails fails the test.
+e2e-scaling:
+	tests/e2e/scaling/run.sh
 
 clean:
 	cargo clean

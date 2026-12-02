@@ -375,9 +375,24 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
                 },
             };
             let grant = authorize(Operation::Service(op))?;
-            let result = lifecycle(&managed, Some(action), None)
+            let mut result = lifecycle(&managed, Some(action), None)
                 .await
                 .map_err(explain_wings_mount);
+            if let (Ok(_), RunBy::Docker { container }) = (&result, &managed.run_by) {
+                let verb = match action {
+                    ServiceAction::Start => Some("start"),
+                    ServiceAction::Stop => Some("stop"),
+                    ServiceAction::Restart => Some("restart"),
+                    ServiceAction::Reload => None,
+                };
+                if let Some(verb) = verb {
+                    if let Err(failure) =
+                        super::service_ops::act_on_copies(&app, &ctx, container, verb).await
+                    {
+                        result = Err(failure);
+                    }
+                }
+            }
             grant.finish(&result.as_ref().map(|_| ()), None);
             result
         }
@@ -907,6 +922,14 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
                     name: result.container.clone(),
                 },
             );
+            for copy in &result.copies {
+                let _ = daemon_uninstall::Manifest::record(
+                    &manifest,
+                    daemon_uninstall::Artifact::Container {
+                        name: copy.container.clone(),
+                    },
+                );
+            }
             let proxy = app.deployer.proxy();
             // None, or a proxy that could not be attached, wrote no site file.
             if !spec.domains.is_empty()
@@ -1002,6 +1025,40 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
             Ok(serde_json::to_value(result?).unwrap_or(Value::Null))
         }
 
+        Job::Scale {
+            service,
+            replicas,
+            drain_secs,
+        } => {
+            let grant = authorize(Operation::Deploy(DeployOp::Scale {
+                service: service.clone(),
+            }))?;
+            let result = app
+                .deployer
+                .scale(&ctx, &service, replicas, drain_secs)
+                .await;
+            grant.finish(
+                &result.as_ref().map(|_| ()),
+                result
+                    .as_ref()
+                    .ok()
+                    .map(|r| format!("{} copies", r.replicas))
+                    .as_deref(),
+            );
+            let result = result?;
+            let manifest = app.paths.manifest_file();
+            for name in &result.started {
+                let _ = daemon_uninstall::Manifest::record(
+                    &manifest,
+                    daemon_uninstall::Artifact::Container { name: name.clone() },
+                );
+            }
+            // A fresh look, so the panel sees the copies (and their usage)
+            // without waiting for the next scan.
+            app.discovery_wake.notify_one();
+            Ok(serde_json::to_value(result).unwrap_or(Value::Null))
+        }
+
         Job::Rollback {
             service,
             release,
@@ -1022,6 +1079,17 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
                 .rollback(&ctx, &service, release.as_deref(), &domains)
                 .await;
             grant.finish(&result.as_ref().map(|_| ()), None);
+            if let Ok(rolled) = &result {
+                let manifest = app.paths.manifest_file();
+                for copy in &rolled.copies {
+                    let _ = daemon_uninstall::Manifest::record(
+                        &manifest,
+                        daemon_uninstall::Artifact::Container {
+                            name: copy.container.clone(),
+                        },
+                    );
+                }
+            }
             let mut value = serde_json::to_value(result?).unwrap_or(Value::Null);
 
             // Then the data, from before the deploy that's been undone. Each
