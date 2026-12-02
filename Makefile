@@ -34,7 +34,7 @@ endif
 
 TARGETS := x86_64-unknown-linux-musl aarch64-unknown-linux-musl
 
-.PHONY: build test check clippy fmt release gateway linux-check messy-check e2e-networks e2e-deploys e2e-scaling proxy-configs clean
+.PHONY: build test check clippy fmt release gateway linux-check messy-check e2e-networks e2e-deploys e2e-scaling e2e-multi proxy-configs clean
 
 build:
 	cargo build --workspace
@@ -102,6 +102,13 @@ e2e-scaling:
 ## reach every copy.
 proxy-configs:
 	tests/e2e/proxy-configs/run.sh
+
+## Copies on other machines end to end: three machines joined over real
+## WireGuard, one serving the domain with Caddy and two running copies for
+## it, under steady load while copies are added, taken away, moved to a new
+## version and one machine is switched off. One failed request fails it.
+e2e-multi:
+	tests/e2e/multi/run.sh
 
 clean:
 	cargo clean

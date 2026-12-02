@@ -1143,17 +1143,39 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
             Ok(serde_json::to_value(result?).unwrap_or(Value::Null))
         }
 
+        Job::Upstreams { service, remote } => {
+            let grant = authorize(Operation::Deploy(DeployOp::WriteProxyConfig {
+                service: service.clone(),
+            }))?;
+            let result = app.deployer.upstreams(&ctx, &service, &remote).await;
+            grant.finish(
+                &result.as_ref().map(|_| ()),
+                Some(&format!("{} on other machines", remote.len())),
+            );
+            Ok(serde_json::to_value(result?).unwrap_or(Value::Null))
+        }
+
+        Job::Retire { service } => {
+            let grant = authorize(Operation::Deploy(DeployOp::Scale {
+                service: service.clone(),
+            }))?;
+            let result = app.deployer.retire(&ctx, &service).await;
+            grant.finish(&result.as_ref().map(|_| ()), None);
+            Ok(serde_json::to_value(result?).unwrap_or(Value::Null))
+        }
+
         Job::Scale {
             service,
             replicas,
             drain_secs,
+            elsewhere,
         } => {
             let grant = authorize(Operation::Deploy(DeployOp::Scale {
                 service: service.clone(),
             }))?;
             let result = app
                 .deployer
-                .scale(&ctx, &service, replicas, drain_secs)
+                .scale(&ctx, &service, replicas, drain_secs, elsewhere)
                 .await;
             grant.finish(
                 &result.as_ref().map(|_| ()),
