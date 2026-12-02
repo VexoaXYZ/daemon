@@ -445,6 +445,61 @@ pub(super) async fn sweep_strays(
     }
 }
 
+/// Whether `name`, by its name alone, is a copy of one of `service`'s
+/// releases: `serveros-<app>-<commit>`, or that with `-b`, then `-c2` on.
+fn is_copy_name(service: &str, name: &str) -> bool {
+    let Some((base, nth)) = name.rsplit_once("-c") else {
+        return false;
+    };
+    if nth.is_empty()
+        || !nth.bytes().all(|b| b.is_ascii_digit())
+        || nth.parse::<u32>().map_or(true, |n| n < 2)
+    {
+        return false;
+    }
+    let prefix = format!("serveros-{}-", crate::git::sanitise(service));
+    let Some(rest) = base.strip_prefix(&prefix) else {
+        return false;
+    };
+    let commit = rest.strip_suffix("-b").unwrap_or(rest);
+    (7..=12).contains(&commit.len())
+        && commit
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// The host ports in `docker inspect`'s `HostConfig.PortBindings`.
+fn bound_ports(json: &str) -> Vec<u16> {
+    serde_json::from_str::<Option<BTreeMap<String, Option<Vec<serde_json::Value>>>>>(json.trim())
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+        .into_values()
+        .flatten()
+        .flatten()
+        .filter_map(|b| b.get("HostPort")?.as_str()?.parse().ok())
+        .collect()
+}
+
+/// Copies to remove when the daemon starts: named as a copy of one of the
+/// app's releases, but neither a copy the ledger keeps for its live release
+/// nor on a port the proxy sends the app to. Left by a daemon stopped, or a
+/// job cut off, partway through a scale, or by a deploy killed before its
+/// release was recorded.
+fn orphans(
+    service: &str,
+    containers: &[(String, Vec<u16>)],
+    kept: &[String],
+    routed: &[u16],
+) -> Vec<String> {
+    containers
+        .iter()
+        .filter(|(name, _)| is_copy_name(service, name) && !kept.contains(name))
+        .filter(|(_, ports)| !ports.iter().any(|p| routed.contains(p)))
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
 /// The local port for a new copy: its usual one, or the next that's free.
 async fn copy_port(container: &str, nth: u32, also_taken: &[u16]) -> Result<u16, Failure> {
     let claimed = container::claimed_ports().await;
@@ -703,6 +758,74 @@ impl Deployer {
             )
             .await?;
         Ok(copies)
+    }
+
+    /// Removes copies nothing knows of, for every app, when the daemon
+    /// starts. An app a job holds is left alone. Returns what was removed.
+    pub async fn reconcile_copies(&self) -> Vec<String> {
+        let format = format!("{{{{.Names}}}}\t{{{{.Label \"{}\"}}}}", container::APP_LABEL);
+        let filter = format!("label={}", container::APP_LABEL);
+        let Ok(list) = docker_text(&["ps", "-a", "--filter", &filter, "--format", &format]).await
+        else {
+            return Vec::new();
+        };
+        let mut by_app: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for line in list.lines() {
+            if let Some((name, service)) = line.trim().split_once('\t') {
+                if !service.is_empty() && is_copy_name(service, name) {
+                    by_app
+                        .entry(service.to_string())
+                        .or_default()
+                        .push(name.to_string());
+                }
+            }
+        }
+        let ledger = ReleaseLedger::new(&self.state);
+        let sites = self.proxy().our_sites();
+        let mut removed = Vec::new();
+        for (service, names) in by_app {
+            let lock = std::sync::Arc::clone(
+                APP_LOCKS
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .entry(service.clone())
+                    .or_default(),
+            );
+            let Ok(_lock) = lock.try_lock_owned() else {
+                continue;
+            };
+            let kept: Vec<String> = ledger
+                .current(&service)
+                .map(|r| r.copies.into_iter().map(|c| c.container).collect())
+                .unwrap_or_default();
+            let routed: Vec<u16> = sites
+                .iter()
+                .find(|(stem, _)| *stem == crate::git::sanitise(&service))
+                .map(|(_, site)| site.ports())
+                .unwrap_or_default();
+            let mut containers = Vec::new();
+            for name in names {
+                // A copy whose ports can't be read is kept.
+                let Ok(json) = docker_text(&[
+                    "container",
+                    "inspect",
+                    "--format",
+                    "{{json .HostConfig.PortBindings}}",
+                    &name,
+                ])
+                .await
+                else {
+                    continue;
+                };
+                containers.push((name, bound_ports(&json)));
+            }
+            for name in orphans(&service, &containers, &kept, &routed) {
+                if docker_text(&["rm", "-f", &name]).await.is_ok() {
+                    removed.push(name);
+                }
+            }
+        }
+        removed
     }
 
     /// Runs the app's live release as `replicas` copies.
@@ -1243,6 +1366,64 @@ mod tests {
         assert!(ADMIT.try_lock().is_ok());
         drop(promise);
         assert_eq!(*PROMISED_MB.lock().unwrap(), before);
+    }
+
+    #[test]
+    fn copies_are_told_by_name_from_releases_and_other_apps() {
+        for copy in [
+            "serveros-shop-abcdef123456-c2",
+            "serveros-shop-abcdef123456-b-c3",
+            "serveros-shop-a1b2c3d-c20",
+            "serveros-shop-c12345678901-c2",
+        ] {
+            assert!(is_copy_name("shop", copy), "{copy}");
+        }
+        for other in [
+            "serveros-shop-abcdef123456",
+            "serveros-shop-abcdef123456-b",
+            "serveros-shop-c1234567",
+            "serveros-shop-c12345678901",
+            "serveros-shop-abcdef123456-c1",
+            "serveros-shop-abcdef123456-c",
+            "serveros-shop-abcdef123456-c+2",
+            "serveros-shop-api-abcdef123456-c2",
+            "serveros-shop-abcdef1234567-c2",
+            "serveros-shop-ABCDEF123456-c2",
+            "serveros-shop-abcdef123456-release-c2",
+            "shop-abcdef123456-c2",
+        ] {
+            assert!(!is_copy_name("shop", other), "{other}");
+        }
+        assert!(is_copy_name("shop-api", "serveros-shop-api-abcdef123456-c2"));
+    }
+
+    #[test]
+    fn only_copies_neither_kept_nor_routed_are_orphans() {
+        assert_eq!(
+            bound_ports(r#"{"8000/tcp":[{"HostIp":"127.0.0.1","HostPort":"23104"}]}"#),
+            vec![23104]
+        );
+        assert_eq!(bound_ports("null"), Vec::<u16>::new());
+        assert_eq!(bound_ports("{}"), Vec::<u16>::new());
+        let containers = vec![
+            ("serveros-shop-abcdef123456".to_string(), vec![21000]),
+            ("serveros-shop-abcdef123456-c2".to_string(), vec![21001]),
+            ("serveros-shop-abcdef123456-c3".to_string(), vec![21002]),
+            ("serveros-shop-abcdef123456-c4".to_string(), vec![21003]),
+            ("serveros-shop-0123456789ab-c2".to_string(), vec![]),
+        ];
+        assert_eq!(
+            orphans(
+                "shop",
+                &containers,
+                &["serveros-shop-abcdef123456-c2".to_string()],
+                &[21000, 21001, 21003],
+            ),
+            vec![
+                "serveros-shop-abcdef123456-c3".to_string(),
+                "serveros-shop-0123456789ab-c2".to_string()
+            ]
+        );
     }
 
     #[test]
