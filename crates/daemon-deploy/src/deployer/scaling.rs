@@ -18,9 +18,70 @@ use crate::container::{self, RunSpec};
 use crate::health::{self, Target};
 use crate::releases::{self, Copy, Release, ReleaseLedger};
 
-/// Held from reading free memory until the copies it allowed have started,
-/// by every app on the machine, so two never count the same memory.
-pub(super) static ADMIT: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(Default::default);
+/// Held while one app reads the machine's free memory and promises some
+/// of it to the copies it's about to start, so two never count the same
+/// memory. Only that long: the copies then start without it.
+static ADMIT: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(Default::default);
+
+/// How long an app waits for another to finish counting memory.
+const ADMIT_WAIT: Duration = Duration::from_secs(90);
+
+/// Memory promised to copies that are starting, in MB: free memory as the
+/// machine reports it doesn't count them until they've started.
+static PROMISED_MB: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
+
+/// Memory kept for copies until they've started (or failed to): dropped,
+/// it's given back.
+pub(super) struct Promise(u64);
+
+impl Drop for Promise {
+    fn drop(&mut self) {
+        let mut promised = PROMISED_MB.lock().unwrap_or_else(|p| p.into_inner());
+        *promised = promised.saturating_sub(self.0);
+    }
+}
+
+/// The machine's room for copies of `container`, less what's promised to
+/// copies still starting, read while no other app reads it.
+pub(super) struct Admission {
+    _admit: tokio::sync::MutexGuard<'static, ()>,
+    pub room: Option<Room>,
+}
+
+impl Admission {
+    /// Keeps the memory `count` copies need until the promise is dropped,
+    /// and lets the next app count what's left.
+    pub fn promise(self, count: u32) -> Promise {
+        let mb = self.room.map_or(0, |r| r.per_copy_mb * count as u64);
+        *PROMISED_MB.lock().unwrap_or_else(|p| p.into_inner()) += mb;
+        Promise(mb)
+    }
+}
+
+pub(super) async fn admit(
+    service: &str,
+    container: &str,
+    limits: Option<&ResourceLimits>,
+) -> Result<Admission, Failure> {
+    let admit = tokio::time::timeout(ADMIT_WAIT, ADMIT.lock())
+        .await
+        .map_err(|_| {
+            Failure::new(
+                "busy",
+                format!("another app was still counting the machine's memory, so no copies of {service} were started"),
+            )
+            .with_next_step("Try again in a minute.")
+        })?;
+    let room = room(container, limits).await.map(|mut room| {
+        let promised = *PROMISED_MB.lock().unwrap_or_else(|p| p.into_inner());
+        room.available_mb = room.available_mb.saturating_sub(promised);
+        room
+    });
+    Ok(Admission {
+        _admit: admit,
+        room,
+    })
+}
 
 /// The most copies an app runs.
 pub const MAX_REPLICAS: u32 = 20;
@@ -610,10 +671,11 @@ impl Deployer {
         }
         let (running, env, env_file) = self.plan_from_running(service, release).await?;
         let limits = (!running.limits.is_empty()).then_some(&running.limits);
-        let _admit = ADMIT.lock().await;
-        if let Some(room) = room(&release.container, limits).await {
+        let admission = admit(service, &release.container, limits).await?;
+        if let Some(room) = admission.room {
             room_for_all(service, wanted, room)?;
         }
+        let _promise = admission.promise(wanted);
         let container_port = release.container_port.unwrap_or(80);
         let health = release.health.clone().unwrap_or_else(health::default_check);
         let plan = CopyPlan {
@@ -849,8 +911,8 @@ impl Deployer {
             let (running, env, env_file) = self.plan_from_running(service, &release).await?;
             let limits = (!running.limits.is_empty()).then_some(&running.limits);
             let mut count = replicas - have;
-            let _admit = ADMIT.lock().await;
-            if let Some(room) = room(&release.container, limits).await {
+            let admission = admit(service, &release.container, limits).await?;
+            if let Some(room) = admission.room {
                 result.memory = Some(room);
                 progress
                     .line(format!(
@@ -871,6 +933,7 @@ impl Deployer {
                     count = room.fits();
                 }
             }
+            let _promise = admission.promise(count);
             let container_port = release.container_port.unwrap_or(80);
             let health = release.health.clone().unwrap_or_else(health::default_check);
             let plan = CopyPlan {
@@ -1160,6 +1223,26 @@ mod tests {
         assert_eq!(drain_time(Some(2)), Duration::from_secs(3));
         assert_eq!(drain_time(Some(30)), Duration::from_secs(30));
         assert_eq!(drain_time(Some(9000)), Duration::from_secs(300));
+    }
+
+    #[test]
+    fn memory_promised_to_starting_copies_is_kept_until_they_start() {
+        let room = Room {
+            available_mb: 1000,
+            reserve_mb: 256,
+            per_copy_mb: 200,
+        };
+        let before = *PROMISED_MB.lock().unwrap();
+        let promise = Admission {
+            _admit: ADMIT.try_lock().unwrap(),
+            room: Some(room),
+        }
+        .promise(3);
+        assert_eq!(*PROMISED_MB.lock().unwrap(), before + 600);
+        // The lock is let go as soon as the memory is promised.
+        assert!(ADMIT.try_lock().is_ok());
+        drop(promise);
+        assert_eq!(*PROMISED_MB.lock().unwrap(), before);
     }
 
     #[test]

@@ -1272,10 +1272,11 @@ impl Deployer {
                         .filter(|p| !p.is_compose())
                         .map(|p| p.container.clone())
                         .unwrap_or_else(|| name.clone());
-                    let _admit = scaling::ADMIT.lock().await;
-                    if let Some(room) = scaling::room(&sized_by, limits.as_ref()).await {
+                    let admission = scaling::admit(service, &sized_by, limits.as_ref()).await?;
+                    if let Some(room) = admission.room {
                         scaling::room_for_all(service, count, room)?;
                     }
+                    let _promise = admission.promise(count);
                     let plan = scaling::CopyPlan {
                         service,
                         image: &tag,
