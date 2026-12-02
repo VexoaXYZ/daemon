@@ -740,12 +740,22 @@ impl Deployer {
         // A copy that died (it crashed, or Docker or the machine restarted
         // without it) still counts as a copy in the ledger. Take it out of
         // the proxy and forget it, so the steps below start a new one.
+        // Only one that's gone, exited or dead: one restarting or paused
+        // is left alone, and one that can't be read fails the job.
         let mut alive = Vec::new();
         let mut dead = Vec::new();
         for copy in &release.copies {
-            match container::state(&copy.container).await {
-                Ok((status, _)) if status == "running" => alive.push(copy.clone()),
-                _ => dead.push(copy.clone()),
+            let state = container::state(&copy.container).await;
+            match copy_is_gone(&state) {
+                Ok(true) => dead.push(copy.clone()),
+                Ok(false) => alive.push(copy.clone()),
+                Err(e) => {
+                    return Err(Failure::new(
+                        "scale",
+                        format!("couldn't tell whether {} is running: {e}", copy.container),
+                    )
+                    .with_next_step("Check Docker on the machine, then scale again."))
+                }
             }
         }
         if !dead.is_empty() {
@@ -949,6 +959,18 @@ fn copies_word(n: u32) -> &'static str {
     }
 }
 
+/// Whether a copy, from `container::state`, is gone and to be replaced:
+/// only when Docker has no such container, or it exited or is dead. One
+/// restarting, paused or just created is kept, and any other error is
+/// passed on, since it says nothing about the copy.
+fn copy_is_gone(state: &Result<(String, u64), String>) -> Result<bool, String> {
+    match state {
+        Ok((status, _)) => Ok(matches!(status.as_str(), "exited" | "dead")),
+        Err(e) if e.to_ascii_lowercase().contains("no such container") => Ok(true),
+        Err(e) => Err(e.clone()),
+    }
+}
+
 /// A deploy or rollback starts the new release's copies beside the live
 /// release's, and never runs fewer than it was asked for: without room for
 /// all of them it fails, before anything is moved.
@@ -1054,6 +1076,27 @@ mod tests {
         assert_eq!(failure.phase, "memory");
         assert!(failure.message.contains("only 3 fit"), "{}", failure.message);
         assert!(failure.message.contains("left serving"), "{}", failure.message);
+    }
+
+    #[test]
+    fn only_a_copy_that_is_gone_exited_or_dead_is_replaced() {
+        let state = |s: &str| Ok((s.to_string(), 0));
+        assert_eq!(copy_is_gone(&state("exited")), Ok(true));
+        assert_eq!(copy_is_gone(&state("dead")), Ok(true));
+        for kept in ["running", "restarting", "paused", "created"] {
+            assert_eq!(copy_is_gone(&state(kept)), Ok(false), "{kept}");
+        }
+        assert_eq!(
+            copy_is_gone(&Err(
+                "Error response from daemon: No such container: serveros-shop-abc-c2".into()
+            )),
+            Ok(true)
+        );
+        assert!(copy_is_gone(&Err("docker container inspect timed out".into())).is_err());
+        assert!(copy_is_gone(&Err(
+            "Cannot connect to the Docker daemon at unix:///var/run/docker.sock".into()
+        ))
+        .is_err());
     }
 
     #[test]

@@ -78,9 +78,11 @@ are stopped (`docker stop`, 30 seconds before they're killed) and removed.
 ## A copy that stopped
 
 A copy that crashed, or that Docker or the machine restarted without, still
-counts in the ledger. Every `scale` job reads each copy first: one that
-isn't running is taken out of the proxy, forgotten and removed, and then the
-job starts as many as `replicas` asks for. So a `scale` to the count the app
+counts in the ledger. Every `scale` job reads each copy first: one that's
+gone, exited or dead is taken out of the proxy, forgotten and removed, and
+then the job starts as many as `replicas` asks for. One that's restarting
+or paused is left as it is, and one Docker can't say anything about fails
+the job, so nothing is removed on a guess. So a `scale` to the count the app
 already has starts copies that stopped again; the panel sends one when its
 list of the machine's services is missing a copy.
 
