@@ -1270,6 +1270,7 @@ impl Deployer {
                         .filter(|p| !p.is_compose())
                         .map(|p| p.container.clone())
                         .unwrap_or_else(|| name.clone());
+                    let _admit = scaling::ADMIT.lock().await;
                     if let Some(room) = scaling::room(&sized_by, limits.as_ref()).await {
                         if room.fits() < count {
                             let note = scaling::memory_note(service, count, room);

@@ -5,6 +5,7 @@
 //! never waits for one: it's refused while one runs.
 
 use std::collections::BTreeMap;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use daemon_jobs::{Failure, JobContext, Progress};
@@ -16,6 +17,10 @@ use super::{Deployer, APP_LOCKS};
 use crate::container::{self, RunSpec};
 use crate::health::{self, Target};
 use crate::releases::{self, Copy, Release, ReleaseLedger};
+
+/// Held from reading free memory until the copies it allowed have started,
+/// by every app on the machine, so two never count the same memory.
+pub(super) static ADMIT: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(Default::default);
 
 /// The most copies an app runs.
 pub const MAX_REPLICAS: u32 = 20;
@@ -594,6 +599,7 @@ impl Deployer {
         }
         let (running, env, env_file) = self.plan_from_running(service, release).await?;
         let limits = (!running.limits.is_empty()).then_some(&running.limits);
+        let _admit = ADMIT.lock().await;
         let (count, note) = match room(&release.container, limits).await {
             Some(room) if room.fits() < wanted => {
                 (room.fits(), Some(memory_note(service, wanted, room)))
@@ -774,6 +780,7 @@ impl Deployer {
             let (running, env, env_file) = self.plan_from_running(service, &release).await?;
             let limits = (!running.limits.is_empty()).then_some(&running.limits);
             let mut count = replicas - have;
+            let _admit = ADMIT.lock().await;
             if let Some(room) = room(&release.container, limits).await {
                 result.memory = Some(room);
                 progress
