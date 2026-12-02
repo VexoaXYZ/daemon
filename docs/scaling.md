@@ -53,7 +53,8 @@ from Docker. It's named after the release with `-c2`, `-c3` and so on, and
 published on a 127.0.0.1 port of its own. Copies join the shared network
 under the app's name, so other apps reach all of them by that name.
 
-Before a copy starts, the daemon checks the machine's memory: it keeps a
+Before a copy starts, the daemon checks the machine's memory, one app at a
+time, from the check until its copies have started: it keeps a
 tenth of it (256 MB at least) free for everything else, and counts each copy
 as needing its memory limit, or what the running copy uses with a quarter on
 top (64 MB at least). It starts as many as fit, says how many didn't in
