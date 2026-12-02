@@ -75,6 +75,15 @@ The site is rewritten without them and the proxy reloaded, so nothing new
 reaches them; then they get `drain_secs` to finish what they were doing,
 are stopped (`docker stop`, 30 seconds before they're killed) and removed.
 
+## A copy that stopped
+
+A copy that crashed, or that Docker or the machine restarted without, still
+counts in the ledger. Every `scale` job reads each copy first: one that
+isn't running is taken out of the proxy, forgotten and removed, and then the
+job starts as many as `replicas` asks for. So a `scale` to the count the app
+already has starts copies that stopped again; the panel sends one when its
+list of the machine's services is missing a copy.
+
 ## The proxy
 
 A site with copies lists each of them, and the proxy shares requests
