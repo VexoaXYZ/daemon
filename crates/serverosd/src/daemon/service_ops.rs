@@ -520,12 +520,23 @@ fn sanitise(service: &str) -> String {
 /// The copies of an app's live release, when `container` is that
 /// release's own container: its app, commit and copies' names.
 pub async fn release_copies(app: &App, container: &str) -> Option<(String, String, Vec<String>)> {
+    copies_of(app, container).await.ok().flatten()
+}
+
+/// As `release_copies`, failing when the container can't be read rather
+/// than saying it has no copies.
+async fn copies_of(
+    app: &App,
+    container: &str,
+) -> Result<Option<(String, String, Vec<String>)>, Failure> {
     // By name: `container` may be the container's id.
     let format = format!("{{{{.Name}}}} {{{{index .Config.Labels \"{APP_LABEL}\"}}}}");
-    let out = docker(&["inspect", "--format", &format, container])
-        .await
-        .ok()?;
-    let (name, service) = out.trim().split_once(' ')?;
+    let out = docker(&["inspect", "--format", &format, container]).await?;
+    Ok(copies_in(app, &out))
+}
+
+fn copies_in(app: &App, inspected: &str) -> Option<(String, String, Vec<String>)> {
+    let (name, service) = inspected.trim().split_once(' ')?;
     let (name, service) = (name.trim_start_matches('/'), service.trim().to_string());
     if service.is_empty() {
         return None;
@@ -547,7 +558,16 @@ pub async fn act_on_copies(
     container: &str,
     verb: &str,
 ) -> Result<(), Failure> {
-    let Some((_, _, copies)) = release_copies(app, container).await else {
+    let Some((_, _, copies)) = copies_of(app, container).await.map_err(|failure| {
+        Failure::new(
+            "copies",
+            format!(
+                "couldn't tell whether {container} has copies to {verb} too: {}",
+                failure.message
+            ),
+        )
+    })?
+    else {
         return Ok(());
     };
     let mut failed = Vec::new();
