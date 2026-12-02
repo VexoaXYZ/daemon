@@ -250,7 +250,7 @@ check "requests reached both copies" answered_by_at_least repair 2
 scenario 6c "a proxy that disagrees with the ledger is pointed back at the copies on record"
 # As a scale cut off between the proxy and the ledger leaves it: the site
 # lists a copy the ledger doesn't have.
-msh "sed -i '1s/ copies=\([0-9,]*\)/ copies=\1,29999/' /etc/caddy/serveros.d/web.caddy"
+msh "sed -i '/ServerOS site:/s/ copies=\([0-9,]*\)/ copies=\1,29999/' /etc/caddy/serveros.d/web.caddy"
 check "the site lists a copy that isn't there" site_has ",29999"
 answer=$(job "$(scale_json web 2)")
 check "it scales" succeeded "$answer"
