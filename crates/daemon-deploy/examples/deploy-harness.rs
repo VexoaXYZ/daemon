@@ -56,15 +56,8 @@ impl Handler for DeployHandler {
                     replicas,
                     drain_secs,
                 } => {
-                    let domains: Vec<String> = deployer
-                        .state
-                        .kv_get(&format!("deploy.{service}.domains"))
-                        .ok()
-                        .flatten()
-                        .and_then(|j| serde_json::from_str(&j).ok())
-                        .unwrap_or_default();
                     deployer
-                        .scale(&ctx, &service, replicas, drain_secs, &domains)
+                        .scale(&ctx, &service, replicas, drain_secs)
                         .await
                         .map(|r| value(serde_json::to_value(r)))
                 }
