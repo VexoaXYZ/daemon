@@ -676,7 +676,7 @@ fn nginx_proxy_to(target: &str, proto: &str) -> String {
 fn nginx_pass(switches: &Switches, upstream_port: u16, proto: &str) -> String {
     if switches.shared() {
         let mut out = nginx_proxy_to(&switches.upstream, proto);
-        out.push_str("        proxy_next_upstream error timeout http_502 http_503;\n        proxy_next_upstream_tries 3;\n");
+        out.push_str("        proxy_next_upstream error timeout;\n        proxy_next_upstream_tries 3;\n");
         out
     } else {
         nginx_proxy(switches.port(upstream_port), proto)
@@ -822,7 +822,7 @@ fn apache_balancer(switches: &Switches, upstream_port: u16, proto: &str) -> Stri
         .collect();
     let name = &switches.upstream;
     format!(
-        "    ProxyPreserveHost On\n    ProxyRequests Off\n    RequestHeader set X-Forwarded-Proto \"{proto}\"\n    <Proxy \"balancer://{name}\">\n{members}        ProxySet lbmethod=byrequests failonstatus=502,503\n    </Proxy>\n    ProxyPass / balancer://{name}/\n    ProxyPassReverse / balancer://{name}/\n"
+        "    ProxyPreserveHost On\n    ProxyRequests Off\n    RequestHeader set X-Forwarded-Proto \"{proto}\"\n    <Proxy \"balancer://{name}\">\n{members}        ProxySet lbmethod=byrequests\n    </Proxy>\n    ProxyPass / balancer://{name}/\n    ProxyPassReverse / balancer://{name}/\n"
     )
 }
 
@@ -4220,9 +4220,12 @@ mod tests {
                             "{label}\n{text}"
                         );
                         assert!(
-                            text.contains("proxy_next_upstream error timeout http_502 http_503;"),
+                            text.contains("proxy_next_upstream error timeout;"),
                             "{label}"
                         );
+                        // An app's own 502 or 503 is its answer, not a
+                        // dead copy: it's never retried or benched.
+                        assert!(!text.contains("http_50"), "{label}\n{text}");
                         assert!(
                             !text.contains("proxy_pass http://127.0.0.1"),
                             "{label}\n{text}"
@@ -4238,6 +4241,7 @@ mod tests {
                             text.contains("ProxyPass / balancer://serveros-shop/"),
                             "{label}"
                         );
+                        assert!(!text.contains("failonstatus"), "{label}\n{text}");
                         assert!(
                             !text.contains("ProxyPass / http://127.0.0.1"),
                             "{label}\n{text}"

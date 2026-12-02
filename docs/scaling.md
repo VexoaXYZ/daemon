@@ -93,10 +93,14 @@ to another. Traefik only shares them: it has no retries without middleware
 of its own, so a copy that stops answering on its own gets requests until
 it's scaled away.
 
+Only a copy that can't be reached, or times out, is skipped. An answer the
+app gives, a 502 or 503 included (a rate limit, its own maintenance page),
+goes to the visitor as it is, and never benches the copy.
+
 | Proxy | How |
 | --- | --- |
 | Caddy | `reverse_proxy` with every copy, `lb_policy round_robin`, `lb_try_duration 5s`, `fail_duration 10s` |
-| nginx | an `upstream` named for the app, `max_fails=1 fail_timeout=10s`, and `proxy_next_upstream error timeout http_502 http_503` |
+| nginx | an `upstream` named for the app, `max_fails=1 fail_timeout=10s`, and `proxy_next_upstream error timeout` |
 | Apache | a `balancer://` named for the app, `lbmethod=byrequests`, `retry=10` (the install turns on `proxy_balancer`, `lbmethod_byrequests` and `slotmem_shm`) |
 | Traefik | a server for each copy in the app's load balancer |
 
