@@ -15,8 +15,11 @@ use crate::container::{self, BuildLimits, RunSpec};
 use crate::health::Target;
 use crate::proxy::Proxy;
 use crate::registry::DockerConfig;
-use crate::releases::{self, Release, ReleaseLedger};
+use crate::releases::{self, Copy, Release, ReleaseLedger};
 use crate::{git, health, RETAINED_RELEASES};
+
+mod scaling;
+pub use scaling::{ScaleResult, MAX_REPLICAS};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DeployResult {
@@ -44,6 +47,16 @@ pub struct DeployResult {
     /// Missing when the proxy is serving the domain.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub proxy_note: Option<String>,
+    /// How many copies of the release run, its own container included.
+    /// Missing from older daemons, which ran one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replicas: Option<u32>,
+    /// The release's other copies, when it runs more than one.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub copies: Vec<Copy>,
+    /// Why fewer copies were started than asked for, when they were.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replicas_note: Option<String>,
 }
 
 /// What a deploy did with the machine's reverse proxy.
@@ -101,6 +114,8 @@ fn left(until: Instant) -> Duration {
 struct Touched {
     /// The new release's container was made, or one of its name removed.
     container: AtomicBool,
+    /// The new release's copies that were made.
+    copies: Mutex<Vec<String>>,
     /// The proxy was pointed at the new release.
     proxy: AtomicBool,
     /// A Compose app's files were swapped for the new ones.
@@ -152,6 +167,14 @@ impl Drop for Leftovers {
         if Touched::get(&self.touched.container) {
             containers.push(self.container.clone());
         }
+        containers.extend(
+            self.touched
+                .copies
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .cloned(),
+        );
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
                 for name in containers {
@@ -580,6 +603,14 @@ impl Deployer {
         if Touched::get(&touched.container) {
             container::remove(&slot.name, progress).await;
         }
+        let copies: Vec<String> = touched
+            .copies
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        for copy in copies {
+            container::remove(&copy, progress).await;
+        }
 
         if Touched::get(&touched.compose) {
             self.restore_compose(spec, previous, docker_env, time, progress)
@@ -649,7 +680,7 @@ impl Deployer {
                     ))
                     .await;
                 proxy
-                    .publish(service, domains, prev.port, None, cancel, progress)
+                    .publish(service, domains, &prev.ports(), None, cancel, progress)
                     .await
                     .map(|_| ())
             }
@@ -813,12 +844,13 @@ impl Deployer {
         &self,
         service: &str,
         domains: &[String],
-        port: u16,
+        ports: &[u16],
         https: Option<bool>,
         cancel: &mut watch::Receiver<bool>,
         progress: &Progress,
     ) -> ProxyRoute {
         let proxy = self.proxy();
+        let port = ports.first().copied().unwrap_or_default();
         if proxy.backend == daemon_core::config::ProxyBackend::None {
             let note = format!(
                 "{service} is on 127.0.0.1:{port}. No reverse proxy was installed or started. Point your tunnel or proxy at that address."
@@ -835,7 +867,7 @@ impl Deployer {
             proxy.ensure_installed(cancel, progress).await?;
             proxy.ensure_import()?;
             proxy
-                .publish(service, domains, port, https, cancel, progress)
+                .publish(service, domains, ports, https, cancel, progress)
                 .await?;
             Ok::<(), Failure>(())
         }
@@ -1199,19 +1231,89 @@ impl Deployer {
             }
         }
 
+        // Copies: as many as asked for, else as many as the live release
+        // runs, so a deploy never scales an app down. Only an app the proxy
+        // serves, with a health check and no data on the machine, runs more
+        // than one; the rest run once, as before.
+        let replicas = spec
+            .replicas
+            .or_else(|| previous.filter(|p| !p.is_compose()).map(Release::replicas))
+            .unwrap_or(1)
+            .clamp(1, MAX_REPLICAS);
+        let mut copies: Vec<Copy> = Vec::new();
+        let mut replicas_note = None;
+        if replicas > 1 {
+            let proxied = !spec.domains.is_empty()
+                && self.proxy().backend != daemon_core::config::ProxyBackend::None;
+            let why_not = if spec.health.is_none() {
+                Some("it has no health check")
+            } else if !proxied {
+                Some("no reverse proxy serves its domains")
+            } else if !volumes.is_empty() {
+                Some("it keeps data in volumes, which copies would share")
+            } else {
+                None
+            };
+            match why_not {
+                Some(why) => {
+                    let note = format!("{service} runs as one copy, not {replicas}: {why}");
+                    progress.line(note.clone()).await;
+                    replicas_note = Some(note);
+                }
+                None => {
+                    progress.phase("copies", Some(74)).await;
+                    let mut count = replicas - 1;
+                    // The live release's copies run until the new ones are
+                    // serving: room is counted with them still there.
+                    let sized_by = previous
+                        .filter(|p| !p.is_compose())
+                        .map(|p| p.container.clone())
+                        .unwrap_or_else(|| name.clone());
+                    if let Some(room) = scaling::room(&sized_by, limits.as_ref()).await {
+                        if room.fits() < count {
+                            let note = scaling::memory_note(service, count, room);
+                            progress.line(note.clone()).await;
+                            replicas_note = Some(note);
+                            count = room.fits();
+                        }
+                    }
+                    let plan = scaling::CopyPlan {
+                        service,
+                        image: &tag,
+                        env: &env,
+                        env_file: env_file.as_deref(),
+                        volumes: &volumes,
+                        network: spec.network.as_deref(),
+                        container_port,
+                        limits: limits.as_ref(),
+                        health: spec.health.as_ref(),
+                        domains: &spec.domains,
+                    };
+                    copies = self
+                        .start_copies(
+                            &plan,
+                            &name,
+                            host_port,
+                            &[],
+                            count,
+                            &touched.copies,
+                            cancel,
+                            progress,
+                        )
+                        .await?;
+                }
+            }
+        }
+        let ports: Vec<u16> = std::iter::once(host_port)
+            .chain(copies.iter().map(|c| c.port))
+            .collect();
+
         let proxy_route = if spec.domains.is_empty() {
             None
         } else {
             Some(
-                self.route(
-                    service,
-                    &spec.domains,
-                    host_port,
-                    spec.https,
-                    cancel,
-                    progress,
-                )
-                .await,
+                self.route(service, &spec.domains, &ports, spec.https, cancel, progress)
+                    .await,
             )
         };
         if proxy_route.as_ref().is_some_and(ProxyRoute::attached) {
@@ -1225,6 +1327,13 @@ impl Deployer {
             ..check
         });
         Self::check(&name, target, verify.as_ref(), cancel, progress).await?;
+        for copy in &copies {
+            let target = Target {
+                host_port: copy.port,
+                ..target
+            };
+            Self::check(&copy.container, target, verify.as_ref(), cancel, progress).await?;
+        }
 
         let ledger = ReleaseLedger::new(&self.state);
         let release = Release {
@@ -1240,6 +1349,7 @@ impl Deployer {
             container_port: Some(container_port),
             network: spec.network.clone(),
             compose_file: None,
+            copies: copies.clone(),
         };
         // A new port with the proxy left alone would make this release the
         // one on record while the domain still reaches the previous port.
@@ -1253,6 +1363,9 @@ impl Deployer {
                     "the new container is running on port {host_port}, and the previous release is still the one being served"
                 ))
                 .await;
+            for copy in &copies {
+                container::remove(&copy.container, progress).await;
+            }
             Vec::new()
         } else {
             ledger
@@ -1271,6 +1384,9 @@ impl Deployer {
             container_port: Some(container_port),
             build_method: Some(method.name().into()),
             proxy_note: proxy_route.as_ref().and_then(ProxyRoute::note),
+            replicas: Some(1 + copies.len() as u32),
+            copies: copies.clone(),
+            replicas_note,
         };
         if !detached {
             *touched.live.lock().unwrap_or_else(|p| p.into_inner()) = Some(result.clone());
@@ -1322,6 +1438,12 @@ impl Deployer {
                 // the new one for this commit, so the old one is let go.
                 if prev.commit == *commit {
                     container::remove(&prev.container, progress).await;
+                }
+                // Its copies aren't kept: a rollback starts new ones.
+                for copy in &prev.copies {
+                    let time = left(until).clamp(Duration::from_secs(1), Duration::from_secs(90));
+                    let _ = container::stop(&copy.container, time, cancel, progress).await;
+                    container::remove(&copy.container, progress).await;
                 }
             }
         }
@@ -1423,8 +1545,15 @@ impl Deployer {
 
         let proxy_route = match host_port {
             Some(port) if !spec.domains.is_empty() => {
-                self.route(service, &spec.domains, port, spec.https, cancel, progress)
-                    .await
+                self.route(
+                    service,
+                    &spec.domains,
+                    &[port],
+                    spec.https,
+                    cancel,
+                    progress,
+                )
+                .await
             }
             _ => ProxyRoute::Attached,
         };
@@ -1444,6 +1573,7 @@ impl Deployer {
             container_port: None,
             network: None,
             compose_file: Some(compose.to_string()),
+            copies: Vec::new(),
         };
         ReleaseLedger::new(&self.state)
             .promote(service, release.clone(), RETAINED_RELEASES)
@@ -1459,6 +1589,9 @@ impl Deployer {
             restart_note: Some("Compose projects are recreated in place, so the service restarted briefly during this deploy.".into()),
             limits: None,
             proxy_note: proxy_route.note(),
+            replicas: None,
+            copies: Vec::new(),
+            replicas_note: None,
             container_port: None,
             build_method: Some("compose".into()),
         };
@@ -1545,6 +1678,12 @@ impl Deployer {
                 .with_next_step("Deploy a new commit instead.")
         })?;
         refuse_compose(Some(&release))?;
+        // Only its own container was kept: a ledger written before copies
+        // were cleared on the way out may still list some.
+        let release = Release {
+            copies: Vec::new(),
+            ..release
+        };
 
         if current.as_ref().is_some_and(|c| c.commit == release.commit) {
             return Err(Failure::new(
@@ -1602,8 +1741,59 @@ impl Deployer {
             return Err(failure);
         }
 
+        // As many copies as the live release runs, so a rollback under load
+        // doesn't leave one copy serving what several did.
+        let proxy = self.proxy();
+        let proxied =
+            !domains.is_empty() && proxy.backend != daemon_core::config::ProxyBackend::None;
+        let wanted = current.as_ref().map(Release::replicas).unwrap_or(1);
+        let started = Mutex::new(Vec::new());
+        let mut replicas_note = None;
+        let mut copies = Vec::new();
+        if wanted > 1 && proxied && release.http {
+            progress.phase("copies", Some(70)).await;
+            match self
+                .copies_of_running(
+                    service,
+                    &release,
+                    wanted,
+                    domains,
+                    &started,
+                    &mut cancel,
+                    progress,
+                )
+                .await
+            {
+                Ok((new, note)) => {
+                    copies = new;
+                    replicas_note = note;
+                }
+                Err(failure) if failure.phase == "scale" => {
+                    // Not safe to copy (it keeps data on the machine): it
+                    // runs once, as it did when it was live before.
+                    let note = format!("{service} runs as one copy: {}", failure.message);
+                    progress.line(note.clone()).await;
+                    replicas_note = Some(note);
+                }
+                Err(failure) => {
+                    let (_tx, mut never) = never();
+                    let _ = container::stop(
+                        &release.container,
+                        Duration::from_secs(60),
+                        &mut never,
+                        progress,
+                    )
+                    .await;
+                    return Err(failure);
+                }
+            }
+        }
+        let release = Release {
+            copies: copies.clone(),
+            ..release
+        };
+
         if !domains.is_empty() {
-            let proxy = self.proxy();
             if proxy.backend == daemon_core::config::ProxyBackend::None {
                 progress
                     .line(format!(
@@ -1613,9 +1803,30 @@ impl Deployer {
                     .await;
             } else {
                 progress.phase("proxy", Some(80)).await;
-                proxy
-                    .publish(service, domains, release.port, None, &mut cancel, progress)
-                    .await?;
+                if let Err(failure) = proxy
+                    .publish(
+                        service,
+                        domains,
+                        &release.ports(),
+                        None,
+                        &mut cancel,
+                        progress,
+                    )
+                    .await
+                {
+                    let (_tx, mut never) = never();
+                    for copy in &copies {
+                        container::remove(&copy.container, progress).await;
+                    }
+                    let _ = container::stop(
+                        &release.container,
+                        Duration::from_secs(60),
+                        &mut never,
+                        progress,
+                    )
+                    .await;
+                    return Err(failure);
+                }
             }
         }
 
@@ -1633,6 +1844,16 @@ impl Deployer {
                 progress,
             )
             .await;
+            for copy in &prev.copies {
+                let _ = container::stop(
+                    &copy.container,
+                    Duration::from_secs(90),
+                    &mut cancel,
+                    progress,
+                )
+                .await;
+                container::remove(&copy.container, progress).await;
+            }
         }
 
         Ok(DeployResult {
@@ -1647,6 +1868,9 @@ impl Deployer {
             container_port: release.container_port,
             build_method: None,
             proxy_note: None,
+            replicas: Some(1 + copies.len() as u32),
+            copies,
+            replicas_note,
         })
     }
 }
@@ -2257,6 +2481,9 @@ mod tests {
             container_port: None,
             build_method: Some("railpack".into()),
             proxy_note: None,
+            replicas: None,
+            copies: Vec::new(),
+            replicas_note: None,
         };
         let json = serde_json::to_value(&result).unwrap();
         assert_eq!(json["build_method"], "railpack");
@@ -2354,6 +2581,7 @@ mod tests {
             container_port: None,
             network: None,
             compose_file: None,
+            copies: Vec::new(),
         };
         let same = release("serveros-shop-aaaaaaaaaaaa");
         let older = release("serveros-shop-bbbbbbbbbbbb");
@@ -2388,6 +2616,7 @@ mod tests {
             container_port: None,
             network: None,
             compose_file: None,
+            copies: Vec::new(),
         };
 
         let first = slot_for("shop", &commit, None);
@@ -2424,6 +2653,7 @@ mod tests {
             container_port: None,
             network: None,
             compose_file: None,
+            copies: Vec::new(),
         };
 
         // Recorded before the flag was kept, and after.

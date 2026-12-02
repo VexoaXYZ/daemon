@@ -907,6 +907,14 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
                     name: result.container.clone(),
                 },
             );
+            for copy in &result.copies {
+                let _ = daemon_uninstall::Manifest::record(
+                    &manifest,
+                    daemon_uninstall::Artifact::Container {
+                        name: copy.container.clone(),
+                    },
+                );
+            }
             let proxy = app.deployer.proxy();
             // None, or a proxy that could not be attached, wrote no site file.
             if !spec.domains.is_empty()
@@ -1000,6 +1008,47 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
                     .as_deref(),
             );
             Ok(serde_json::to_value(result?).unwrap_or(Value::Null))
+        }
+
+        Job::Scale {
+            service,
+            replicas,
+            drain_secs,
+        } => {
+            let grant = authorize(Operation::Deploy(DeployOp::Scale {
+                service: service.clone(),
+            }))?;
+            let domains: Vec<String> = app
+                .state
+                .kv_get(&format!("deploy.{service}.domains"))
+                .ok()
+                .flatten()
+                .and_then(|j| serde_json::from_str(&j).ok())
+                .unwrap_or_default();
+            let result = app
+                .deployer
+                .scale(&ctx, &service, replicas, drain_secs, &domains)
+                .await;
+            grant.finish(
+                &result.as_ref().map(|_| ()),
+                result
+                    .as_ref()
+                    .ok()
+                    .map(|r| format!("{} copies", r.replicas))
+                    .as_deref(),
+            );
+            let result = result?;
+            let manifest = app.paths.manifest_file();
+            for name in &result.started {
+                let _ = daemon_uninstall::Manifest::record(
+                    &manifest,
+                    daemon_uninstall::Artifact::Container { name: name.clone() },
+                );
+            }
+            // A fresh look, so the panel sees the copies (and their usage)
+            // without waiting for the next scan.
+            app.discovery_wake.notify_one();
+            Ok(serde_json::to_value(result).unwrap_or(Value::Null))
         }
 
         Job::Rollback {
