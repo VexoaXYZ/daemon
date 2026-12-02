@@ -132,5 +132,9 @@ from the release's container, before the proxy moves. The result has
 `replicas` and `copies` for both.
 
 The ledger keeps the live release's copies (`copies` on the release in
-state.db). Copies the ledger doesn't know of, left by a daemon stopped
+state.db). The proxy is changed first and the ledger after; when the
+ledger can't be written, the proxy is pointed back at the copies on record
+and any new ones are removed. Every `scale` job also compares the two, and
+when the proxy sends the app anywhere but the copies on record, it's
+pointed at them again. Copies the ledger doesn't know of, left by a daemon stopped
 partway, are removed the next time the app is scaled.

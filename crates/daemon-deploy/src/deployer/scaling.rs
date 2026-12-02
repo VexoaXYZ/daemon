@@ -784,6 +784,23 @@ impl Deployer {
             release.copies = alive;
         }
 
+        // The proxy may not send to what the ledger lists: a scale that
+        // stopped between the two (a full disk, a daemon killed). The
+        // ledger's copies are the ones running, so the proxy follows it.
+        if let Some(site) = served.as_ref().filter(|s| s.ports() != release.ports()) {
+            progress
+                .line(format!(
+                    "the proxy sends {service} to ports {:?}, not its copies' {:?}: pointing it at its copies",
+                    site.ports(),
+                    release.ports()
+                ))
+                .await;
+            proxy.ensure_installed(&mut cancel, progress).await?;
+            proxy
+                .publish(service, domains, &release.ports(), None, &mut cancel, progress)
+                .await?;
+        }
+
         let have = release.replicas();
         let short = &release.commit[..7.min(release.commit.len())];
         let mut result = ScaleResult {
@@ -890,9 +907,18 @@ impl Deployer {
                 }
                 return Err(failure);
             }
-            ledger
-                .set_copies(service, &release.commit, all.clone())
-                .map_err(|e| Failure::new("record", e.to_string()))?;
+            if let Err(e) = ledger.set_copies(service, &release.commit, all.clone()) {
+                // Back as it was: the proxy sends to the copies on record,
+                // and the new ones go.
+                let (_tx, mut never) = super::never();
+                let back = proxy
+                    .publish(service, domains, &release.ports(), None, &mut never, progress)
+                    .await;
+                for copy in &new {
+                    container::remove(&copy.container, progress).await;
+                }
+                return Err(record_failure(e, back.err()));
+            }
             result.replicas = 1 + all.len() as u32;
             result.started = new.iter().map(|c| c.container.clone()).collect();
             result.copies = all;
@@ -926,9 +952,15 @@ impl Deployer {
         proxy
             .publish(service, domains, &ports, None, &mut cancel, progress)
             .await?;
-        ledger
-            .set_copies(service, &release.commit, kept.to_vec())
-            .map_err(|e| Failure::new("record", e.to_string()))?;
+        if let Err(e) = ledger.set_copies(service, &release.commit, kept.to_vec()) {
+            // Back as it was: the copies still run, and the proxy sends to
+            // them again.
+            let (_tx, mut never) = super::never();
+            let back = proxy
+                .publish(service, domains, &release.ports(), None, &mut never, progress)
+                .await;
+            return Err(record_failure(e, back.err()));
+        }
 
         progress.phase("drain", Some(60)).await;
         let drain = drain
@@ -969,6 +1001,20 @@ fn copy_is_gone(state: &Result<(String, u64), String>) -> Result<bool, String> {
         Err(e) if e.to_ascii_lowercase().contains("no such container") => Ok(true),
         Err(e) => Err(e.clone()),
     }
+}
+
+/// The ledger couldn't be written after the proxy was changed, and the
+/// proxy was pointed back (or couldn't be).
+fn record_failure(e: daemon_state::StateError, back: Option<Failure>) -> Failure {
+    let message = match back {
+        None => format!("couldn't record the copies ({e}), so the app was left as it was"),
+        Some(f) => format!(
+            "couldn't record the copies ({e}), and the proxy couldn't be pointed back at the ones on record: {}",
+            f.message
+        ),
+    };
+    Failure::new("record", message)
+        .with_next_step("Check the machine's disk has room, then scale again.")
 }
 
 /// A deploy or rollback starts the new release's copies beside the live
