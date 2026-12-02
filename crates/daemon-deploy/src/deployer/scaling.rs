@@ -872,14 +872,6 @@ impl Deployer {
             Failure::new("scale", format!("{service} has no live release to scale"))
                 .with_next_step("Deploy it first.")
         })?;
-        let keep: Vec<String> = release.copies.iter().map(|c| c.container.clone()).collect();
-        let releases: Vec<String> = ledger
-            .load(service)
-            .releases
-            .iter()
-            .map(|r| r.container.clone())
-            .collect();
-        sweep_strays(service, &releases, &keep, progress).await;
         if release.is_compose() {
             return Err(
                 Failure::new("scale", "apps run from a Compose file can't be scaled here")
@@ -996,6 +988,15 @@ impl Deployer {
                 .publish(service, domains, &release.ports(), None, &mut cancel, progress)
                 .await?;
         }
+        // Only once the proxy sends nothing to them.
+        let keep: Vec<String> = release.copies.iter().map(|c| c.container.clone()).collect();
+        let releases: Vec<String> = ledger
+            .load(service)
+            .releases
+            .iter()
+            .map(|r| r.container.clone())
+            .collect();
+        sweep_strays(service, &releases, &keep, progress).await;
 
         let have = release.replicas();
         let short = &release.commit[..7.min(release.commit.len())];
