@@ -77,8 +77,11 @@ are stopped (`docker stop`, 30 seconds before they're killed) and removed.
 ## The proxy
 
 A site with copies lists each of them, and the proxy shares requests
-between them in turn. A copy that can't be reached is skipped for a while,
-and a request that couldn't reach it is sent to another:
+between them in turn. With Caddy, nginx and Apache, a copy that can't be
+reached is skipped for a while, and a request that couldn't reach it is sent
+to another. Traefik only shares them: it has no retries without middleware
+of its own, so a copy that stops answering on its own gets requests until
+it's scaled away.
 
 | Proxy | How |
 | --- | --- |
@@ -94,8 +97,10 @@ all keep them. A site with one copy is written as it always was.
 ## Deploys and rollbacks
 
 A deploy runs the new release as `replicas` copies when the job says, else
-as many as the live release runs, so leaving `replicas` out never scales an
-app down. The copies are started and checked after the release's own
+as many as the live release runs, so leaving `replicas` out never asks for
+fewer. Copies are started beside the live release's, so when the machine
+hasn't the memory for all of them it runs as many as fit, and
+`replicas_note` says how many didn't; a rollback does the same. The copies are started and checked after the release's own
 container, the proxy moves to all of them at once, and the old release's
 copies are stopped and removed after the usual drain; only its own
 container is kept, stopped, for a rollback. An app that can't run copies (no

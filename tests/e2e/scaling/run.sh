@@ -91,7 +91,8 @@ scale_json() { jq -cn --arg s "$1" --argjson n "$2" '{type:"scale",service:$s,re
 # Load on the site from inside the machine until stop_load.
 start_load() { # name
     LOAD=$1
-    m rm -f /tmp/stop-load
+    rm -f "$OUT/load-$LOAD.json"
+    m rm -f /tmp/stop-load /tmp/load-$LOAD.json
     docker exec -d $M python3 /usr/local/bin/load.py $DOMAIN /tmp/load-$LOAD.json /tmp/stop-load 16
     sleep 3
 }
@@ -206,7 +207,7 @@ check "version two serves" serves "two "
 sleep 3
 stop_load deploy
 check "no request failed while deploying" no_failed_requests deploy
-check "both versions answered during the deploy" sh -c "jq -e '.versions.one > 0 and .versions.two > 0' $OUT/load-deploy.json"
+check "both versions answered during the deploy" jq -e '.versions.one > 0 and .versions.two > 0' "$OUT/load-deploy.json"
 
 scenario 5 "a rollback under load keeps the app's 2 copies"
 start_load rollback

@@ -1320,6 +1320,16 @@ impl Deployer {
         if proxy_route.as_ref().is_some_and(ProxyRoute::attached) {
             Touched::set(&touched.proxy);
         }
+        // The proxy wasn't changed, so copies would get no requests.
+        if proxy_route.as_ref().is_some_and(ProxyRoute::left_alone) && !copies.is_empty() {
+            for copy in &copies {
+                container::remove(&copy.container, progress).await;
+            }
+            copies.clear();
+            replicas_note = Some(format!(
+                "{service} runs as one copy: the proxy was left as it was, so copies would get no requests"
+            ));
+        }
 
         progress.phase("verify", Some(90)).await;
         // Up already: the start period was for booting.
