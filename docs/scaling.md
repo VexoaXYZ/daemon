@@ -113,15 +113,15 @@ goes to the visitor as it is, and never benches the copy.
 
 | Proxy | How |
 | --- | --- |
-| Caddy | `reverse_proxy` with every copy, `lb_policy round_robin`, `lb_try_duration 5s`, `fail_duration 10s` |
-| nginx | an `upstream` named for the app, `max_fails=1 fail_timeout=10s`, and `proxy_next_upstream error timeout` |
-| Apache | a `balancer://` named for the app, `lbmethod=byrequests`, `retry=10` (`proxy_balancer`, `lbmethod_byrequests` and `slotmem_shm` are turned on before an app first gets copies; an app that runs once never needs them) |
+| Caddy | `reverse_proxy` with every copy, `lb_policy round_robin`, `lb_try_duration 6s`, `fail_duration 30s`, `dial_timeout 2s` |
+| nginx | an `upstream` named for the app with a shared `zone`, `max_fails=1 fail_timeout=30s`, `proxy_connect_timeout 2s` and `proxy_next_upstream error timeout` |
+| Apache | a `balancer://` named for the app, `lbmethod=byrequests`, `retry=30`, `connectiontimeout=2` (`proxy_balancer`, `lbmethod_byrequests` and `slotmem_shm` are turned on before a site first gets copies, here or on other machines; an app that runs once never needs them) |
 | Traefik | a server for each copy in the app's load balancer |
 
 nginx gives a copy 300 seconds to answer, and with `max_fails=1` a single
-request that runs out that time benches its copy for 10 seconds and is sent
+request that runs out that time benches its copy for 30 seconds and is sent
 again to another copy (a GET, say: nginx never sends a POST or PATCH twice).
-So an app whose requests can take that long loses a copy for 10 seconds each
+So an app whose requests can take that long loses a copy for 30 seconds each
 time one does, and that request runs twice.
 
 `make proxy-configs` writes a scaled site in every mode (HTTPS with and
@@ -175,4 +175,110 @@ app's label and is named as a copy of one of its releases
 keeps for the live release nor on a port the proxy sends the app to: left
 by a daemon stopped, or a job cut off, partway through a scale, or by a
 deploy killed before its release was recorded. An app with a job running
-is left alone, and so is a copy whose ports can't be read.
+is left alone, and so is an app whose ledger can't be read, and a copy whose
+ports can't be read.
+
+Neither removes the copies of a release a `keep_previous` deploy left
+running for another machine's proxy (see below): an old release on record
+whose own container still runs keeps its copies until `retire`.
+
+## Copies on other machines
+
+An app's copies can also run on other machines of its project, joined by
+the project's WireGuard network (see [project networks](project-networks.md)).
+The app's own machine keeps its domains and its proxy; the others run copies
+for it, which its proxy reaches over the network. The panel moves an app
+through these jobs in order, so nothing is sent requests before it answers
+or stopped while it's still sent any. `make e2e-multi` runs every step on
+three machines joined over real WireGuard, under steady load.
+
+### On the machine that runs copies
+
+A deploy with `elsewhere: true` runs the release without domains or a proxy
+here: `replicas` copies on 127.0.0.1 ports, each health checked as usual.
+`release_command` and `post_deploy_command` are left out by the panel: they
+ran on the app's own machine. Its result has `port` and `copies` like any
+deploy, and as on any machine it fails with phase `memory` when its copies
+don't all fit. The panel then offers those ports on the machine's network address
+with the `network` job's `expose`.
+
+`scale` with `elsewhere: true` starts or stops copies there without
+touching a proxy, and `replicas: 0` stops them all (the release's own
+container is kept stopped, like any old release, and nothing is live).
+Memory is counted as for any scale. When the ledger can't be written the
+copies are left as they were; there's no proxy here to point back.
+
+`keep_previous: true` leaves the release that was live running, with its
+copies, for a `retire` job to stop once the app's own proxy has moved to the
+new one:
+
+```json
+{ "type": "retire", "service": "shop" }
+```
+
+It stops every running container of the app that isn't its live release's:
+old releases' own containers are stopped and kept for a rollback, copies of
+them are removed. It answers `{"service", "stopped", "removed"}`, and
+fails if an old release's container won't stop. Until then, a
+`keep_previous` deploy that would replace that container is refused.
+
+### On the app's own machine
+
+```json
+{ "type": "upstreams", "service": "shop", "remote": ["10.64.3.3:23104", "10.64.3.4:23200"] }
+```
+
+Sends the app's site to these copies too, beside its own. Each is an IPv4
+address in 10.0.0.0/8, 100.64.0.0/10 or 192.168.0.0/16 and a port; anything
+else is refused. The list replaces the one before, and empty takes them all
+out. The site's first line keeps it (`remote=…`), so a deploy, a scale or a
+switch on this machine rewrites the site with it, and only `upstreams`
+changes it. It waits for a deploy, rollback or scale of the app to finish.
+
+### The order
+
+- **More copies on a machine**: `deploy` (`elsewhere`) or `scale`
+  (`elsewhere`) there, `network` up there offering the new ports, then
+  `upstreams` here with them.
+- **Fewer**: `upstreams` here without them first, then `scale`
+  (`elsewhere`) there, to 0 to stop them all.
+- **A new version**: after the app's own machine deploys (or rolls back),
+  each machine with copies gets a `deploy` with `keep_previous` at the same
+  commit, `network` up offering old and new ports, `upstreams` here swapped
+  to the new ones, then `retire` there, and `network` up without the old
+  ones. Until a machine is swapped its copies answer with the version
+  before.
+- **A machine that stops reporting**: the panel sends `upstreams` without
+  it. Until then Caddy, nginx and Apache skip it after two seconds without
+  an answer and try another copy, so only requests it was answering when it
+  went away are lost. Traefik doesn't retry, so requests it sends there
+  meanwhile fail too.
+
+## Not yet
+
+What copies on other machines don't do yet, in the order worth doing:
+
+- **More than one machine serving the domain.** The app's own machine is the
+  only one with its proxy, so if it goes down the app does too, however
+  many copies run elsewhere; copies on other machines add capacity, not
+  uptime. The next step is the proxy on two or more machines, each sending
+  to every copy, with visitors sent to whichever is up by one of:
+  - Cloudflare load balancing, where the workspace has Cloudflare connected
+    (health checks, failover in seconds; a paid Cloudflare add-on);
+  - a floating IP that moves between machines (Hetzner, DigitalOcean and
+    others; free and fast, one provider at a time);
+  - several DNS records, one per machine (simplest, but slow to fail over
+    and awkward for certificates).
+- **All traffic goes through one machine.** Its bandwidth and its proxy set
+  the ceiling, and copies elsewhere are one WireGuard hop further away. More
+  than one machine serving the domain fixes this too.
+- **Traefik doesn't retry a copy that's gone.** It shares requests between
+  copies but has no retries without middleware of its own; adding its retry
+  middleware would match Caddy, nginx and Apache.
+- **A new version reaches other machines one at a time.** Until each is
+  swapped over, its copies answer with the version before. Starting the new
+  release on every machine before the app's own machine switches would make
+  the change at once.
+- **Copies left by a failed eviction.** When the proxy can't be told to stop
+  sending to a machine's copies, they're left running rather than risk
+  failing requests, until the next change there replaces them.
