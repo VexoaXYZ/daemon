@@ -763,7 +763,10 @@ impl Deployer {
     /// Removes copies nothing knows of, for every app, when the daemon
     /// starts. An app a job holds is left alone. Returns what was removed.
     pub async fn reconcile_copies(&self) -> Vec<String> {
-        let format = format!("{{{{.Names}}}}\t{{{{.Label \"{}\"}}}}", container::APP_LABEL);
+        let format = format!(
+            "{{{{.Names}}}}\t{{{{.Label \"{}\"}}}}",
+            container::APP_LABEL
+        );
         let filter = format!("label={}", container::APP_LABEL);
         let Ok(list) = docker_text(&["ps", "-a", "--filter", &filter, "--format", &format]).await
         else {
@@ -985,7 +988,14 @@ impl Deployer {
                 .await;
             proxy.ensure_installed(&mut cancel, progress).await?;
             proxy
-                .publish(service, domains, &release.ports(), None, &mut cancel, progress)
+                .publish(
+                    service,
+                    domains,
+                    &release.ports(),
+                    None,
+                    &mut cancel,
+                    progress,
+                )
                 .await?;
         }
         // Only once the proxy sends nothing to them.
@@ -1110,7 +1120,14 @@ impl Deployer {
                 // and the new ones go.
                 let (_tx, mut never) = super::never();
                 let back = proxy
-                    .publish(service, domains, &release.ports(), None, &mut never, progress)
+                    .publish(
+                        service,
+                        domains,
+                        &release.ports(),
+                        None,
+                        &mut never,
+                        progress,
+                    )
                     .await;
                 for copy in &new {
                     container::remove(&copy.container, progress).await;
@@ -1155,7 +1172,14 @@ impl Deployer {
             // them again.
             let (_tx, mut never) = super::never();
             let back = proxy
-                .publish(service, domains, &release.ports(), None, &mut never, progress)
+                .publish(
+                    service,
+                    domains,
+                    &release.ports(),
+                    None,
+                    &mut never,
+                    progress,
+                )
                 .await;
             return Err(record_failure(e, back.err()));
         }
@@ -1315,8 +1339,16 @@ mod tests {
         assert!(room_for_all("shop", 3, room).is_ok());
         let failure = room_for_all("shop", 4, room).unwrap_err();
         assert_eq!(failure.phase, "memory");
-        assert!(failure.message.contains("only 3 fit"), "{}", failure.message);
-        assert!(failure.message.contains("left serving"), "{}", failure.message);
+        assert!(
+            failure.message.contains("only 3 fit"),
+            "{}",
+            failure.message
+        );
+        assert!(
+            failure.message.contains("left serving"),
+            "{}",
+            failure.message
+        );
     }
 
     #[test]
@@ -1395,7 +1427,10 @@ mod tests {
         ] {
             assert!(!is_copy_name("shop", other), "{other}");
         }
-        assert!(is_copy_name("shop-api", "serveros-shop-api-abcdef123456-c2"));
+        assert!(is_copy_name(
+            "shop-api",
+            "serveros-shop-api-abcdef123456-c2"
+        ));
     }
 
     #[test]

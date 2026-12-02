@@ -286,7 +286,10 @@ mod tests {
             .collect();
         assert_eq!(
             live,
-            vec![("app".to_string(), "b".to_string()), ("web".to_string(), "c".to_string())]
+            vec![
+                ("app".to_string(), "b".to_string()),
+                ("web".to_string(), "c".to_string())
+            ]
         );
     }
 
