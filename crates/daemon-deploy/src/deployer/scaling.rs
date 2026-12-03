@@ -1594,7 +1594,7 @@ pub(super) fn room_for_all(service: &str, wanted: u32, room: Room) -> Result<(),
 
 /// How many of `wanted` copies a rollback starts: as many as fit, and why
 /// not all of them when that's fewer.
-fn as_many_as_fit(service: &str, wanted: u32, room: Room) -> (u32, Option<String>) {
+pub(super) fn as_many_as_fit(service: &str, wanted: u32, room: Room) -> (u32, Option<String>) {
     let fits = room.fits();
     if fits >= wanted {
         return (wanted, None);

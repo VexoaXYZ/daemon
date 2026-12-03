@@ -199,8 +199,10 @@ here: `replicas` copies on 127.0.0.1 ports, each health checked as usual.
 `release_command` and `post_deploy_command` are left out by the panel: they
 ran on the app's own machine. Its result has `port` and `copies` like any
 deploy, and as on any machine it fails with phase `memory` when its copies
-don't all fit. The panel then offers those ports on the machine's network address
-with the `network` job's `expose`.
+don't all fit. With `rollback: true`, sent when the app's own machine rolled
+back, it runs as many as fit instead, as a rollback does, and says so in
+`replicas_note`. The panel then offers those ports on the machine's network
+address with the `network` job's `expose`.
 
 `scale` with `elsewhere: true` starts or stops copies there without
 touching a proxy, and `replicas: 0` stops them all (the release's own
@@ -243,8 +245,8 @@ changes it. It waits for a deploy, rollback or scale of the app to finish.
 - **Fewer**: `upstreams` here without them first, then `scale`
   (`elsewhere`) there, to 0 to stop them all.
 - **A new version**: after the app's own machine deploys (or rolls back),
-  each machine with copies gets a `deploy` with `keep_previous` at the same
-  commit, `network` up offering old and new ports, `upstreams` here swapped
+  each machine with copies gets a `deploy` with `keep_previous` (and
+  `rollback` after a rollback) at the same commit, `network` up offering old and new ports, `upstreams` here swapped
   to the new ones, then `retire` there, and `network` up without the old
   ones. Until a machine is swapped its copies answer with the version
   before.

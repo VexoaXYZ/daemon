@@ -1475,6 +1475,11 @@ pub struct DeploySpec {
     /// moved to the new one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub keep_previous: bool,
+    /// The deploy puts copies elsewhere back on the release the app's own
+    /// machine rolled back to: as a rollback, without memory for all its
+    /// copies it runs as many as fit rather than fail.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rollback: bool,
 }
 
 /// How an app's image is made.
