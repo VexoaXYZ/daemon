@@ -118,6 +118,12 @@ goes to the visitor as it is, and never benches the copy.
 | Apache | a `balancer://` named for the app, `lbmethod=byrequests`, `retry=10` (`proxy_balancer`, `lbmethod_byrequests` and `slotmem_shm` are turned on before an app first gets copies; an app that runs once never needs them) |
 | Traefik | a server for each copy in the app's load balancer |
 
+nginx gives a copy 300 seconds to answer, and with `max_fails=1` a single
+request that runs out that time benches its copy for 10 seconds and is sent
+again to another copy (a GET, say: nginx never sends a POST or PATCH twice).
+So an app whose requests can take that long loses a copy for 10 seconds each
+time one does, and that request runs twice.
+
 `make proxy-configs` writes a scaled site in every mode (HTTPS with and
 without a certificate, behind a tunnel, plain HTTP, site switches,
 maintenance) for each proxy, loads it in the real one in Docker (`nginx -t`,
