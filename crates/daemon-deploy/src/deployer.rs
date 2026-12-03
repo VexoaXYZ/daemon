@@ -1281,19 +1281,29 @@ impl Deployer {
                 }
                 None => {
                     progress.phase("copies", Some(74)).await;
-                    let count = replicas - 1;
+                    let mut count = replicas - 1;
                     // The live release's copies run until the new ones are
                     // serving: room is counted with them still there. A
                     // deploy never runs fewer copies than asked for, so one
                     // without room for all of them fails and the live
-                    // release keeps serving.
+                    // release keeps serving. One that follows a rollback
+                    // runs as many as fit, as the rollback did.
                     let sized_by = previous
                         .filter(|p| !p.is_compose())
                         .map(|p| p.container.clone())
                         .unwrap_or_else(|| name.clone());
                     let admission = scaling::admit(service, &sized_by, limits.as_ref()).await?;
-                    if let Some(room) = admission.room {
-                        scaling::room_for_all(service, count, room)?;
+                    match admission.room {
+                        Some(room) if spec.rollback => {
+                            let (fit, note) = scaling::as_many_as_fit(service, count, room);
+                            if let Some(note) = note {
+                                progress.line(note.clone()).await;
+                                replicas_note = Some(note);
+                            }
+                            count = fit;
+                        }
+                        Some(room) => scaling::room_for_all(service, count, room)?,
+                        None => {}
                     }
                     let _promise = admission.promise(count);
                     let plan = scaling::CopyPlan {
