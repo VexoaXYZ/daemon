@@ -66,17 +66,16 @@ const NGINX_SHARED: &str = "# Written by ServerOS: settings the sites in servero
 pub const APACHE_CONF: &str = "/etc/apache2/apache2.conf";
 pub const APACHE_INCLUDE_DIR: &str = "/etc/apache2/serveros.d";
 const APACHE_INCLUDE_LINE: &str = "IncludeOptional /etc/apache2/serveros.d/*.conf";
-const APACHE_MODULES: [&str; 9] = [
+const APACHE_MODULES: [&str; 6] = [
     "proxy",
-    "proxy_balancer",
-    "lbmethod_byrequests",
-    "slotmem_shm",
     "proxy_http",
     "proxy_wstunnel",
     "headers",
     "rewrite",
     "ssl",
 ];
+/// What a site with copies needs on top: only turned on once one has them.
+const APACHE_BALANCER_MODULES: [&str; 3] = ["proxy_balancer", "lbmethod_byrequests", "slotmem_shm"];
 
 pub const TRAEFIK_CONF: &str = "/etc/traefik/traefik.toml";
 pub const TRAEFIK_INCLUDE_DIR: &str = "/etc/traefik/serveros.d";
@@ -122,7 +121,7 @@ if ! command -v apt-get >/dev/null 2>&1; then
 fi
 apt-get update -q
 apt-get install -y -q apache2 certbot
-a2enmod -q proxy proxy_balancer lbmethod_byrequests slotmem_shm proxy_http proxy_wstunnel headers rewrite ssl
+a2enmod -q proxy proxy_http proxy_wstunnel headers rewrite ssl
 if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
   ufw allow 80/tcp
   ufw allow 443/tcp
@@ -1747,7 +1746,8 @@ impl Proxy {
         // which brings the unit.
         if on_path(program) && unit_exists(unit).await {
             if self.backend == ProxyBackend::Apache {
-                self.enable_apache_modules(cancel, progress).await?;
+                self.enable_apache_modules(&APACHE_MODULES, cancel, progress)
+                    .await?;
             }
             return Ok(false);
         }
@@ -1801,13 +1801,29 @@ impl Proxy {
         Ok(true)
     }
 
-    async fn enable_apache_modules(
+    /// Turns on what sharing requests between copies needs: Apache's
+    /// balancer modules. Only for a site with copies, so an app that runs
+    /// once never needs them. Nothing to do for the other proxies.
+    async fn ensure_balancer(
         &self,
         cancel: &mut watch::Receiver<bool>,
         progress: &Progress,
     ) -> Result<(), Failure> {
+        if self.backend != ProxyBackend::Apache {
+            return Ok(());
+        }
+        self.enable_apache_modules(&APACHE_BALANCER_MODULES, cancel, progress)
+            .await
+    }
+
+    async fn enable_apache_modules(
+        &self,
+        modules: &[&str],
+        cancel: &mut watch::Receiver<bool>,
+        progress: &Progress,
+    ) -> Result<(), Failure> {
         let mut args = vec!["-q"];
-        args.extend(APACHE_MODULES);
+        args.extend(modules);
         let outcome = run_child(
             "a2enmod",
             &args,
@@ -1829,7 +1845,7 @@ impl Proxy {
             .with_output(outcome.tail().to_vec())
             .with_next_step(format!(
                 "Run `a2enmod {}` on the machine, then deploy again.",
-                APACHE_MODULES.join(" ")
+                modules.join(" ")
             )))
         }
     }
@@ -1975,6 +1991,11 @@ impl Proxy {
             https,
             copies: copies.to_vec(),
         };
+        // Apache shares requests between copies with modules a site that
+        // has none never needs.
+        if !site.copies.is_empty() {
+            self.ensure_balancer(cancel, progress).await?;
+        }
         let rendered = self.render_site(&stem, &site, plain_http)?;
         self.write_auth_file(&stem, &site_options::load(&self.sites_dir, &stem))?;
         if self.traffic_on() {
@@ -3975,10 +3996,34 @@ mod tests {
         }
         assert!(NGINX_INSTALL_SCRIPT.contains("apt-get install -y -q nginx certbot"));
         assert!(APACHE_INSTALL_SCRIPT
-            .contains("a2enmod -q proxy proxy_balancer lbmethod_byrequests slotmem_shm proxy_http proxy_wstunnel headers rewrite ssl"));
+            .contains("a2enmod -q proxy proxy_http proxy_wstunnel headers rewrite ssl"));
         assert!(TRAEFIK_INSTALL_SCRIPT.contains("sha256sum -c -"));
         assert!(TRAEFIK_INSTALL_SCRIPT.contains("AmbientCapabilities=CAP_NET_BIND_SERVICE"));
         assert!(TRAEFIK_INSTALL_SCRIPT.contains("--configFile=/etc/traefik/traefik.toml"));
+    }
+
+    #[tokio::test]
+    async fn only_a_site_with_copies_needs_apaches_balancer_modules() {
+        // An app that runs once never turns them on, so its deploy can't
+        // fail on them.
+        for module in APACHE_BALANCER_MODULES {
+            assert!(!APACHE_MODULES.contains(&module), "{module}");
+            assert!(!APACHE_INSTALL_SCRIPT.contains(module), "{module}");
+        }
+        let (_tx, mut cancel) = watch::channel(false);
+        let state = std::sync::Arc::new(daemon_state::State::in_memory().unwrap());
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let progress = Progress::new(uuid::Uuid::new_v4(), state, tx, vec![]);
+        let dir = tempfile::tempdir().unwrap();
+        for backend in [
+            ProxyBackend::Caddy,
+            ProxyBackend::Nginx,
+            ProxyBackend::Traefik,
+            ProxyBackend::None,
+        ] {
+            let proxy = proxy_in(backend, dir.path());
+            assert!(proxy.ensure_balancer(&mut cancel, &progress).await.is_ok());
+        }
     }
 
     #[test]

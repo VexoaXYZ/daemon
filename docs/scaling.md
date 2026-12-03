@@ -115,7 +115,7 @@ goes to the visitor as it is, and never benches the copy.
 | --- | --- |
 | Caddy | `reverse_proxy` with every copy, `lb_policy round_robin`, `lb_try_duration 5s`, `fail_duration 10s` |
 | nginx | an `upstream` named for the app, `max_fails=1 fail_timeout=10s`, and `proxy_next_upstream error timeout` |
-| Apache | a `balancer://` named for the app, `lbmethod=byrequests`, `retry=10` (the install turns on `proxy_balancer`, `lbmethod_byrequests` and `slotmem_shm`) |
+| Apache | a `balancer://` named for the app, `lbmethod=byrequests`, `retry=10` (`proxy_balancer`, `lbmethod_byrequests` and `slotmem_shm` are turned on before an app first gets copies; an app that runs once never needs them) |
 | Traefik | a server for each copy in the app's load balancer |
 
 `make proxy-configs` writes a scaled site in every mode (HTTPS with and

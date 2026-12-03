@@ -1039,8 +1039,8 @@ impl Deployer {
             return Ok(result);
         }
 
-        // A proxy set up by an older daemon may lack what sharing requests
-        // needs (Apache's balancer modules): the install check turns it on.
+        // A proxy set up by an older daemon may need setting up first;
+        // Apache's balancer modules are turned on when the site gets copies.
         proxy.ensure_installed(&mut cancel, progress).await?;
 
         if replicas > have {

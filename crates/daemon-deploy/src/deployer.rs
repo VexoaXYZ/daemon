@@ -1822,7 +1822,7 @@ impl Deployer {
             } else {
                 progress.phase("proxy", Some(80)).await;
                 let published = async {
-                    // An older daemon's Apache may lack the balancer modules.
+                    // An older daemon's proxy may need setting up first.
                     if !copies.is_empty() {
                         proxy.ensure_installed(&mut cancel, progress).await?;
                     }

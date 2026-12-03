@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Loads a scaled app's site, as the daemon writes it for each proxy, in the
-# real proxy: nginx, Apache (Debian's, with the modules the install turns
-# on), Caddy and Traefik, each in Docker. Every mode is written (HTTPS with
-# and without a certificate, behind a tunnel, plain HTTP, site switches,
-# maintenance), with traffic logs on. Each proxy's own check must pass,
-# then the proxy is started and requests to the plain HTTP site must reach
-# all three copies.
+# real proxy: nginx, Apache (Debian's, with the modules the install and an
+# app's first copies turn on), Caddy and Traefik, each in Docker. Every mode
+# is written (HTTPS with and without a certificate, behind a tunnel, plain
+# HTTP, site switches, maintenance), with traffic logs on. Each proxy's own
+# check must pass, then the proxy is started and requests to the plain HTTP
+# site must reach all three copies.
 #
 #   make proxy-configs
 #
