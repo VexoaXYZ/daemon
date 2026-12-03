@@ -103,6 +103,7 @@ running_on() { msh "$1" "docker ps --filter label=com.serveros.app=web --format 
 running_is() { local got; got=$(running_on "$1"); [ "$got" = "$2" ] || { echo "$got containers of web run on $1, wanted $2"; m "$1" docker ps -a; return 1; }; }
 site_has() { m a grep -F -- "$1" /etc/caddy/serveros.d/web.caddy || { m a cat /etc/caddy/serveros.d/web.caddy; return 1; }; }
 site_lacks() { ! m a grep -F -- "$1" /etc/caddy/serveros.d/web.caddy; }
+json_has() { printf '%s' "$1" | jq -r "$2" | grep -qF -- "$3" || { echo "$2 doesn't have $3"; printf '%s' "$1" | jq -r "$2"; return 1; }; }
 
 health='{"path":"/up","expected_status":200,"timeout_secs":5,"retries":10,"interval_secs":1}'
 entry_deploy() { # commit
@@ -211,12 +212,21 @@ docker run --rm --platform linux/$ARCH \
     rust:1-bookworm sh -c 'cargo build -q -p daemon-deploy --example deploy-harness && cargo build -q -p daemon-network --example network-harness' || exit 1
 BIN=$ROOT/target-linux/e2e-$ARCH/debug/examples
 
+# Each machine's memory as the daemon reads it, so scenario 6b can leave b
+# short: written in place, never replaced, since it's bind-mounted over
+# /proc/meminfo.
+memory() { # machine total-mb available-mb
+    printf 'MemTotal:       %d kB\nMemFree:        %d kB\nMemAvailable:   %d kB\n' $(($2 * 1024)) $(($3 * 1024)) $(($3 * 1024)) >"$OUT/meminfo-$1"
+}
+
 say "== starting machines a, b and c"
 cleanup
 docker network create --subnet $WAN_SUBNET $WAN >/dev/null || exit 1
 for who in a b c; do
+    memory $who 16384 12288
     docker run -d --privileged --name $PREFIX-$who --hostname machine-$who \
         --network $WAN --ip ${WAN_IP[$who]} \
+        -v "$OUT/meminfo-$who":/proc/meminfo:ro \
         -v /var/lib/docker -v /var/lib/containerd \
         -v "$BIN/deploy-harness":/opt/deploy-harness:ro \
         -v "$BIN/network-harness":/opt/network-harness:ro \
@@ -342,6 +352,75 @@ stop_load after
 check "afterwards every answer is version two" only_version after two
 check "from b's copy too" answered_from after b
 check "and c's" answered_from after c
+
+scenario 6b "a rolls back, and the other machines follow with as many copies as fit"
+# As AppNodes moves a machine over: start the release beside the old one,
+# offer both, swap a's proxy over, retire the old one, offer only the new.
+swap_over() { # machine deploy-answer
+    local who=$1 var=${1^^}_PORTS new
+    new=$(ports_of "$2")
+    eval "EXPOSE_$who=\"${!var} $new\""
+    check "$who offers both" succeeded "$(network_up $who)"
+    printf -v "$var" '%s' "$new"
+    check "a's proxy swaps $who over" succeeded "$(job a "$(upstreams $(addresses b $B_PORTS) $(addresses c $C_PORTS))")"
+    check "then $who retires the old one" succeeded "$(job $who '{"type":"retire","service":"web"}')"
+    eval "EXPOSE_$who=\"$new\""
+    check "$who stops offering the old one" succeeded "$(network_up $who)"
+}
+start_load rollback
+answer=$(job a '{"type":"rollback","service":"web"}')
+check "a rolls back to version one" succeeded "$answer"
+check "keeping its 2 copies" field_is "$answer" .result.replicas 2
+# 4 GB, of which 500 MB is free and 409 MB is kept for everything else:
+# copies of this small app count 64 MB each, so 1 more fits beside b's.
+memory b 4096 500
+answer=$(job b "$(node_deploy "$ONE" 3 true)")
+check "a deploy of 3 on b fails without the memory" field_is "$answer" .error.phase memory
+check "leaving b's copy of version two running" running_is b 1
+answer=$(job b "$(node_deploy "$ONE" 3 true | jq -c '.rollback = true')")
+check "following the rollback, b runs as many as fit" succeeded "$answer"
+check "2, not 3" field_is "$answer" .result.replicas 2
+check "saying why" json_has "$answer" .result.replicas_note "It was rolled back as 2 copies"
+B_RELEASE=$(printf '%s' "$answer" | jq -r .result.container)
+swap_over b "$answer"
+memory b 16384 12288
+answer=$(job c "$(node_deploy "$ONE" 1 true | jq -c '.rollback = true')")
+check "c follows the rollback too" succeeded "$answer"
+swap_over c "$answer"
+check "b runs version one's 2 containers" running_is b 2
+sleep 3
+stop_load rollback
+check "no request failed during the rollback" no_failed_requests rollback
+start_load rolled-back
+sleep 6
+stop_load rolled-back
+check "afterwards every answer is version one" only_version rolled-back one
+check "from b's copies too" answered_from rolled-back b
+
+scenario 6c "a restarted daemon on b removes a copy nothing knows of and keeps the ones a sends to"
+# As a daemon stopped partway through a scale leaves one: the app's label,
+# named as a copy, on a port a's proxy doesn't send to, not in b's ledger.
+stray=$B_RELEASE-c9
+image=$(m b docker inspect -f '{{.Image}}' "$B_RELEASE")
+check "a stray copy runs on b" m b docker run -d --name "$stray" --label com.serveros.app=web -p 127.0.0.1:29990:8000 "$image"
+start_load restart-b
+m b pkill -x deploy-harness
+for _ in $(seq 30); do m b pgrep -x deploy-harness >/dev/null || break; sleep 1; done
+m b rm -f $DEPLOY_SOCK
+docker exec -d $PREFIX-b sh -c "/opt/deploy-harness serve --socket $DEPLOY_SOCK >>/var/log/harness.out 2>&1"
+for _ in $(seq 60); do m b test -S $DEPLOY_SOCK 2>/dev/null && break; sleep 1; done
+for _ in $(seq 60); do m b docker inspect "$stray" >/dev/null 2>&1 || break; sleep 1; done
+check "b's daemon is back" m b test -S $DEPLOY_SOCK
+check "the stray is removed" sh -c "! docker exec $PREFIX-b docker inspect $stray >/dev/null 2>&1"
+check "saying so" m b grep -F "$stray" /var/log/harness.out
+check "b's live copies are kept" running_is b 2
+for port in $B_PORTS; do
+    check "a still reaches b's copy on $port" m a curl -fsS --max-time 5 http://${ADDR[b]}:$port/up
+done
+sleep 3
+stop_load restart-b
+check "no request failed while b's daemon restarted" no_failed_requests restart-b
+check "b's copies answered requests" answered_from restart-b b
 
 scenario 7 "machine c goes away under load"
 start_load lost-c
