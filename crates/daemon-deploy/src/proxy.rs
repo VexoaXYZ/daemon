@@ -4275,13 +4275,15 @@ mod tests {
 
     /// Writes sites with copies, in every mode, for each proxy under
     /// `$SERVEROS_SCALED_SITES/<proxy>`, for tests/e2e/proxy-configs/run.sh
-    /// to load in the real proxies. Run on its own with `--ignored`.
+    /// to load in the real proxies. Run on its own with `--ignored`; CI
+    /// runs ignored tests as root too, and without the folder it's skipped.
     #[test]
     #[ignore]
     fn scaled_sites_for_the_real_proxies() {
-        let root = PathBuf::from(
-            std::env::var("SERVEROS_SCALED_SITES").expect("SERVEROS_SCALED_SITES is a folder"),
-        );
+        let Ok(root) = std::env::var("SERVEROS_SCALED_SITES") else {
+            return;
+        };
+        let root = PathBuf::from(root);
         let switches = SiteOptions {
             maintenance: false,
             ..all_switches()
