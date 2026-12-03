@@ -323,6 +323,32 @@ sleep 2
 stop_load one
 check "no request failed" no_failed_requests one
 
+scenario 10 "a restarted daemon removes a copy nothing knows of and keeps the live ones"
+answer=$(job "$(scale_json web 3)")
+check "it scales to 3" field_is "$answer" .result.replicas 3
+release=$(printf '%s' "$answer" | jq -r '.result.copies[0].container' | sed 's/-c[0-9]*$//')
+stray=$release-c9
+# As a daemon stopped partway through a scale leaves one: the app's label,
+# named as a copy, on a port the proxy doesn't send to, not in the ledger.
+image=$(m docker inspect -f '{{.Image}}' "$release")
+check "a stray copy runs" m docker run -d --name "$stray" --label com.serveros.app=web -p 127.0.0.1:29990:8000 "$image"
+start_load restart
+m pkill -x deploy-harness
+for _ in $(seq 30); do m pgrep -x deploy-harness >/dev/null || break; sleep 1; done
+m rm -f $SOCK
+docker exec -d $M sh -c "/opt/deploy-harness serve --socket $SOCK >>/var/log/harness.out 2>&1"
+for _ in $(seq 60); do m test -S $SOCK 2>/dev/null && break; sleep 1; done
+for _ in $(seq 60); do m docker inspect "$stray" >/dev/null 2>&1 || break; sleep 1; done
+check "the daemon is back" m test -S $SOCK
+check "the stray is removed" sh -c "! docker exec $M docker inspect $stray >/dev/null 2>&1"
+check "saying so" m grep -F "$stray" /var/log/harness.out
+check "the live copies are kept" copies_are web 2
+check "and still serve" serves "one "
+sleep 3
+stop_load restart
+check "no request failed while the daemon restarted" no_failed_requests restart
+check "requests reached all 3 copies" answered_by_at_least restart 3
+
 m cat /var/log/harness.out >"$OUT/harness.out" 2>&1
 m cat /var/log/caddy.log >"$OUT/caddy.log" 2>&1
 cleanup
@@ -332,7 +358,7 @@ cleanup
 say ""
 say "======== results"
 failed_any=0
-for s in 1 2 3 4 5 6 6b 6c 7 8 8a 8b 9; do
+for s in 1 2 3 4 5 6 6b 6c 7 8 8a 8b 9 10; do
     if grep -q "^$s|FAIL|" "$RESULTS"; then
         printf '  scenario %-3s FAIL\n' "$s"; failed_any=1
     elif grep -q "^$s|PASS|" "$RESULTS"; then

@@ -181,10 +181,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     });
 
+    // As serverosd does when it starts: copies nothing knows of go.
+    {
+        let deployer = Arc::clone(&deployer);
+        tokio::spawn(async move {
+            let removed = deployer.reconcile_copies().await;
+            if !removed.is_empty() {
+                eprintln!(
+                    "removed copies that neither the ledger nor the proxy knew of: {removed:?}"
+                );
+            }
+        });
+    }
+
     let (tx, mut updates) = mpsc::channel::<JobUpdate>(1024);
     let runner = Arc::new(Runner::new(
         Arc::clone(&state),
-        Arc::new(DeployHandler { deployer }),
+        Arc::new(DeployHandler {
+            deployer: Arc::clone(&deployer),
+        }),
         tx,
         Duration::from_secs(3600),
     ));
