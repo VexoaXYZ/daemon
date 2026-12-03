@@ -1,0 +1,66 @@
+name: PR ready
+
+# Labels pull requests "ready to merge", "needs a maintainer" and "trusted"
+# (.github/scripts/pr-ready.cjs), so maintainers can see what is waiting on
+# them, and starts waiting CI for authors a maintainer has given a role. It
+# runs when a pull request changes, when CI finishes, and every 15 minutes to
+# pick up reviews, which a workflow can't label on directly for a pull request
+# from a fork.
+#
+# pull_request_target and workflow_run run with this repo's token, so this
+# workflow must never check out or run code from a pull request. It checks out
+# the default branch only, and reads pull requests through the API.
+on: # zizmor: ignore[dangerous-triggers]
+  pull_request_target:
+    types: [opened, reopened, synchronize, ready_for_review, converted_to_draft]
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Log what would change without touching any label.
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: pr-ready
+  cancel-in-progress: false
+
+jobs:
+  label:
+    name: Label pull requests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: write # starting CI that waits for approval
+      contents: read # the lists and the script, from the default branch
+      pull-requests: write # the labels
+      issues: write # the labels (a pull request's labels are an issue's)
+      checks: read # the CI jobs
+      statuses: read # cla
+    steps:
+      - name: Check out the script from the default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      # A push's CI run can appear a few seconds after the pull request event.
+      - name: Wait for the push's CI run to appear
+        if: github.event_name == 'pull_request_target'
+        run: sleep 20
+
+      - name: Label pull requests
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        with:
+          script: |
+            const ready = require('./.github/scripts/pr-ready.cjs');
+            await ready.run({ github, context, core, dryRun: process.env.DRY_RUN === 'true' });

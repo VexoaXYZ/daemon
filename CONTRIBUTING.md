@@ -47,9 +47,11 @@ The first time you open a pull request, a bot asks you to sign our [Contributor 
 - No more than 3 open pull requests at a time, please.
 - Fill in the template: what changed, why, and how you tested it.
 - Add or update tests, including the "never does" tests if you touch anything near them.
-- If you're new here, a maintainer has to start CI on your pull request.
+- A maintainer has to start CI on your pull request. Once a maintainer has given you a role on the repository, it starts by itself.
 
-A maintainer has to approve every pull request, new pushes reset the approval, conversations have to be resolved, and we squash-merge.
+Only maintainers merge. New pushes reset an approval, conversations have to be resolved, and we squash-merge.
+
+People whose work we know well are listed in [TRUSTED](.github/TRUSTED). The daemon runs as root on people's machines, so a maintainer still reads every change to its code, its build and its install scripts: those paths are in [MAINTAINER_PATHS](.github/MAINTAINER_PATHS), and such pull requests are labelled `needs a maintainer`. A change to the docs or the tests from a trusted contributor, or approved by one, is labelled `ready to merge` once CI and the CLA pass. Nobody approves their own pull request, and being listed gives no access to the repository.
 
 ## Using AI tools
 
