@@ -287,13 +287,30 @@ check "for memory" field_is "$answer" .error.phase memory
 check "saying none fit" json_has "$answer" .error.message "none fit"
 check "and nothing changed" copies_are web 3
 
+scenario 8a "a rollback without memory for all its copies runs as many as fit"
+# 600 MB free leaves room for 2 of the 3 copies the live release runs.
+# Before 8b: a failed deploy of a commit replaces the release kept for a
+# rollback, so there would be nothing to roll back to.
+memory 4096 600
+start_load tight
+answer=$(job "$(jq -cn '{type:"rollback",service:"web"}')")
+check "it rolls back" succeeded "$answer"
+check "as 3 copies, not 4" field_is "$answer" .result.replicas 3
+check "saying why" json_has "$answer" .result.replicas_note "It was rolled back as 3 copies"
+check "version one serves" serves "one "
+check "2 copies run beside the release" copies_are web 2
+sleep 3
+stop_load tight
+check "no request failed while rolling back" no_failed_requests tight
+memory 4096 450
+
 scenario 8b "a deploy without memory for all its copies fails and leaves the live release serving"
-answer=$(job "$(deploy_json web "$ONE")")
+answer=$(job "$(deploy_json web "$TWO")")
 check "the deploy fails" failed "$answer"
 check "for memory" field_is "$answer" .error.phase memory
 check "saying the live release was left serving" json_has "$answer" .error.message "left serving"
-check "its 3 copies still run" copies_are web 3
-check "version two still serves" serves "two "
+check "its 2 copies still run" copies_are web 2
+check "version one still serves" serves "one "
 memory 16384 12288
 
 scenario 9 "back to one copy"
@@ -315,7 +332,7 @@ cleanup
 say ""
 say "======== results"
 failed_any=0
-for s in 1 2 3 4 5 6 6b 6c 7 8 8b 9; do
+for s in 1 2 3 4 5 6 6b 6c 7 8 8a 8b 9; do
     if grep -q "^$s|FAIL|" "$RESULTS"; then
         printf '  scenario %-3s FAIL\n' "$s"; failed_any=1
     elif grep -q "^$s|PASS|" "$RESULTS"; then

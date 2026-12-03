@@ -137,7 +137,13 @@ the memory for both sets at once. A deploy never runs fewer copies than it
 was asked for: when they don't all fit it fails with phase `memory` before
 the proxy moves, the new release is removed, and the live release keeps
 serving with all its copies. Scale the app down first, or free memory, and
-deploy again. A rollback does the same.
+deploy again.
+
+A rollback is what's needed when a release is broken, so it never fails
+for memory: it starts as many copies as fit beside the live ones, none at
+the least (the release's own container always runs), and says so in
+`replicas_note`, with `replicas` counting what runs. Scale it up again once
+the old copies are gone.
 
 The copies are started and checked after the release's own container, the
 proxy moves to all of them at once, and the old release's copies are

@@ -1780,10 +1780,15 @@ impl Deployer {
                 )
                 .await
             {
-                Ok(new) => copies = new,
-                Err(failure) if failure.phase == "scale" => {
-                    // Not safe to copy (it keeps data on the machine): it
-                    // runs once, as it did when it was live before.
+                Ok((new, note)) => {
+                    copies = new;
+                    replicas_note = note;
+                }
+                Err(failure) if scaling::rollback_runs_once(&failure) => {
+                    // Not safe to copy (it keeps data on the machine), or
+                    // its memory couldn't be counted: it runs once, as it
+                    // did when it was live before. A rollback never fails
+                    // for its copies' memory.
                     let note = format!("{service} runs as one copy: {}", failure.message);
                     progress.line(note.clone()).await;
                     replicas_note = Some(note);

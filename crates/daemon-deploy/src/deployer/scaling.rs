@@ -708,7 +708,8 @@ impl Deployer {
 
     /// Starts copies of a release that's running on its own (just rolled
     /// back to) until it runs `total`, reading how to start them from its
-    /// container. Fails when the machine hasn't room for all of them.
+    /// container. Without room for all of them it starts as many as fit,
+    /// none at the least, and says so: a rollback is no time to refuse.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn copies_of_running(
         &self,
@@ -719,18 +720,25 @@ impl Deployer {
         started: &std::sync::Mutex<Vec<String>>,
         cancel: &mut watch::Receiver<bool>,
         progress: &Progress,
-    ) -> Result<Vec<Copy>, Failure> {
+    ) -> Result<(Vec<Copy>, Option<String>), Failure> {
         let wanted = total.saturating_sub(release.replicas());
         if wanted == 0 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), None));
         }
         let (running, env, env_file) = self.plan_from_running(service, release).await?;
         let limits = (!running.limits.is_empty()).then_some(&running.limits);
         let admission = admit(service, &release.container, limits).await?;
-        if let Some(room) = admission.room {
-            room_for_all(service, wanted, room)?;
+        let (count, note) = match admission.room {
+            Some(room) => as_many_as_fit(service, wanted, room),
+            None => (wanted, None),
+        };
+        if let Some(note) = &note {
+            progress.line(note.clone()).await;
         }
-        let _promise = admission.promise(wanted);
+        if count == 0 {
+            return Ok((Vec::new(), note));
+        }
+        let _promise = admission.promise(count);
         let container_port = release.container_port.unwrap_or(80);
         let health = release.health.clone().unwrap_or_else(health::default_check);
         let plan = CopyPlan {
@@ -751,13 +759,13 @@ impl Deployer {
                 &release.container,
                 release.port,
                 &release.copies,
-                wanted,
+                count,
                 started,
                 cancel,
                 progress,
             )
             .await?;
-        Ok(copies)
+        Ok((copies, note))
     }
 
     /// Removes copies nothing knows of, for every app, when the daemon
@@ -1236,9 +1244,9 @@ fn record_failure(e: daemon_state::StateError, back: Option<Failure>) -> Failure
         .with_next_step("Check the machine's disk has room, then scale again.")
 }
 
-/// A deploy or rollback starts the new release's copies beside the live
-/// release's, and never runs fewer than it was asked for: without room for
-/// all of them it fails, before anything is moved.
+/// A deploy starts the new release's copies beside the live release's, and
+/// never runs fewer than it was asked for: without room for all of them it
+/// fails, before anything is moved.
 pub(super) fn room_for_all(service: &str, wanted: u32, room: Room) -> Result<(), Failure> {
     if room.fits() >= wanted {
         return Ok(());
@@ -1253,6 +1261,29 @@ pub(super) fn room_for_all(service: &str, wanted: u32, room: Room) -> Result<(),
     .with_next_step(
         "Scale the app down, or free some memory on the machine, then deploy again.",
     ))
+}
+
+/// How many of `wanted` copies a rollback starts: as many as fit, and why
+/// not all of them when that's fewer.
+fn as_many_as_fit(service: &str, wanted: u32, room: Room) -> (u32, Option<String>) {
+    let fits = room.fits();
+    if fits >= wanted {
+        return (wanted, None);
+    }
+    let runs = 1 + fits;
+    let note = format!(
+        "{}. It was rolled back as {runs} {}",
+        memory_note(service, wanted, room),
+        copies_word(runs)
+    );
+    (fits, Some(note))
+}
+
+/// Whether a rollback whose copies couldn't start goes on as one copy
+/// instead of failing: when the app can't be copied, or its copies'
+/// memory couldn't be counted or didn't fit.
+pub(super) fn rollback_runs_once(failure: &Failure) -> bool {
+    matches!(failure.phase.as_str(), "scale" | "memory" | "busy")
 }
 
 pub(super) fn memory_note(service: &str, wanted: u32, room: Room) -> String {
@@ -1349,6 +1380,36 @@ mod tests {
             "{}",
             failure.message
         );
+    }
+
+    #[test]
+    fn a_rollback_without_room_for_every_copy_runs_as_many_as_fit() {
+        let room = |available_mb| Room {
+            available_mb,
+            reserve_mb: 256,
+            per_copy_mb: 200,
+        };
+        assert_eq!(as_many_as_fit("shop", 3, room(1000)), (3, None));
+        let (count, note) = as_many_as_fit("shop", 4, room(1000));
+        assert_eq!(count, 3);
+        let note = note.unwrap();
+        assert!(note.contains("only 3 fit"), "{note}");
+        assert!(note.contains("rolled back as 4 copies"), "{note}");
+        // None fit: the release's own container still runs.
+        let (count, note) = as_many_as_fit("shop", 4, room(300));
+        assert_eq!(count, 0);
+        let note = note.unwrap();
+        assert!(
+            note.contains("none fit. It was rolled back as 1 copy"),
+            "{note}"
+        );
+        // A rollback never fails for its copies' memory: it runs once.
+        for phase in ["scale", "memory", "busy"] {
+            assert!(rollback_runs_once(&Failure::new(phase, "")), "{phase}");
+        }
+        for phase in ["health", "start", "cancelled"] {
+            assert!(!rollback_runs_once(&Failure::new(phase, "")), "{phase}");
+        }
     }
 
     #[test]
