@@ -1,0 +1,8 @@
+#!/bin/sh
+# The container has no systemd; inspect the real foreground nginx instead.
+set -eu
+case "$*" in
+    'cat -- nginx.service') test -f /etc/nginx/nginx.conf ;;
+    'is-active --quiet nginx') test -s /run/nginx.pid && kill -0 "$(cat /run/nginx.pid)" ;;
+    *) echo "unsupported service operation: $*" >&2; exit 1 ;;
+esac
