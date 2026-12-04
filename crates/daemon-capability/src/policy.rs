@@ -257,6 +257,20 @@ mod tests {
     }
 
     #[test]
+    fn restarting_stale_services_is_a_confirmed_change() {
+        let restart = Operation::Machine(MachineOp::RestartStaleServices {
+            units: vec!["nginx.service".into(), "cron.service".into()],
+        });
+        let checks = checks_for(&restart);
+
+        assert_eq!(restart.verb(), "packages.restart");
+        assert_eq!(restart.target(), "nginx.service,cron.service");
+        assert!(restart.mutates());
+        assert!(checks.contains(&Check::Confirmation));
+        assert!(checks.contains(&Check::ReadOnlyMode));
+    }
+
+    #[test]
     fn reading_a_repository_is_allowed_in_read_only_mode_inside_the_jobs_folder() {
         let inspect = Operation::Deploy(crate::ops::DeployOp::InspectSource {
             service: "web".into(),
