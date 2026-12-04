@@ -1,4 +1,5 @@
 pub(crate) mod atomic;
+pub mod autoscaling;
 pub mod buildlog;
 pub mod container;
 pub mod deployer;
@@ -15,6 +16,8 @@ pub mod proxy;
 pub mod railpack;
 pub mod registry;
 pub mod releases;
+pub mod scaling;
+pub mod scaling_runtime;
 pub mod site_options;
 pub mod timing;
 pub mod traffic;
