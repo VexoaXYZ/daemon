@@ -784,6 +784,11 @@ fn default_ssh_port() -> u16 {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Job {
+    /// Set the desired count for an opted-in stateless application.
+    Scale { service: String, replicas: u32 },
+    /// Settings are decoded strictly by the daemon, including unknown-field rejection.
+    ScalingConfigure { service: String, settings: serde_json::Value },
+    ScalingStatus { service: String },
     Discover,
     Facts,
     ServiceAction {
@@ -2247,6 +2252,21 @@ mod tests {
         }))
         .unwrap();
         assert!(matches!(empty, Job::ServiceExec { env, .. } if env.is_empty()));
+    }
+
+    #[test]
+    fn scaling_jobs_round_trip() {
+        for raw in [
+            serde_json::json!({"type":"scale", "service":"web", "replicas":3}),
+            serde_json::json!({"type":"scaling_status", "service":"web"}),
+            serde_json::json!({"type":"scaling_configure", "service":"web", "settings":{"enabled":false}}),
+        ] {
+            let job: Job = serde_json::from_value(raw.clone()).unwrap();
+            assert_eq!(serde_json::to_value(job).unwrap(), raw);
+        }
+        assert!(serde_json::from_value::<Job>(serde_json::json!({
+            "type":"scale", "service":"web", "replicas":-1,
+        })).is_err());
     }
 
     #[test]
