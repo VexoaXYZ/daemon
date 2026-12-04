@@ -1,0 +1,17 @@
+[package]
+name = "scaling-harness"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+daemon-core = { path = "../../../crates/daemon-core" }
+daemon-deploy = { path = "../../../crates/daemon-deploy" }
+daemon-jobs = { path = "../../../crates/daemon-jobs" }
+daemon-protocol = { path = "../../../crates/daemon-protocol" }
+daemon-state = { path = "../../../crates/daemon-state" }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+uuid = { version = "1", features = ["v4"] }
