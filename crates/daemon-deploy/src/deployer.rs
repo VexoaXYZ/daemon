@@ -8,7 +8,7 @@ use daemon_core::Paths;
 use daemon_jobs::{Failure, JobContext, Progress};
 use daemon_protocol::{DeploySpec, HealthCheck, ResourceLimits};
 use daemon_state::State;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
 use crate::container::{self, BuildLimits, RunSpec};
@@ -94,9 +94,71 @@ fn left(until: Instant) -> Duration {
     until.saturating_duration_since(Instant::now())
 }
 
-/// What a deploy has changed so far, so one that fails (or runs out of
-/// time partway) can put things back. Shared with the steps rather than
-/// returned, since a step that's cut off returns nothing.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ProxySnapshot {
+    text: String,
+    ports: Vec<u16>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ReplacementHandoff {
+    next: Release,
+    previous: Option<Release>,
+    route: Option<ProxySnapshot>,
+    desired_replicas: u32,
+    cleanup_complete: bool,
+}
+
+fn handoff_key(service: &str) -> String {
+    format!("deploy.handoff:{service}")
+}
+
+fn handoff_failure(error: impl std::fmt::Display) -> Failure {
+    Failure::new("handoff", error.to_string())
+}
+
+fn read_handoff(state: &State, service: &str) -> Result<Option<ReplacementHandoff>, Failure> {
+    state
+        .kv_get(&handoff_key(service))
+        .map_err(handoff_failure)?
+        .map(|json| serde_json::from_str(&json).map_err(handoff_failure))
+        .transpose()
+        .map(Option::flatten)
+}
+
+fn save_handoff(
+    state: &State,
+    service: &str,
+    handoff: Option<&ReplacementHandoff>,
+) -> Result<(), Failure> {
+    let json = serde_json::to_string(&handoff).map_err(handoff_failure)?;
+    state
+        .kv_set(&handoff_key(service), &json)
+        .map_err(handoff_failure)
+}
+
+fn preserve_desired(state: &State, service: &str, desired: u32) -> Result<(), Failure> {
+    let mut inventory = crate::scaling_runtime::status(state, service)?;
+    inventory.desired_replicas = desired.max(1);
+    state
+        .kv_set(
+            &format!("scale.inventory:{service}"),
+            &serde_json::to_string(&inventory).map_err(handoff_failure)?,
+        )
+        .map_err(handoff_failure)
+}
+
+fn promoted_result(
+    result: Result<DeployResult, Failure>,
+    touched: &Touched,
+) -> Result<DeployResult, Failure> {
+    match result {
+        Err(_) if touched.live().is_some() => Ok(touched.live().unwrap()),
+        result => result,
+    }
+}
+
+/// Mutations survive dropped step futures so failures can restore the old route.
 #[derive(Default)]
 struct Touched {
     /// The new release's container was made, or one of its name removed.
@@ -149,7 +211,7 @@ impl Drop for Leftovers {
             let _ = ReleaseLedger::new(&self.state).mark_failed(&self.service, &self.commit);
         }
         let mut containers = vec![container::release_container_name(&self.container)];
-        if Touched::get(&self.touched.container) {
+        if Touched::get(&self.touched.container) && !Touched::get(&self.touched.proxy) {
             containers.push(self.container.clone());
         }
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
@@ -172,7 +234,7 @@ static APP_LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> 
 /// One deploy or rollback per app at a time: two at once would start
 /// containers of the same name and remove each other's. One that has to
 /// wait says so, and waits no longer than it has.
-async fn lock_app(
+pub(crate) async fn lock_app(
     service: &str,
     until: Instant,
     cancel: &mut watch::Receiver<bool>,
@@ -213,7 +275,7 @@ async fn lock_app(
     }
 }
 
-async fn cancelled(cancel: &mut watch::Receiver<bool>) {
+pub(crate) async fn cancelled(cancel: &mut watch::Receiver<bool>) {
     loop {
         if *cancel.borrow_and_update() {
             return;
@@ -222,6 +284,85 @@ async fn cancelled(cancel: &mut watch::Receiver<bool>) {
             std::future::pending::<()>().await;
         }
     }
+}
+
+static RESOURCE_LOCK: LazyLock<Arc<tokio::sync::Mutex<()>>> =
+    LazyLock::new(|| Arc::new(tokio::sync::Mutex::new(())));
+
+pub(crate) fn try_lock_app(service: &str) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    Arc::clone(
+        APP_LOCKS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(service.to_owned())
+            .or_default(),
+    )
+    .try_lock_owned()
+    .ok()
+}
+
+pub(crate) async fn lock_resources(
+    until: Instant,
+    cancel: &mut watch::Receiver<bool>,
+) -> Result<tokio::sync::OwnedMutexGuard<()>, Failure> {
+    tokio::select! {
+        guard = Arc::clone(&RESOURCE_LOCK).lock_owned() => Ok(guard),
+        _ = tokio::time::sleep_until(until.into()) => Err(Failure::new("waiting", "host deploy/scaling resource reservation timed out")),
+        _ = cancelled(cancel) => Err(Failure::new("cancelled", "cancelled while waiting for host resource reservation")),
+    }
+}
+
+pub(crate) async fn reload_snapshot(
+    proxy: &Proxy,
+    cancel: &mut watch::Receiver<bool>,
+    progress: &Progress,
+) -> Result<(), Failure> {
+    use daemon_core::config::ProxyBackend;
+    let config = proxy.main_config.to_string_lossy();
+    let commands: Vec<(&str, Vec<&str>)> = match proxy.backend {
+        ProxyBackend::Nginx => vec![
+            ("nginx", vec!["-t", "-c", &config]),
+            ("nginx", vec!["-s", "reload", "-c", &config]),
+        ],
+        ProxyBackend::Caddy => vec![
+            (
+                "caddy",
+                vec!["validate", "--config", &config, "--adapter", "caddyfile"],
+            ),
+            (
+                "caddy",
+                vec!["reload", "--config", &config, "--adapter", "caddyfile"],
+            ),
+        ],
+        ProxyBackend::Apache => vec![
+            ("apache2ctl", vec!["configtest"]),
+            ("systemctl", vec!["reload", "apache2"]),
+        ],
+        _ => {
+            return Err(handoff_failure(
+                "restored proxy configuration cannot be acknowledged safely on this backend",
+            ))
+        }
+    };
+    for (program, args) in commands {
+        let outcome = daemon_jobs::run_child(
+            program,
+            &args,
+            None,
+            &[],
+            Duration::from_secs(60),
+            cancel,
+            progress,
+            None,
+        )
+        .await;
+        if !outcome.success() {
+            return Err(handoff_failure(
+                "could not validate/reload the complete previous proxy pool; handoff retained",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// A cancel that never comes, for putting things back after a deploy that
@@ -272,6 +413,331 @@ impl Deployer {
 
     fn app_dir(&self, service: &str) -> PathBuf {
         self.apps_dir().join(git::sanitise(service))
+    }
+
+    pub async fn scale_request(
+        &self,
+        ctx: &JobContext,
+        request: &crate::scaling_runtime::ManualScaleRequest,
+    ) -> Result<crate::scaling_runtime::ScalingInventory, Failure> {
+        crate::scaling_runtime::scale(&self.paths, &self.state, &self.proxy(), ctx, request).await
+    }
+
+    fn prepare_handoff(
+        &self,
+        service: &str,
+        next: &Release,
+        previous: Option<&Release>,
+    ) -> Result<ReplacementHandoff, Failure> {
+        let proxy = self.proxy();
+        let route = if proxy.site_file(service).is_file() {
+            let site = proxy
+                .our_sites()
+                .into_iter()
+                .find(|(name, _)| name == &git::sanitise(service))
+                .map(|(_, site)| site)
+                .ok_or_else(|| {
+                    handoff_failure("cannot snapshot the existing managed proxy route")
+                })?;
+            Some(ProxySnapshot {
+                text: std::fs::read_to_string(proxy.site_file(service)).map_err(handoff_failure)?,
+                ports: if site.upstream_ports.is_empty() {
+                    vec![site.port]
+                } else {
+                    site.upstream_ports
+                },
+            })
+        } else {
+            None
+        };
+        let inventory = crate::scaling_runtime::status(&self.state, service)?;
+        let desired_replicas = inventory
+            .desired_replicas
+            .max(1)
+            .max(route.as_ref().map_or(1, |route| route.ports.len() as u32));
+        if proxy.backend != daemon_core::config::ProxyBackend::Nginx
+            && (desired_replicas > 1 || !inventory.replicas.is_empty())
+        {
+            return Err(handoff_failure(
+                "retained scaled copies require nginx before deployment",
+            ));
+        }
+        let handoff = ReplacementHandoff {
+            next: next.clone(),
+            previous: previous.cloned(),
+            route,
+            desired_replicas,
+            cleanup_complete: false,
+        };
+        let mut services: Vec<String> = self
+            .state
+            .kv_get("deploy.handoff.services")
+            .map_err(handoff_failure)?
+            .map(|json| serde_json::from_str(&json).map_err(handoff_failure))
+            .transpose()?
+            .unwrap_or_default();
+        if !services.iter().any(|existing| existing == service) {
+            services.push(service.into());
+            self.state
+                .kv_set(
+                    "deploy.handoff.services",
+                    &serde_json::to_string(&services).map_err(handoff_failure)?,
+                )
+                .map_err(handoff_failure)?;
+        }
+        save_handoff(&self.state, service, Some(&handoff))?;
+        Ok(handoff)
+    }
+
+    async fn restore_handoff_route(
+        &self,
+        service: &str,
+        handoff: &ReplacementHandoff,
+        cancel: &mut watch::Receiver<bool>,
+        progress: &Progress,
+    ) -> Result<(), Failure> {
+        let proxy = self.proxy();
+        if let Some(route) = &handoff.route {
+            let path = proxy.site_file(service);
+            let temporary = path.with_extension(format!("restore-{}", uuid::Uuid::new_v4()));
+            write_private(&temporary, route.text.as_bytes()).map_err(handoff_failure)?;
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o644))
+                .map_err(handoff_failure)?;
+            if let Err(error) = std::fs::rename(&temporary, &path) {
+                let _ = std::fs::remove_file(&temporary);
+                return Err(handoff_failure(error));
+            }
+            std::fs::File::open(
+                path.parent()
+                    .ok_or_else(|| handoff_failure("proxy site has no parent"))?,
+            )
+            .and_then(|directory| directory.sync_all())
+            .map_err(handoff_failure)?;
+            reload_snapshot(&proxy, cancel, progress).await
+        } else if proxy.backend != daemon_core::config::ProxyBackend::None {
+            proxy.unpublish(service, cancel, progress).await
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Called with both locks held; a persisted intent survives every await.
+    async fn complete_handoff(
+        &self,
+        service: &str,
+        handoff: &mut ReplacementHandoff,
+        barrier: crate::scaling_runtime::DrainBarrier,
+        cancel: &mut watch::Receiver<bool>,
+        progress: &Progress,
+    ) -> Result<(), Failure> {
+        let proxy = self.proxy();
+        if !handoff.cleanup_complete {
+            let cleanup = crate::scaling_runtime::finish_replacement(
+                &self.state,
+                service,
+                &handoff.next,
+                handoff.previous.as_ref(),
+                barrier,
+                progress,
+            )
+            .await;
+            preserve_desired(&self.state, service, handoff.desired_replicas)?;
+            cleanup?;
+            handoff.cleanup_complete = true;
+            save_handoff(&self.state, service, Some(handoff))?;
+        }
+        if handoff.desired_replicas > 1 {
+            let domains = proxy
+                .our_sites()
+                .into_iter()
+                .find(|(name, _)| name == &git::sanitise(service))
+                .map(|(_, site)| site.domains)
+                .unwrap_or_default();
+            let request = crate::scaling_runtime::ManualScaleRequest {
+                service: service.into(),
+                replicas: handoff.desired_replicas,
+                domains,
+            };
+            let rebuilt = crate::scaling_runtime::scale_locked(
+                &self.paths,
+                &self.state,
+                &proxy,
+                &request,
+                cancel,
+                progress,
+            )
+            .await;
+            preserve_desired(&self.state, service, handoff.desired_replicas)?;
+            rebuilt?;
+        }
+        save_handoff(&self.state, service, None)
+    }
+
+    /// Startup/autoscale callers must reconcile these services before evaluating CPU policy.
+    pub fn pending_scaling_handoffs(&self) -> Result<Vec<String>, Failure> {
+        let services: Vec<String> = self
+            .state
+            .kv_get("deploy.handoff.services")
+            .map_err(handoff_failure)?
+            .map(|json| serde_json::from_str(&json).map_err(handoff_failure))
+            .transpose()?
+            .unwrap_or_default();
+        services
+            .into_iter()
+            .filter_map(|service| match read_handoff(&self.state, &service) {
+                Ok(Some(_)) => Some(Ok(service)),
+                Ok(None) => None,
+                Err(error) => Some(Err(error)),
+            })
+            .collect()
+    }
+
+    pub async fn reconcile_scaling_deployment(
+        &self,
+        ctx: &JobContext,
+        service: &str,
+    ) -> Result<(), Failure> {
+        let mut cancel = ctx.cancel.clone();
+        let until = Instant::now() + ctx.timeout;
+        let _app = lock_app(service, until, &mut cancel, &ctx.progress).await?;
+        let _resources = lock_resources(until, &mut cancel).await?;
+        tokio::time::timeout_at(
+            until.into(),
+            self.reconcile_handoff_locked(service, &mut cancel, &ctx.progress),
+        )
+        .await
+        .map_err(|_| handoff_failure("deployment reconciliation timed out; intent retained"))?
+    }
+
+    async fn reconcile_handoff_locked(
+        &self,
+        service: &str,
+        cancel: &mut watch::Receiver<bool>,
+        progress: &Progress,
+    ) -> Result<(), Failure> {
+        let Some(mut handoff) = read_handoff(&self.state, service)? else {
+            return Ok(());
+        };
+        let current = ReleaseLedger::new(&self.state).current(service);
+        if current
+            .as_ref()
+            .is_some_and(|release| release.container == handoff.next.container)
+        {
+            let proxy = self.proxy();
+            let barrier = crate::scaling_runtime::DrainBarrier::capture(&proxy);
+            if !handoff.cleanup_complete && handoff.route.is_some() {
+                let domains = proxy
+                    .our_sites()
+                    .into_iter()
+                    .find(|(name, _)| name == &git::sanitise(service))
+                    .map(|(_, site)| site.domains)
+                    .unwrap_or_default();
+                health::wait_healthy(
+                    Target {
+                        host_port: handoff.next.port,
+                        container_port: handoff.next.container_port,
+                        domains: &domains,
+                    },
+                    handoff.next.health.as_ref(),
+                    cancel,
+                    progress,
+                )
+                .await?;
+                proxy.switch_to_many(service, &[handoff.next.port]).await?;
+                reload_snapshot(&proxy, cancel, progress).await?;
+            }
+            self.complete_handoff(service, &mut handoff, barrier, cancel, progress)
+                .await
+        } else {
+            self.restore_handoff_route(service, &handoff, cancel, progress)
+                .await?;
+            self.retain_or_clean_failed_handoff(service, &handoff, progress)
+                .await?;
+            save_handoff(&self.state, service, None)
+        }
+    }
+
+    async fn retain_or_clean_failed_handoff(
+        &self,
+        service: &str,
+        handoff: &ReplacementHandoff,
+        progress: &Progress,
+    ) -> Result<(), Failure> {
+        if self.proxy().backend == daemon_core::config::ProxyBackend::Nginx {
+            self.retain_failed_handoff(service, handoff)
+        } else {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let (_sender, mut cancel) = never();
+            container::stop(
+                &handoff.next.container,
+                Duration::from_secs(45),
+                &mut cancel,
+                progress,
+            )
+            .await?;
+            container::remove(&handoff.next.container, progress).await;
+            Ok(())
+        }
+    }
+
+    fn retain_failed_handoff(
+        &self,
+        service: &str,
+        handoff: &ReplacementHandoff,
+    ) -> Result<(), Failure> {
+        let mut inventory = crate::scaling_runtime::status(&self.state, service)?;
+        if !inventory
+            .replicas
+            .iter()
+            .any(|replica| replica.container == handoff.next.container)
+        {
+            inventory.replicas.push(crate::scaling_runtime::Replica {
+                container: handoff.next.container.clone(),
+                port: handoff.next.port,
+                phase: crate::scaling_runtime::ReplicaPhase::Draining,
+                drain_workers: None,
+                remove_after_drain: true,
+            });
+        }
+        self.state
+            .kv_set(
+                &format!("scale.inventory:{service}"),
+                &serde_json::to_string(&inventory).map_err(handoff_failure)?,
+            )
+            .map_err(handoff_failure)
+    }
+
+    pub async fn scale(
+        &self,
+        ctx: &JobContext,
+        service: &str,
+        replicas: u32,
+        _reason: &str,
+    ) -> Result<crate::scaling_runtime::ScalingInventory, Failure> {
+        let domains = self
+            .proxy()
+            .our_sites()
+            .into_iter()
+            .find(|(stem, _)| *stem == git::sanitise(service))
+            .map(|(_, site)| site.domains)
+            .unwrap_or_default();
+        self.scale_request(
+            ctx,
+            &crate::scaling_runtime::ManualScaleRequest {
+                service: service.into(),
+                replicas,
+                domains,
+            },
+        )
+        .await
+    }
+
+    pub fn scaling_status(
+        &self,
+        service: &str,
+    ) -> Result<crate::scaling_runtime::ScalingInventory, Failure> {
+        crate::scaling_runtime::status(&self.state, service)
     }
 
     /// Where a compose stack runs from. Compose resolves the stack's relative
@@ -430,6 +896,9 @@ impl Deployer {
         let commit = spec.commit.clone();
 
         let _lock = lock_app(&service, until, &mut cancel, progress).await?;
+        let _resources = lock_resources(until, &mut cancel).await?;
+        self.reconcile_handoff_locked(&service, &mut cancel, progress)
+            .await?;
 
         let ledger = ReleaseLedger::new(&self.state);
         let previous = ledger.current(&service);
@@ -517,7 +986,17 @@ impl Deployer {
             )),
         };
 
-        let result = match result {
+        if let Err(failure) = &result {
+            if touched.live().is_some() {
+                progress
+                    .line(format!(
+                        "warning: deployment is live; cleanup/rebuild deferred: {}",
+                        failure.message
+                    ))
+                    .await;
+            }
+        }
+        let result = match promoted_result(result, &touched) {
             Ok(result) => Ok(result),
             Err(failure) => {
                 let time = left(job_ends).saturating_sub(Duration::from_secs(15));
@@ -573,11 +1052,19 @@ impl Deployer {
         time: Duration,
         progress: &Progress,
     ) {
+        if touched.live().is_some() {
+            progress
+                .line(
+                    "promoted release retained; cleanup will be reconciled without undoing traffic",
+                )
+                .await;
+            return;
+        }
         let service = &spec.service;
         // Its own cancel: a cancelled deploy is still put back.
         let (_tx, mut cancel) = never();
         container::remove(&container::release_container_name(&slot.name), progress).await;
-        if Touched::get(&touched.container) {
+        if Touched::get(&touched.container) && !Touched::get(&touched.proxy) {
             container::remove(&slot.name, progress).await;
         }
 
@@ -593,6 +1080,31 @@ impl Deployer {
                 self.point_proxy_back(service, &spec.domains, previous, &mut cancel, progress)
                     .await,
             );
+        }
+
+        if Touched::get(&touched.proxy) {
+            if let Ok(Some(handoff)) = read_handoff(&self.state, service) {
+                if proxy_note.as_ref().is_some_and(Result::is_ok) {
+                    match self
+                        .retain_or_clean_failed_handoff(service, &handoff, progress)
+                        .await
+                    {
+                        Ok(()) => {
+                            let _ = save_handoff(&self.state, service, None);
+                        }
+                        Err(error) => {
+                            progress
+                                .line(format!(
+                                    "warning: failed candidate retained for reconciliation: {}",
+                                    error.message
+                                ))
+                                .await
+                        }
+                    }
+                }
+            }
+        } else {
+            let _ = save_handoff(&self.state, service, None);
         }
 
         match previous {
@@ -639,6 +1151,12 @@ impl Deployer {
         cancel: &mut watch::Receiver<bool>,
         progress: &Progress,
     ) -> Result<(), String> {
+        if let Some(handoff) = read_handoff(&self.state, service).map_err(|error| error.message)? {
+            return self
+                .restore_handoff_route(service, &handoff, cancel, progress)
+                .await
+                .map_err(|error| error.message);
+        }
         let proxy = self.proxy();
         let result = match previous.filter(|p| !p.is_compose()) {
             Some(prev) => {
@@ -911,6 +1429,16 @@ impl Deployer {
         let commit = &spec.commit;
         let step_timeout = left(until);
         let method = BuildMethod::of(spec)?;
+        if method == BuildMethod::Compose
+            && !crate::scaling_runtime::status(&self.state, service)?
+                .replicas
+                .is_empty()
+        {
+            return Err(Failure::new(
+                "scale",
+                "retained Docker replicas must be drained before switching this app to Compose",
+            ));
+        }
         let build = spec.build.clone().unwrap_or_default();
         // Settings that can't work are refused before anything is fetched.
         container::plan_env(&spec.env)?;
@@ -1119,7 +1647,8 @@ impl Deployer {
         }
         let log_rotation = !container::docker_sets_logging();
 
-        let limits = spec.limits.clone().filter(|l| !l.is_empty());
+        let limits =
+            crate::scaling_runtime::deployment_limits(&self.state, service, spec.limits.as_ref())?;
         if let Some(limits) = &limits {
             progress
                 .line(format!(
@@ -1179,6 +1708,9 @@ impl Deployer {
         )
         .await?;
 
+        if let Some(memory_mb) = limits.as_ref().and_then(|limits| limits.memory_mb) {
+            crate::scaling_runtime::enforce_memory_cap(&name, memory_mb).await?;
+        }
         let target = Target {
             host_port,
             container_port: Some(container_port),
@@ -1199,34 +1731,6 @@ impl Deployer {
             }
         }
 
-        let proxy_route = if spec.domains.is_empty() {
-            None
-        } else {
-            Some(
-                self.route(
-                    service,
-                    &spec.domains,
-                    host_port,
-                    spec.https,
-                    cancel,
-                    progress,
-                )
-                .await,
-            )
-        };
-        if proxy_route.as_ref().is_some_and(ProxyRoute::attached) {
-            Touched::set(&touched.proxy);
-        }
-
-        progress.phase("verify", Some(90)).await;
-        // Up already: the start period was for booting.
-        let verify = spec.health.clone().map(|check| HealthCheck {
-            start_period_secs: 0,
-            ..check
-        });
-        Self::check(&name, target, verify.as_ref(), cancel, progress).await?;
-
-        let ledger = ReleaseLedger::new(&self.state);
         let release = Release {
             commit: commit.clone(),
             image: tag,
@@ -1241,6 +1745,45 @@ impl Deployer {
             network: spec.network.clone(),
             compose_file: None,
         };
+        let mut handoff = self.prepare_handoff(service, &release, previous)?;
+        let mut drain_barrier = crate::scaling_runtime::DrainBarrier::capture(&self.proxy());
+        let proxy_route = if spec.domains.is_empty() {
+            if handoff.route.is_some() {
+                Touched::set(&touched.proxy);
+                self.proxy().switch_to_many(service, &[host_port]).await?;
+                Some(ProxyRoute::Attached)
+            } else {
+                None
+            }
+        } else {
+            Touched::set(&touched.proxy);
+            Some(
+                self.route(
+                    service,
+                    &spec.domains,
+                    host_port,
+                    spec.https,
+                    cancel,
+                    progress,
+                )
+                .await,
+            )
+        };
+        if proxy_route.as_ref().is_some_and(ProxyRoute::attached) {
+            Touched::set(&touched.proxy);
+        } else {
+            drain_barrier = crate::scaling_runtime::DrainBarrier::unknown();
+        }
+
+        progress.phase("verify", Some(90)).await;
+        // Up already: the start period was for booting.
+        let verify = spec.health.clone().map(|check| HealthCheck {
+            start_period_secs: 0,
+            ..check
+        });
+        Self::check(&name, target, verify.as_ref(), cancel, progress).await?;
+
+        let ledger = ReleaseLedger::new(&self.state);
         // A new port with the proxy left alone would make this release the
         // one on record while the domain still reaches the previous port.
         // Leave that release as the one being served. The new container
@@ -1256,7 +1799,7 @@ impl Deployer {
             Vec::new()
         } else {
             ledger
-                .promote(service, release, RETAINED_RELEASES)
+                .promote(service, release.clone(), RETAINED_RELEASES)
                 .map_err(|e| Failure::new("record", e.to_string()))?
         };
         let result = DeployResult {
@@ -1274,6 +1817,14 @@ impl Deployer {
         };
         if !detached {
             *touched.live.lock().unwrap_or_else(|p| p.into_inner()) = Some(result.clone());
+        }
+        if detached {
+            save_handoff(&self.state, service, None)?;
+        } else if let Err(error) = self
+            .complete_handoff(service, &mut handoff, drain_barrier, cancel, progress)
+            .await
+        {
+            progress.line(format!("warning: new release is live with degraded capacity; reconciliation retained: {}", error.message)).await;
         }
 
         if let Some(command) = spec
@@ -1305,28 +1856,12 @@ impl Deployer {
             }
         }
 
-        if !detached {
-            if let Some(prev) = to_drain(previous, &name) {
-                progress.phase("drain", Some(95)).await;
-                tokio::time::sleep(Duration::from_secs(5)).await;
-                let time = left(until).clamp(Duration::from_secs(1), Duration::from_secs(90));
-                if let Err(e) = container::stop(&prev.container, time, cancel, progress).await {
-                    progress
-                        .line(format!(
-                            "old release {} did not stop cleanly: {}",
-                            prev.container, e.message
-                        ))
-                        .await;
-                }
-                // The same commit's other container: the ledger now holds
-                // the new one for this commit, so the old one is let go.
-                if prev.commit == *commit {
-                    container::remove(&prev.container, progress).await;
-                }
-            }
-        }
-
         for old in evicted {
+            if read_handoff(&self.state, service)?.is_some()
+                || crate::scaling_runtime::retained(&self.state, service, &old.container)
+            {
+                continue;
+            }
             container::remove(&old.container, progress).await;
             container::remove_image(&old.image, progress).await;
             let _ = std::fs::remove_file(self.env_file(service, &old.commit));
@@ -1527,6 +2062,9 @@ impl Deployer {
         let mut cancel = ctx.cancel.clone();
         let until = Instant::now() + deploy_budget(ctx.timeout);
         let _lock = lock_app(service, until, &mut cancel, progress).await?;
+        let _resources = lock_resources(until, &mut cancel).await?;
+        self.reconcile_handoff_locked(service, &mut cancel, progress)
+            .await?;
         let ledger = ReleaseLedger::new(&self.state);
         let current = ledger.current(service);
         refuse_compose(current.as_ref())?;
@@ -1556,6 +2094,11 @@ impl Deployer {
             ));
         }
 
+        let rollback_limits =
+            crate::scaling_runtime::deployment_limits(&self.state, service, None)?;
+        if let Some(memory_mb) = rollback_limits.as_ref().and_then(|limits| limits.memory_mb) {
+            crate::scaling_runtime::enforce_memory_cap(&release.container, memory_mb).await?;
+        }
         progress.phase("start", Some(30)).await;
         // Docker joins a started container to its networks again, but only
         // if they're still there.
@@ -1602,37 +2145,51 @@ impl Deployer {
             return Err(failure);
         }
 
-        if !domains.is_empty() {
-            let proxy = self.proxy();
-            if proxy.backend == daemon_core::config::ProxyBackend::None {
-                progress
-                    .line(format!(
-                        "{service} is on 127.0.0.1:{}. No reverse proxy was installed or started.",
-                        release.port
-                    ))
-                    .await;
-            } else {
-                progress.phase("proxy", Some(80)).await;
-                proxy
-                    .publish(service, domains, release.port, None, &mut cancel, progress)
-                    .await?;
-            }
+        let mut handoff = self.prepare_handoff(service, &release, current.as_ref())?;
+        let proxy = self.proxy();
+        let drain_barrier = if handoff.route.is_some()
+            || (!domains.is_empty() && proxy.backend != daemon_core::config::ProxyBackend::None)
+        {
+            crate::scaling_runtime::DrainBarrier::capture(&proxy)
+        } else {
+            crate::scaling_runtime::DrainBarrier::unknown()
+        };
+        let switched = if handoff.route.is_some() && domains.is_empty() {
+            proxy.switch_to_many(service, &[release.port]).await
+        } else if !domains.is_empty() && proxy.backend != daemon_core::config::ProxyBackend::None {
+            progress.phase("proxy", Some(80)).await;
+            proxy
+                .publish(service, domains, release.port, None, &mut cancel, progress)
+                .await
+                .map(|_| ())
+        } else {
+            Ok(())
+        };
+        if let Err(error) = switched {
+            let (_sender, mut recovery) = never();
+            let _ = self
+                .restore_handoff_route(service, &handoff, &mut recovery, progress)
+                .await;
+            return Err(error);
         }
 
-        ledger
-            .promote(service, release.clone(), RETAINED_RELEASES)
-            .map_err(|e| Failure::new("record", e.to_string()))?;
-
-        if let Some(prev) = &current {
-            progress.phase("drain", Some(95)).await;
-            tokio::time::sleep(Duration::from_secs(5)).await;
-            let _ = container::stop(
-                &prev.container,
-                Duration::from_secs(90),
-                &mut cancel,
-                progress,
-            )
-            .await;
+        if let Err(error) = ledger.promote(service, release.clone(), RETAINED_RELEASES) {
+            let (_sender, mut recovery) = never();
+            let _ = self
+                .restore_handoff_route(service, &handoff, &mut recovery, progress)
+                .await;
+            return Err(Failure::new("record", error.to_string()));
+        }
+        if let Err(error) = self
+            .complete_handoff(service, &mut handoff, drain_barrier, &mut cancel, progress)
+            .await
+        {
+            progress
+                .line(format!(
+                    "warning: rollback is live with degraded capacity; reconciliation retained: {}",
+                    error.message
+                ))
+                .await;
         }
 
         Ok(DeployResult {
@@ -1643,7 +2200,7 @@ impl Deployer {
             domains: domains.to_vec(),
             previous: current.map(|c| c.commit),
             restart_note: None,
-            limits: None,
+            limits: rollback_limits,
             container_port: release.container_port,
             build_method: None,
             proxy_note: None,
@@ -1755,8 +2312,8 @@ fn slot_for(service: &str, commit: &str, previous: Option<&Release>) -> Slot {
 /// The release to stop once the new one is live: the one before it, unless
 /// it has the new one's name, in which case the new one already replaced
 /// it and stopping it would take the app down.
-fn to_drain<'a>(previous: Option<&'a Release>, container: &str) -> Option<&'a Release> {
-    previous.filter(|prev| prev.container != container)
+pub(crate) fn to_drain<'a>(previous: Option<&'a Release>, container: &str) -> Option<&'a Release> {
+    previous.filter(|previous| previous.container != container)
 }
 
 /// How a deploy makes its image: the spec's build method, or its Compose
@@ -2043,6 +2600,240 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn deployment_fixture(root: &Path, backend: daemon_core::config::ProxyBackend) -> Deployer {
+        let mut proxy = Proxy::for_backend(backend);
+        proxy.include_dir = root.join("sites");
+        proxy.sites_dir = root.join("options");
+        proxy.cert_root = root.join("certificates");
+        proxy.main_config = root.join("proxy.conf");
+        std::fs::create_dir_all(&proxy.include_dir).unwrap();
+        Deployer {
+            paths: Paths::under(root),
+            state: Arc::new(State::in_memory().unwrap()),
+            proxy: std::sync::RwLock::new(proxy),
+            build_limits: BuildLimits {
+                cpu_percent: 100,
+                memory_mb: 512,
+            },
+        }
+    }
+
+    fn deployment_release(container: &str, port: u16) -> Release {
+        Release {
+            commit: container.into(),
+            image: "sha256:image".into(),
+            container: container.into(),
+            port,
+            deployed_at: 0,
+            status: "live".into(),
+            http: true,
+            compose: false,
+            health: Some(health::default_check()),
+            container_port: Some(80),
+            network: None,
+            compose_file: None,
+        }
+    }
+
+    fn deployment_progress(state: &Arc<State>) -> Progress {
+        let id = uuid::Uuid::new_v4();
+        state.record_job(id, "test", "deploy", "{}").unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        Progress::new(id, Arc::clone(state), tx, vec![])
+    }
+
+    #[test]
+    fn cleanup_failure_cannot_undo_a_promoted_release() {
+        let result = DeployResult {
+            service: "shop".into(),
+            commit: "new".into(),
+            container: "new".into(),
+            port: 20002,
+            domains: vec![],
+            previous: Some("old".into()),
+            restart_note: None,
+            limits: None,
+            container_port: Some(80),
+            build_method: None,
+            proxy_note: None,
+        };
+        let touched = Touched::default();
+        assert!(promoted_result(Err(handoff_failure("before promotion")), &touched).is_err());
+        *touched.live.lock().unwrap() = Some(result);
+        let preserved = promoted_result(Err(handoff_failure("cleanup failed")), &touched).unwrap();
+        assert_eq!(preserved.container, "new");
+        assert_eq!(preserved.port, 20002);
+    }
+
+    #[test]
+    fn handoff_durably_preserves_the_exact_pool_and_desired_capacity() {
+        let root = tempfile::tempdir().unwrap();
+        let deployer = deployment_fixture(root.path(), daemon_core::config::ProxyBackend::Nginx);
+        let text = "# Managed by ServerOS.\n# ServerOS site: port=20001 ports=20001,20003,20002 domains=old.example https=off\n# original route\n";
+        std::fs::write(deployer.proxy().site_file("shop"), text).unwrap();
+        let old = deployment_release("old", 20001);
+        let next = deployment_release("new", 20004);
+        let handoff = deployer.prepare_handoff("shop", &next, Some(&old)).unwrap();
+        assert_eq!(handoff.desired_replicas, 3);
+        let recovered = read_handoff(&deployer.state, "shop").unwrap().unwrap();
+        assert_eq!(recovered.route.as_ref().unwrap().text, text);
+        assert_eq!(
+            recovered.route.as_ref().unwrap().ports,
+            vec![20001, 20003, 20002]
+        );
+        assert_eq!(recovered.previous.unwrap().container, "old");
+        assert_eq!(recovered.next.container, "new");
+        assert!(!recovered.cleanup_complete);
+        assert_eq!(deployer.pending_scaling_handoffs().unwrap(), vec!["shop"]);
+        preserve_desired(&deployer.state, "shop", 3).unwrap();
+        assert_eq!(deployer.scaling_status("shop").unwrap().desired_replicas, 3);
+        save_handoff(&deployer.state, "shop", None).unwrap();
+        assert!(deployer.pending_scaling_handoffs().unwrap().is_empty());
+    }
+
+    #[test]
+    fn ordinary_caddy_deploy_remains_allowed_but_scaled_caddy_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        let deployer = deployment_fixture(root.path(), daemon_core::config::ProxyBackend::Caddy);
+        let next = deployment_release("new", 20001);
+        assert_eq!(
+            deployer
+                .prepare_handoff("shop", &next, None)
+                .unwrap()
+                .desired_replicas,
+            1
+        );
+        preserve_desired(&deployer.state, "shop", 2).unwrap();
+        assert!(deployer.prepare_handoff("shop", &next, None).is_err());
+    }
+
+    #[test]
+    fn failed_candidate_is_tracked_without_replacing_the_old_pool() {
+        let root = tempfile::tempdir().unwrap();
+        let deployer = deployment_fixture(root.path(), daemon_core::config::ProxyBackend::Nginx);
+        let old = deployment_release("old", 20001);
+        let next = deployment_release("new", 20002);
+        preserve_desired(&deployer.state, "shop", 3).unwrap();
+        let handoff = deployer.prepare_handoff("shop", &next, Some(&old)).unwrap();
+        deployer.retain_failed_handoff("shop", &handoff).unwrap();
+        deployer.retain_failed_handoff("shop", &handoff).unwrap();
+        let inventory = deployer.scaling_status("shop").unwrap();
+        assert_eq!(inventory.desired_replicas, 3);
+        assert_eq!(inventory.replicas.len(), 1);
+        assert_eq!(inventory.replicas[0].container, "new");
+        assert_eq!(
+            inventory.replicas[0].phase,
+            crate::scaling_runtime::ReplicaPhase::Draining
+        );
+        assert!(inventory.replicas[0].drain_workers.is_none());
+    }
+
+    #[tokio::test]
+    async fn recovery_restores_exact_pool_and_retains_intent_until_reload_is_acknowledged() {
+        let root = tempfile::tempdir().unwrap();
+        let deployer = deployment_fixture(root.path(), daemon_core::config::ProxyBackend::Traefik);
+        let proxy = deployer.proxy();
+        let text =
+            crate::proxy::render_traefik("shop", &["old.example".into()], 20001, true).unwrap();
+        std::fs::write(proxy.site_file("shop"), &text).unwrap();
+        proxy
+            .switch_to_many("shop", &[20001, 20003, 20002])
+            .await
+            .unwrap();
+        let snapshot = ProxySnapshot {
+            text: std::fs::read_to_string(proxy.site_file("shop")).unwrap(),
+            ports: vec![20001, 20003, 20002],
+        };
+        let handoff = ReplacementHandoff {
+            next: deployment_release("new", 20004),
+            previous: Some(deployment_release("old", 20001)),
+            route: Some(snapshot),
+            desired_replicas: 3,
+            cleanup_complete: false,
+        };
+        save_handoff(&deployer.state, "shop", Some(&handoff)).unwrap();
+        let original_text = handoff.route.as_ref().unwrap().text.clone();
+        let changed =
+            crate::proxy::render_traefik("shop", &["new.example".into()], 20004, false).unwrap();
+        std::fs::write(proxy.site_file("shop"), changed).unwrap();
+        let progress = deployment_progress(&deployer.state);
+        let (_sender, mut cancel) = never();
+        let failure = deployer
+            .restore_handoff_route("shop", &handoff, &mut cancel, &progress)
+            .await
+            .unwrap_err();
+        assert!(failure.message.contains("cannot be acknowledged safely"));
+        assert_eq!(
+            std::fs::read_to_string(proxy.site_file("shop")).unwrap(),
+            original_text
+        );
+        assert!(read_handoff(&deployer.state, "shop").unwrap().is_some());
+        let site = proxy
+            .our_sites()
+            .into_iter()
+            .find(|(name, _)| name == "shop")
+            .unwrap()
+            .1;
+        assert_eq!(site.upstream_ports, vec![20001, 20003, 20002]);
+        assert_eq!(site.domains, vec!["old.example"]);
+        assert!(!site.https);
+    }
+
+    #[tokio::test]
+    async fn failed_capacity_rebuild_keeps_the_promoted_release_and_desired_count() {
+        let root = tempfile::tempdir().unwrap();
+        let deployer = deployment_fixture(root.path(), daemon_core::config::ProxyBackend::Nginx);
+        let next = deployment_release("new", 20002);
+        ReleaseLedger::new(&deployer.state)
+            .promote("shop", next.clone(), RETAINED_RELEASES)
+            .unwrap();
+        let mut handoff = ReplacementHandoff {
+            next,
+            previous: Some(deployment_release("old", 20001)),
+            route: None,
+            desired_replicas: 3,
+            cleanup_complete: true,
+        };
+        save_handoff(&deployer.state, "shop", Some(&handoff)).unwrap();
+        let progress = deployment_progress(&deployer.state);
+        let (_sender, mut cancel) = never();
+        let error = deployer
+            .complete_handoff(
+                "shop",
+                &mut handoff,
+                crate::scaling_runtime::DrainBarrier::unknown(),
+                &mut cancel,
+                &progress,
+            )
+            .await
+            .unwrap_err();
+        assert!(error.message.contains("min/max"));
+        assert_eq!(deployer.scaling_status("shop").unwrap().desired_replicas, 3);
+        assert_eq!(
+            ReleaseLedger::new(&deployer.state)
+                .current("shop")
+                .unwrap()
+                .container,
+            "new"
+        );
+        assert_eq!(
+            read_handoff(&deployer.state, "shop")
+                .unwrap()
+                .unwrap()
+                .desired_replicas,
+            3
+        );
+    }
+
+    #[test]
+    fn replacement_never_drains_the_current_primary_itself() {
+        let old = deployment_release("old", 20001);
+        assert!(to_drain(Some(&old), "old").is_none());
+        assert_eq!(to_drain(Some(&old), "new").unwrap().container, "old");
+        assert!(to_drain(None, "new").is_none());
+    }
 
     #[test]
     fn job_files_are_written_inside_the_workspace_only() {
@@ -2337,39 +3128,6 @@ mod tests {
         )
         .unwrap();
         assert!(context.is_dir());
-    }
-
-    #[test]
-    fn redeploying_the_live_commit_does_not_stop_it() {
-        let release = |container: &str| Release {
-            commit: "a".repeat(40),
-            image: "serveros/shop:aaaaaaaaaaaa".into(),
-            container: container.into(),
-            port: 20000,
-            deployed_at: 0,
-            status: "live".into(),
-            http: true,
-            compose: false,
-            health: None,
-            container_port: None,
-            network: None,
-            compose_file: None,
-        };
-        let same = release("serveros-shop-aaaaaaaaaaaa");
-        let older = release("serveros-shop-bbbbbbbbbbbb");
-
-        assert!(to_drain(Some(&same), "serveros-shop-aaaaaaaaaaaa").is_none());
-        // The live commit deployed again runs beside it, so the old one
-        // is drained like any other.
-        assert_eq!(
-            to_drain(Some(&same), "serveros-shop-aaaaaaaaaaaa-b").map(|r| r.container.as_str()),
-            Some("serveros-shop-aaaaaaaaaaaa")
-        );
-        assert_eq!(
-            to_drain(Some(&older), "serveros-shop-aaaaaaaaaaaa").map(|r| r.container.as_str()),
-            Some("serveros-shop-bbbbbbbbbbbb")
-        );
-        assert!(to_drain(None, "serveros-shop-aaaaaaaaaaaa").is_none());
     }
 
     #[test]
