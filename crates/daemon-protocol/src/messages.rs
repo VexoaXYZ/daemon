@@ -784,6 +784,11 @@ fn default_ssh_port() -> u16 {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Job {
+    /// Set the desired count for an opted-in stateless application.
+    Scale { service: String, replicas: u32 },
+    /// Settings are decoded strictly by the daemon, including unknown-field rejection.
+    ScalingConfigure { service: String, settings: serde_json::Value },
+    ScalingStatus { service: String },
     Discover,
     Facts,
     ServiceAction {
