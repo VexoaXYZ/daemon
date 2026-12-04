@@ -7,6 +7,7 @@ use thiserror::Error;
 pub mod jobs;
 pub mod outbox;
 pub mod samples;
+pub mod scaling;
 
 pub use jobs::{JobRecord, JobStatus};
 pub use outbox::OutboxItem;
@@ -97,6 +98,17 @@ impl State {
                 INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', '1');",
             )?;
         }
+
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS scaling_decisions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                service TEXT NOT NULL,
+                at INTEGER NOT NULL,
+                payload TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS scaling_decisions_service_id
+             ON scaling_decisions(service, id);",
+        )?;
 
         Ok(Self {
             conn: Mutex::new(conn),
