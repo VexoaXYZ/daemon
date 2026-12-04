@@ -172,7 +172,7 @@ static APP_LOCKS: LazyLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> 
 /// One deploy or rollback per app at a time: two at once would start
 /// containers of the same name and remove each other's. One that has to
 /// wait says so, and waits no longer than it has.
-async fn lock_app(
+pub(crate) async fn lock_app(
     service: &str,
     until: Instant,
     cancel: &mut watch::Receiver<bool>,
@@ -213,7 +213,7 @@ async fn lock_app(
     }
 }
 
-async fn cancelled(cancel: &mut watch::Receiver<bool>) {
+pub(crate) async fn cancelled(cancel: &mut watch::Receiver<bool>) {
     loop {
         if *cancel.borrow_and_update() {
             return;
@@ -221,6 +221,32 @@ async fn cancelled(cancel: &mut watch::Receiver<bool>) {
         if cancel.changed().await.is_err() {
             std::future::pending::<()>().await;
         }
+    }
+}
+
+static RESOURCE_LOCK: LazyLock<Arc<tokio::sync::Mutex<()>>> =
+    LazyLock::new(|| Arc::new(tokio::sync::Mutex::new(())));
+
+pub(crate) fn try_lock_app(service: &str) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    Arc::clone(
+        APP_LOCKS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(service.to_owned())
+            .or_default(),
+    )
+    .try_lock_owned()
+    .ok()
+}
+
+pub(crate) async fn lock_resources(
+    until: Instant,
+    cancel: &mut watch::Receiver<bool>,
+) -> Result<tokio::sync::OwnedMutexGuard<()>, Failure> {
+    tokio::select! {
+        guard = Arc::clone(&RESOURCE_LOCK).lock_owned() => Ok(guard),
+        _ = tokio::time::sleep_until(until.into()) => Err(Failure::new("waiting", "host deploy/scaling resource reservation timed out")),
+        _ = cancelled(cancel) => Err(Failure::new("cancelled", "cancelled while waiting for host resource reservation")),
     }
 }
 
@@ -272,6 +298,46 @@ impl Deployer {
 
     fn app_dir(&self, service: &str) -> PathBuf {
         self.apps_dir().join(git::sanitise(service))
+    }
+
+    pub async fn scale_request(
+        &self,
+        ctx: &JobContext,
+        request: &crate::scaling_runtime::ManualScaleRequest,
+    ) -> Result<crate::scaling_runtime::ScalingInventory, Failure> {
+        crate::scaling_runtime::scale(&self.paths, &self.state, &self.proxy(), ctx, request).await
+    }
+
+    pub async fn scale(
+        &self,
+        ctx: &JobContext,
+        service: &str,
+        replicas: u32,
+        _reason: &str,
+    ) -> Result<crate::scaling_runtime::ScalingInventory, Failure> {
+        let domains = self
+            .proxy()
+            .our_sites()
+            .into_iter()
+            .find(|(stem, _)| *stem == git::sanitise(service))
+            .map(|(_, site)| site.domains)
+            .unwrap_or_default();
+        self.scale_request(
+            ctx,
+            &crate::scaling_runtime::ManualScaleRequest {
+                service: service.into(),
+                replicas,
+                domains,
+            },
+        )
+        .await
+    }
+
+    pub fn scaling_status(
+        &self,
+        service: &str,
+    ) -> Result<crate::scaling_runtime::ScalingInventory, Failure> {
+        crate::scaling_runtime::status(&self.state, service)
     }
 
     /// Where a compose stack runs from. Compose resolves the stack's relative
@@ -430,6 +496,7 @@ impl Deployer {
         let commit = spec.commit.clone();
 
         let _lock = lock_app(&service, until, &mut cancel, progress).await?;
+        let _resources = lock_resources(until, &mut cancel).await?;
 
         let ledger = ReleaseLedger::new(&self.state);
         let previous = ledger.current(&service);
@@ -911,6 +978,16 @@ impl Deployer {
         let commit = &spec.commit;
         let step_timeout = left(until);
         let method = BuildMethod::of(spec)?;
+        if method == BuildMethod::Compose
+            && !crate::scaling_runtime::status(&self.state, service)?
+                .replicas
+                .is_empty()
+        {
+            return Err(Failure::new(
+                "scale",
+                "retained Docker replicas must be drained before switching this app to Compose",
+            ));
+        }
         let build = spec.build.clone().unwrap_or_default();
         // Settings that can't work are refused before anything is fetched.
         container::plan_env(&spec.env)?;
@@ -1199,6 +1276,7 @@ impl Deployer {
             }
         }
 
+        let mut drain_barrier = crate::scaling_runtime::DrainBarrier::capture(&self.proxy());
         let proxy_route = if spec.domains.is_empty() {
             None
         } else {
@@ -1216,6 +1294,8 @@ impl Deployer {
         };
         if proxy_route.as_ref().is_some_and(ProxyRoute::attached) {
             Touched::set(&touched.proxy);
+        } else {
+            drain_barrier = crate::scaling_runtime::DrainBarrier::unknown();
         }
 
         progress.phase("verify", Some(90)).await;
@@ -1306,27 +1386,23 @@ impl Deployer {
         }
 
         if !detached {
-            if let Some(prev) = to_drain(previous, &name) {
-                progress.phase("drain", Some(95)).await;
-                tokio::time::sleep(Duration::from_secs(5)).await;
-                let time = left(until).clamp(Duration::from_secs(1), Duration::from_secs(90));
-                if let Err(e) = container::stop(&prev.container, time, cancel, progress).await {
-                    progress
-                        .line(format!(
-                            "old release {} did not stop cleanly: {}",
-                            prev.container, e.message
-                        ))
-                        .await;
-                }
-                // The same commit's other container: the ledger now holds
-                // the new one for this commit, so the old one is let go.
-                if prev.commit == *commit {
-                    container::remove(&prev.container, progress).await;
-                }
+            if let Some(live) = ledger.current(service) {
+                crate::scaling_runtime::finish_replacement(
+                    &self.state,
+                    service,
+                    &live,
+                    previous,
+                    drain_barrier,
+                    progress,
+                )
+                .await?;
             }
         }
 
         for old in evicted {
+            if crate::scaling_runtime::retained(&self.state, service, &old.container) {
+                continue;
+            }
             container::remove(&old.container, progress).await;
             container::remove_image(&old.image, progress).await;
             let _ = std::fs::remove_file(self.env_file(service, &old.commit));
@@ -1527,6 +1603,7 @@ impl Deployer {
         let mut cancel = ctx.cancel.clone();
         let until = Instant::now() + deploy_budget(ctx.timeout);
         let _lock = lock_app(service, until, &mut cancel, progress).await?;
+        let _resources = lock_resources(until, &mut cancel).await?;
         let ledger = ReleaseLedger::new(&self.state);
         let current = ledger.current(service);
         refuse_compose(current.as_ref())?;
@@ -1602,6 +1679,13 @@ impl Deployer {
             return Err(failure);
         }
 
+        let drain_barrier = if !domains.is_empty()
+            && self.proxy().backend != daemon_core::config::ProxyBackend::None
+        {
+            crate::scaling_runtime::DrainBarrier::capture(&self.proxy())
+        } else {
+            crate::scaling_runtime::DrainBarrier::unknown()
+        };
         if !domains.is_empty() {
             let proxy = self.proxy();
             if proxy.backend == daemon_core::config::ProxyBackend::None {
@@ -1623,17 +1707,15 @@ impl Deployer {
             .promote(service, release.clone(), RETAINED_RELEASES)
             .map_err(|e| Failure::new("record", e.to_string()))?;
 
-        if let Some(prev) = &current {
-            progress.phase("drain", Some(95)).await;
-            tokio::time::sleep(Duration::from_secs(5)).await;
-            let _ = container::stop(
-                &prev.container,
-                Duration::from_secs(90),
-                &mut cancel,
-                progress,
-            )
-            .await;
-        }
+        crate::scaling_runtime::finish_replacement(
+            &self.state,
+            service,
+            &release,
+            current.as_ref(),
+            drain_barrier,
+            progress,
+        )
+        .await?;
 
         Ok(DeployResult {
             service: service.into(),
@@ -1755,7 +1837,7 @@ fn slot_for(service: &str, commit: &str, previous: Option<&Release>) -> Slot {
 /// The release to stop once the new one is live: the one before it, unless
 /// it has the new one's name, in which case the new one already replaced
 /// it and stopping it would take the app down.
-fn to_drain<'a>(previous: Option<&'a Release>, container: &str) -> Option<&'a Release> {
+pub(crate) fn to_drain<'a>(previous: Option<&'a Release>, container: &str) -> Option<&'a Release> {
     previous.filter(|prev| prev.container != container)
 }
 
