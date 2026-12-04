@@ -372,6 +372,10 @@ async fn finish(
 
 pub fn job_kind(job: &Job) -> &'static str {
     match job {
+        Job::Scale { .. } => "scale",
+        Job::Autoscale { .. } => "autoscale",
+        Job::ScalingConfigure { .. } => "scaling_configure",
+        Job::ScalingStatus { .. } => "scaling_status",
         Job::Discover => "discover",
         Job::Facts => "facts",
         Job::ServiceAction { .. } => "service_action",
@@ -431,6 +435,7 @@ pub fn mutates(job: &Job) -> bool {
     !matches!(
         job,
         Job::Discover
+            | Job::ScalingStatus { .. }
             | Job::Facts
             | Job::ServiceLogs { .. }
             | Job::ServiceInspect { .. }
@@ -694,6 +699,30 @@ mod tests {
         assert_eq!(update.state, JobState::Failed);
         assert!(update.error.unwrap().message.contains("restarted"));
         assert_eq!(state.job(id).unwrap().unwrap().status, JobStatus::Failed);
+    }
+
+    #[test]
+    fn scaling_jobs_respect_read_only_mode() {
+        let status = Job::ScalingStatus {
+            service: "web".into(),
+        };
+        assert!(!mutates(&status));
+        assert_eq!(job_kind(&status), "scaling_status");
+        let scale = Job::Scale {
+            service: "web".into(),
+            replicas: 2,
+        };
+        assert!(mutates(&scale));
+        assert!(mutates(&Job::Autoscale {
+            service: "web".into()
+        }));
+        assert_eq!(job_kind(&scale), "scale");
+        let configure = Job::ScalingConfigure {
+            service: "web".into(),
+            settings: serde_json::json!({"enabled": false}),
+        };
+        assert!(mutates(&configure));
+        assert_eq!(job_kind(&configure), "scaling_configure");
     }
 
     #[test]
