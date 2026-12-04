@@ -1,0 +1,8 @@
+#!/bin/sh
+# The test has no systemd unit; inspect the real nginx process it started.
+set -eu
+case "$*" in
+    'cat -- nginx.service') test -f "$SCALING_ROOT/nginx/nginx.conf" ;;
+    'is-active --quiet nginx') test -s "$SCALING_ROOT/proxy.pid" && kill -0 "$(cat "$SCALING_ROOT/proxy.pid")" ;;
+    *) echo "unsupported service operation: $*" >&2; exit 1 ;;
+esac
