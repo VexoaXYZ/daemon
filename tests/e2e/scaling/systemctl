@@ -1,0 +1,8 @@
+#!/bin/sh
+# The container has no systemd; inspect the real foreground Caddy instead.
+set -eu
+case "$*" in
+    'cat -- caddy.service') test -f /etc/caddy/Caddyfile ;;
+    'is-active --quiet caddy') curl -fsS --max-time 2 http://127.0.0.1:2019/config/ >/dev/null ;;
+    *) echo "unsupported service operation: $*" >&2; exit 1 ;;
+esac

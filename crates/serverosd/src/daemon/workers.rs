@@ -14,6 +14,7 @@ use super::app::App;
 use super::EXIT_RESTART;
 
 pub fn spawn_all(app: Arc<App>) {
+    tokio::spawn(super::scaling::run(Arc::clone(&app)));
     tokio::spawn(telemetry(Arc::clone(&app)));
     tokio::spawn(discovery(Arc::clone(&app)));
     tokio::spawn(super::service_stats::run(Arc::clone(&app)));

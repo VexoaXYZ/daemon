@@ -15,6 +15,7 @@ pub mod proxy;
 pub mod railpack;
 pub mod registry;
 pub mod releases;
+pub mod scaling;
 pub mod site_options;
 pub mod timing;
 pub mod traffic;
@@ -23,3 +24,5 @@ pub use deployer::{DeployResult, Deployer};
 pub use releases::{Release, ReleaseLedger};
 
 pub const RETAINED_RELEASES: usize = 5;
+
+pub mod scaling_runtime;
