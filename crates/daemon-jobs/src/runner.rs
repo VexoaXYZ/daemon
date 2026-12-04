@@ -372,6 +372,9 @@ async fn finish(
 
 pub fn job_kind(job: &Job) -> &'static str {
     match job {
+        Job::Scale { .. } => "scale",
+        Job::ScalingConfigure { .. } => "scaling_configure",
+        Job::ScalingStatus { .. } => "scaling_status",
         Job::Discover => "discover",
         Job::Facts => "facts",
         Job::ServiceAction { .. } => "service_action",
@@ -431,6 +434,7 @@ pub fn mutates(job: &Job) -> bool {
     !matches!(
         job,
         Job::Discover
+            | Job::ScalingStatus { .. }
             | Job::Facts
             | Job::ServiceLogs { .. }
             | Job::ServiceInspect { .. }
