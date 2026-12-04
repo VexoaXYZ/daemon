@@ -75,6 +75,9 @@ pub enum ServiceOp {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeployOp {
+    Scale { service: String },
+    ConfigureScaling { service: String },
+    ReadScaling { service: String },
     FetchSource {
         service: String,
         workspace: PathBuf,
@@ -168,6 +171,9 @@ impl Operation {
                 ServiceOp::Exec { .. } => "service.exec",
             },
             Operation::Deploy(d) => match d {
+                DeployOp::Scale { .. } => "deploy.scale",
+                DeployOp::ConfigureScaling { .. } => "deploy.scaling.configure",
+                DeployOp::ReadScaling { .. } => "deploy.scaling.read",
                 DeployOp::FetchSource { .. } => "deploy.fetch",
                 DeployOp::InspectSource { .. } => "deploy.inspect",
                 DeployOp::Build { .. } => "deploy.build",
@@ -236,7 +242,10 @@ impl Operation {
                 ServiceOp::ReadConfig { service, path } => format!("{service} {}", path.display()),
             },
             Operation::Deploy(d) => match d {
-                DeployOp::FetchSource { service, .. }
+                DeployOp::Scale { service }
+                | DeployOp::ConfigureScaling { service }
+                | DeployOp::ReadScaling { service }
+                | DeployOp::FetchSource { service, .. }
                 | DeployOp::InspectSource { service, .. }
                 | DeployOp::Build { service, .. }
                 | DeployOp::SwapContainers { service }
@@ -286,7 +295,7 @@ impl Operation {
                     | ServiceOp::ReadUsage { .. }
                     | ServiceOp::ReadConfig { .. }
             ),
-            Operation::Deploy(d) => !matches!(d, DeployOp::InspectSource { .. }),
+            Operation::Deploy(d) => !matches!(d, DeployOp::InspectSource { .. } | DeployOp::ReadScaling { .. }),
             Operation::Data(d) => !matches!(d, DataOp::Browse { .. } | DataOp::ReadFile { .. }),
         }
     }
