@@ -326,6 +326,32 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
     let job = ctx.command.job.clone();
 
     match job {
+        Job::ScalingStatus { service } => {
+            let grant = authorize(Operation::Deploy(DeployOp::ReadScaling { service: service.clone() }))?;
+            let result = app.deployer.scaling_view(&service, None);
+            grant.finish(&result.as_ref().map(|_| ()), None);
+            Ok(serde_json::to_value(result?).unwrap_or(Value::Null))
+        }
+        Job::ScalingConfigure { service, settings } => {
+            let grant = authorize(Operation::Deploy(DeployOp::ConfigureScaling { service: service.clone() }))?;
+            let settings = serde_json::from_value(settings)
+                .map_err(|error| Failure::new("scaling_config", error.to_string()))?;
+            let result = app.deployer.configure_scaling(&ctx, &service, settings).await;
+            grant.finish(&result.as_ref().map(|_| ()), Some("configure app scaling"));
+            Ok(serde_json::to_value(result?).unwrap_or(Value::Null))
+        }
+        Job::Scale { service, replicas } => {
+            let grant = authorize(Operation::Deploy(DeployOp::Scale { service: service.clone() }))?;
+            let result = app.deployer.scale(&ctx, &service, replicas, "manual request").await;
+            grant.finish(&result.as_ref().map(|_| ()), Some("manual app scaling"));
+            Ok(serde_json::to_value(result?).unwrap_or(Value::Null))
+        }
+        Job::Autoscale { service } => {
+            let grant = authorize(Operation::Deploy(DeployOp::Scale { service: service.clone() }))?;
+            let result = app.deployer.autoscale(&ctx, &service).await;
+            grant.finish(&result.as_ref().map(|_| ()), Some("evaluate local metrics"));
+            Ok(serde_json::to_value(result?).unwrap_or(Value::Null))
+        }
         Job::Discover => {
             let grant = authorize(Operation::Machine(MachineOp::ListUnits))?;
             ctx.progress.phase("scanning", Some(10)).await;
