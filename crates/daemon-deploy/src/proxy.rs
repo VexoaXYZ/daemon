@@ -66,13 +66,16 @@ const NGINX_SHARED: &str = "# Written by ServerOS: settings the sites in servero
 pub const APACHE_CONF: &str = "/etc/apache2/apache2.conf";
 pub const APACHE_INCLUDE_DIR: &str = "/etc/apache2/serveros.d";
 const APACHE_INCLUDE_LINE: &str = "IncludeOptional /etc/apache2/serveros.d/*.conf";
-const APACHE_MODULES: [&str; 6] = [
+const APACHE_MODULES: [&str; 9] = [
     "proxy",
     "proxy_http",
     "proxy_wstunnel",
     "headers",
     "rewrite",
     "ssl",
+    "proxy_balancer",
+    "lbmethod_byrequests",
+    "slotmem_shm",
 ];
 
 pub const TRAEFIK_CONF: &str = "/etc/traefik/traefik.toml";
@@ -119,7 +122,7 @@ if ! command -v apt-get >/dev/null 2>&1; then
 fi
 apt-get update -q
 apt-get install -y -q apache2 certbot
-a2enmod -q proxy proxy_http proxy_wstunnel headers rewrite ssl
+a2enmod -q proxy proxy_http proxy_wstunnel headers rewrite ssl proxy_balancer lbmethod_byrequests slotmem_shm
 if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
   ufw allow 80/tcp
   ufw allow 443/tcp
@@ -208,6 +211,8 @@ pub struct Proxy {
 pub struct Site {
     pub domains: Vec<String>,
     pub port: u16,
+    /// Ordered loopback replicas; the first port is also kept in `port`.
+    pub upstream_ports: Vec<u16>,
     /// False for a site served over plain HTTP by choice: no certificate,
     /// no redirect.
     pub https: bool,
@@ -229,6 +234,8 @@ struct Switches {
     /// The access log this site writes, when traffic is on (Traefik keeps
     /// one for every site, in its own config).
     access_log: Option<PathBuf>,
+    upstream_ports: Vec<u16>,
+    pool_name: String,
 }
 
 impl Switches {
@@ -249,6 +256,8 @@ impl Switches {
             alias,
             auth_file,
             access_log: None,
+            upstream_ports: Vec::new(),
+            pool_name: String::new(),
         }
     }
 
@@ -264,6 +273,63 @@ impl Switches {
         } else {
             upstream_port
         }
+    }
+
+    fn ports(&self, upstream_port: u16) -> Vec<u16> {
+        if self.options.maintenance || self.upstream_ports.is_empty() {
+            vec![self.port(upstream_port)]
+        } else {
+            self.upstream_ports.clone()
+        }
+    }
+
+    fn target(&self, upstream_port: u16, apache: bool) -> String {
+        let ports = self.ports(upstream_port);
+        if ports.len() == 1 {
+            format!("http://127.0.0.1:{}", ports[0])
+        } else if apache {
+            format!("balancer://{}", self.pool_name)
+        } else {
+            format!("http://{}", self.pool_name)
+        }
+    }
+
+    fn pool_config(&self, backend: ProxyBackend, upstream_port: u16) -> String {
+        let ports = self.ports(upstream_port);
+        if ports.len() < 2 {
+            return String::new();
+        }
+        let name = &self.pool_name;
+        match backend {
+            ProxyBackend::Nginx => {
+                let mut out = format!("upstream {name} {{\n");
+                for port in ports {
+                    out.push_str(&format!("    server 127.0.0.1:{port};\n"));
+                }
+                out.push_str("}\n");
+                out
+            }
+            ProxyBackend::Apache => {
+                let mut out = format!("<Proxy \"balancer://{name}\">\n");
+                for port in ports {
+                    out.push_str(&format!("    BalancerMember http://127.0.0.1:{port}\n"));
+                }
+                out.push_str("    ProxySet lbmethod=byrequests\n</Proxy>\n");
+                out
+            }
+            _ => String::new(),
+        }
+    }
+
+    fn traefik_servers(&self, id: &str, upstream_port: u16) -> String {
+        self.ports(upstream_port)
+            .iter()
+            .map(|port| {
+                format!(
+            "  [[http.services.{id}.loadBalancer.servers]]\n    url = \"http://127.0.0.1:{port}\"\n"
+        )
+            })
+            .collect()
     }
 
     /// The alias and the name it redirects to, when there's one.
@@ -306,6 +372,23 @@ fn regex_literal(text: &str) -> String {
     out
 }
 
+fn validate_upstream_ports(ports: &[u16]) -> Result<(), Failure> {
+    if ports.is_empty() || ports.contains(&0) {
+        return Err(Failure::new(
+            "proxy",
+            "an upstream pool needs nonzero ports",
+        ));
+    }
+    let mut unique = std::collections::HashSet::new();
+    if ports.iter().any(|port| !unique.insert(*port)) {
+        return Err(Failure::new(
+            "proxy",
+            "an upstream pool cannot contain duplicate ports",
+        ));
+    }
+    Ok(())
+}
+
 fn meta_line(domains: &[String], upstream_port: u16) -> String {
     format!(
         "{SITE_META} port={upstream_port} domains={}\n",
@@ -317,10 +400,19 @@ fn parse_meta(text: &str) -> Option<Site> {
     let rest = text.lines().find_map(|l| l.strip_prefix(SITE_META))?;
     let mut port = None;
     let mut domains = Vec::new();
+    let mut upstream_ports = None;
     let mut https = true;
     for part in rest.split_whitespace() {
         if let Some(p) = part.strip_prefix("port=") {
             port = p.parse().ok();
+        } else if let Some(ports) = part.strip_prefix("ports=") {
+            upstream_ports = Some(
+                ports
+                    .split(',')
+                    .map(str::parse)
+                    .collect::<Result<Vec<u16>, _>>()
+                    .ok()?,
+            );
         } else if part == "https=off" {
             https = false;
         } else if let Some(d) = part.strip_prefix("domains=") {
@@ -331,9 +423,15 @@ fn parse_meta(text: &str) -> Option<Site> {
                 .collect();
         }
     }
+    let port = port?;
+    let upstream_ports = upstream_ports.unwrap_or_else(|| vec![port]);
+    if validate_upstream_ports(&upstream_ports).is_err() || upstream_ports[0] != port {
+        return None;
+    }
     (!domains.is_empty()).then_some(Site {
         domains,
-        port: port?,
+        port,
+        upstream_ports,
         https,
     })
 }
@@ -359,6 +457,7 @@ fn parse_nginx_legacy(text: &str) -> Option<Site> {
     (!domains.is_empty()).then_some(Site {
         domains,
         port: port?,
+        upstream_ports: vec![port?],
         https: true,
     })
 }
@@ -368,15 +467,19 @@ fn read_site(backend: ProxyBackend, text: &str) -> Option<Site> {
     if !text.starts_with(MANAGED_HEADER) {
         return None;
     }
-    parse_meta(text).or_else(|| match backend {
+    if text.lines().any(|line| line.starts_with(SITE_META)) {
+        return parse_meta(text);
+    }
+    match backend {
         ProxyBackend::Caddy => parse_site(text).map(|(domains, port)| Site {
             domains,
             port,
+            upstream_ports: vec![port],
             https: true,
         }),
         ProxyBackend::Nginx => parse_nginx_legacy(text),
         _ => None,
-    })
+    }
 }
 
 fn split_wildcards(domains: &[String]) -> (Vec<&String>, Vec<&String>) {
@@ -439,13 +542,18 @@ fn caddy_body(switches: &Switches, upstream_port: u16, forwarded_https: bool) ->
         ));
     }
     out.push_str("\tencode zstd gzip\n");
-    let port = switches.port(upstream_port);
+    let upstreams = switches
+        .ports(upstream_port)
+        .iter()
+        .map(|port| format!("127.0.0.1:{port}"))
+        .collect::<Vec<_>>()
+        .join(" ");
     if forwarded_https {
         out.push_str(&format!(
-            "\treverse_proxy 127.0.0.1:{port} {{\n\t\theader_up X-Forwarded-Proto https\n\t}}\n"
+            "\treverse_proxy {upstreams} {{\n\t\theader_up X-Forwarded-Proto https\n\t}}\n"
         ));
     } else {
-        out.push_str(&format!("\treverse_proxy 127.0.0.1:{port}\n"));
+        out.push_str(&format!("\treverse_proxy {upstreams}\n"));
     }
     out
 }
@@ -558,9 +666,9 @@ fn parse_site(text: &str) -> Option<(Vec<String>, u16)> {
     Some((domains, port?))
 }
 
-fn nginx_proxy(upstream_port: u16, proto: &str) -> String {
+fn nginx_proxy(upstream: &str, proto: &str) -> String {
     format!(
-        "        proxy_pass http://127.0.0.1:{upstream_port};\n        proxy_http_version 1.1;\n        proxy_set_header Host $host;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection $serveros_connection_upgrade;\n        proxy_set_header X-Real-IP $remote_addr;\n        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n        proxy_set_header X-Forwarded-Proto {proto};\n        proxy_read_timeout 300s;\n"
+        "        proxy_pass {upstream};\n        proxy_http_version 1.1;\n        proxy_set_header Host $host;\n        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection $serveros_connection_upgrade;\n        proxy_set_header X-Real-IP $remote_addr;\n        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;\n        proxy_set_header X-Forwarded-Proto {proto};\n        proxy_read_timeout 300s;\n"
     )
 }
 
@@ -597,7 +705,7 @@ fn nginx_locations(switches: &Switches, upstream_port: u16, proto: &str, scheme:
             file.display()
         ));
     }
-    out.push_str(&nginx_proxy(switches.port(upstream_port), proto));
+    out.push_str(&nginx_proxy(&switches.target(upstream_port, false), proto));
     out.push_str("    }\n");
     out
 }
@@ -689,9 +797,9 @@ fn render_nginx_with(
     Ok(out)
 }
 
-fn apache_proxy(upstream_port: u16, proto: &str) -> String {
+fn apache_proxy(upstream: &str, proto: &str) -> String {
     format!(
-        "    ProxyPreserveHost On\n    ProxyRequests Off\n    RequestHeader set X-Forwarded-Proto \"{proto}\"\n    ProxyPass / http://127.0.0.1:{upstream_port}/ upgrade=websocket\n    ProxyPassReverse / http://127.0.0.1:{upstream_port}/\n"
+        "    ProxyPreserveHost On\n    ProxyRequests Off\n    RequestHeader set X-Forwarded-Proto \"{proto}\"\n    ProxyPass / {upstream}/ upgrade=websocket\n    ProxyPassReverse / {upstream}/\n"
     )
 }
 
@@ -756,7 +864,7 @@ fn apache_body(switches: &Switches, upstream_port: u16, proto: &str, scheme: &st
             file.display()
         ));
     }
-    out.push_str(&apache_proxy(switches.port(upstream_port), proto));
+    out.push_str(&apache_proxy(&switches.target(upstream_port, true), proto));
     out
 }
 
@@ -964,10 +1072,8 @@ fn render_traefik_with(
     }
     out.push_str(&defs);
 
-    out.push_str(&format!(
-        "\n[http.services.{id}.loadBalancer]\n  [[http.services.{id}.loadBalancer.servers]]\n    url = \"http://127.0.0.1:{}\"\n",
-        switches.port(upstream_port)
-    ));
+    out.push_str(&format!("\n[http.services.{id}.loadBalancer]\n"));
+    out.push_str(&switches.traefik_servers(&id, upstream_port));
 
     Ok(out)
 }
@@ -1037,10 +1143,10 @@ fn render_http_only_with(
             let id = format!("serveros-{stem}");
             let (middlewares, defs) = traefik_middlewares(switches, &id, "http");
             out.push_str(&format!(
-                "[http.routers.{id}]\n  rule = '{rule}'\n  entryPoints = [\"web\"]\n{chain}  service = \"{id}\"\n{defs}\n[http.services.{id}.loadBalancer]\n  [[http.services.{id}.loadBalancer.servers]]\n    url = \"http://127.0.0.1:{port}\"\n",
+                "[http.routers.{id}]\n  rule = '{rule}'\n  entryPoints = [\"web\"]\n{chain}  service = \"{id}\"\n{defs}\n[http.services.{id}.loadBalancer]\n{servers}",
                 rule = traefik_rule(&switches.with_alias(&all)),
                 chain = traefik_middleware_line(&middlewares),
-                port = switches.port(upstream_port),
+                servers = switches.traefik_servers(&id, upstream_port),
             ));
         }
         ProxyBackend::None => {
@@ -1470,33 +1576,63 @@ impl Proxy {
     /// The site file for one app, as this proxy writes it now, with the
     /// app's switches.
     fn render_site(&self, stem: &str, site: &Site, plain_http: bool) -> Result<String, Failure> {
-        let switches = self.switches(stem, &site.domains);
-        if !site.https && !plain_http {
-            return render_http_only_with(self.backend, stem, &site.domains, site.port, &switches);
+        validate_upstream_ports(&site.upstream_ports)?;
+        if site.upstream_ports[0] != site.port {
+            return Err(Failure::new(
+                "proxy",
+                "the primary port must be first in the upstream pool",
+            ));
         }
+        let mut switches = self.switches(stem, &site.domains);
+        switches.upstream_ports = site.upstream_ports.clone();
+        switches.pool_name = format!(
+            "serveros_pool_{}",
+            stem.as_bytes()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        );
         let tls = (!plain_http && self.has_cert(stem)).then(|| self.cert_dir(stem));
-        match self.backend {
-            ProxyBackend::Caddy => render_caddy(&site.domains, site.port, plain_http, &switches),
-            ProxyBackend::Nginx => render_nginx_with(
-                &site.domains,
-                site.port,
-                tls.as_deref(),
-                plain_http,
-                &switches,
-            ),
-            ProxyBackend::Apache => render_apache_with(
-                stem,
-                &site.domains,
-                site.port,
-                tls.as_deref(),
-                plain_http,
-                &switches,
-            ),
-            ProxyBackend::Traefik => {
-                render_traefik_with(stem, &site.domains, site.port, plain_http, &switches)
+        let rendered = if !site.https && !plain_http {
+            render_http_only_with(self.backend, stem, &site.domains, site.port, &switches)
+        } else {
+            match self.backend {
+                ProxyBackend::Caddy => {
+                    render_caddy(&site.domains, site.port, plain_http, &switches)
+                }
+                ProxyBackend::Nginx => render_nginx_with(
+                    &site.domains,
+                    site.port,
+                    tls.as_deref(),
+                    plain_http,
+                    &switches,
+                ),
+                ProxyBackend::Apache => render_apache_with(
+                    stem,
+                    &site.domains,
+                    site.port,
+                    tls.as_deref(),
+                    plain_http,
+                    &switches,
+                ),
+                ProxyBackend::Traefik => {
+                    render_traefik_with(stem, &site.domains, site.port, plain_http, &switches)
+                }
+                ProxyBackend::None => Err(Self::none_configured()),
             }
-            ProxyBackend::None => Err(Self::none_configured()),
-        }
+        }?;
+        let mut lines = rendered.splitn(3, '\n');
+        let header = lines.next().unwrap_or_default();
+        let metadata = lines.next().unwrap_or_default();
+        let rest = lines.next().unwrap_or_default();
+        let ports = site
+            .upstream_ports
+            .iter()
+            .map(u16::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let pool = switches.pool_config(self.backend, site.port);
+        Ok(format!("{header}\n{metadata} ports={ports}\n{pool}{rest}"))
     }
 
     fn switches(&self, stem: &str, domains: &[String]) -> Switches {
@@ -1807,20 +1943,35 @@ impl Proxy {
         if self.backend == ProxyBackend::None {
             return Err(Self::none_configured());
         }
-        let plain_http = self.plain_http();
-        let stem = crate::git::sanitise(service);
-        let https = https.unwrap_or_else(|| {
-            std::fs::read_to_string(self.site_file(service))
-                .ok()
-                .and_then(|text| read_site(self.backend, &text))
-                .is_none_or(|site| site.https)
-        });
+        let previous_site = std::fs::read_to_string(self.site_file(service))
+            .ok()
+            .and_then(|text| read_site(self.backend, &text));
+        let https = https.unwrap_or_else(|| previous_site.as_ref().is_none_or(|site| site.https));
+        let upstream_ports = previous_site
+            .filter(|site| site.port == upstream_port)
+            .map(|site| site.upstream_ports)
+            .unwrap_or_else(|| vec![upstream_port]);
         let site = Site {
             domains: domains.to_vec(),
             port: upstream_port,
+            upstream_ports,
             https,
         };
-        let rendered = self.render_site(&stem, &site, plain_http)?;
+        self.publish_site(service, &site, cancel, progress).await
+    }
+
+    async fn publish_site(
+        &self,
+        service: &str,
+        site: &Site,
+        cancel: &mut watch::Receiver<bool>,
+        progress: &Progress,
+    ) -> Result<PathBuf, Failure> {
+        let plain_http = self.plain_http();
+        let stem = crate::git::sanitise(service);
+        let domains = &site.domains;
+        let https = site.https;
+        let rendered = self.render_site(&stem, site, plain_http)?;
         self.write_auth_file(&stem, &site_options::load(&self.sites_dir, &stem))?;
         if self.traffic_on() {
             self.prepare_traffic_logs(&self.traffic_files(std::slice::from_ref(&stem)))?;
@@ -1906,7 +2057,7 @@ impl Proxy {
                 .await;
         }
         if self.uses_certbot() && !plain_http && https {
-            self.certify(&stem, &site, &path, cancel, progress).await;
+            self.certify(&stem, site, &path, cancel, progress).await;
         }
 
         Ok(path)
@@ -2025,6 +2176,47 @@ impl Proxy {
         args
     }
 
+    /// Switches a managed site's configured loopback replicas with rollback.
+    /// A singleton resets a previous pool; callers must health-check ports first.
+    pub async fn switch_to_many(&self, service: &str, ports: &[u16]) -> Result<(), Failure> {
+        if self.backend == ProxyBackend::None {
+            return Err(Self::none_configured());
+        }
+        validate_upstream_ports(ports)?;
+        let path = self.site_file(service);
+        let mut site = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| read_site(self.backend, &text))
+            .ok_or_else(|| {
+                Failure::new(
+                    "proxy",
+                    format!("{service} has no managed domain on this machine"),
+                )
+            })?;
+        if self.backend == ProxyBackend::Apache && ports.len() > 1 {
+            let mut command = tokio::process::Command::new("a2enmod");
+            command.args(["-q", "proxy_balancer", "lbmethod_byrequests", "slotmem_shm"]);
+            command.kill_on_drop(true);
+            if !quiet((command, Duration::from_secs(60))).await {
+                return Err(Failure::new(
+                    "proxy",
+                    "could not enable Apache's replica-balancer modules",
+                ));
+            }
+        }
+        site.port = ports[0];
+        site.upstream_ports = ports.to_vec();
+        self.rewrite_site(
+            &crate::git::sanitise(service),
+            &site,
+            &path,
+            self.plain_http(),
+        )
+        .await
+        .map_err(|message| Failure::new("proxy", message))?;
+        Ok(())
+    }
+
     /// Rewrites a site now that its certificate exists, keeping the old
     /// file if the proxy won't load the new one. False when nothing
     /// changed.
@@ -2034,9 +2226,19 @@ impl Proxy {
         site: &Site,
         path: &Path,
     ) -> Result<bool, String> {
+        self.rewrite_site(stem, site, path, false).await
+    }
+
+    async fn rewrite_site(
+        &self,
+        stem: &str,
+        site: &Site,
+        path: &Path,
+        plain_http: bool,
+    ) -> Result<bool, String> {
         let before = std::fs::read_to_string(path).unwrap_or_default();
         let after = self
-            .render_site(stem, site, false)
+            .render_site(stem, site, plain_http)
             .map_err(|f| f.to_string())?;
         if after == before {
             return Ok(false);
@@ -2283,7 +2485,7 @@ impl Proxy {
                 .map_err(|e| Failure::new("proxy", format!("could not mark {} as behind a tunnel: {e}", next.include_dir.display())))?;
             }
             for (stem, site) in &sites {
-                next.publish(stem, &site.domains, site.port, Some(site.https), cancel, progress).await?;
+                next.publish_site(stem, site, cancel, progress).await?;
             }
             if sites.is_empty() {
                 next.validate(cancel, progress).await?;
@@ -3504,6 +3706,7 @@ mod tests {
                 Site {
                     domains: domains.clone(),
                     port: 4123,
+                    upstream_ports: vec![4123],
                     https: true
                 },
                 "{text}"
@@ -3527,6 +3730,7 @@ mod tests {
             Some(Site {
                 domains: vec!["shop.example".into(), "www.shop.example".into()],
                 port: 3000,
+                upstream_ports: vec![3000],
                 https: true
             })
         );
@@ -3679,6 +3883,7 @@ mod tests {
                 Site {
                     domains: vec!["acme.io".into()],
                     port: 3000,
+                    upstream_ports: vec![3000],
                     https: true
                 }
             )]
@@ -3877,6 +4082,7 @@ mod tests {
         let site = Site {
             domains: vec!["acme.io".into()],
             port: 3000,
+            upstream_ports: vec![3000],
             https: false,
         };
 
@@ -3945,6 +4151,7 @@ mod tests {
         let site = Site {
             domains: vec!["acme.io".into(), "*.acme.io".into()],
             port: 4123,
+            upstream_ports: vec![4123],
             https,
         };
         let text = proxy.render_site("shop", &site, plain_http).unwrap();
@@ -4187,6 +4394,7 @@ mod tests {
         let site = Site {
             domains: vec!["acme.io".into(), "*.acme.io".into()],
             port: 4123,
+            upstream_ports: vec![4123],
             https,
         };
         assert_eq!(proxy.traffic_on(), traffic);
