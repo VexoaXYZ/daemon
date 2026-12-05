@@ -63,6 +63,25 @@ impl Snapshotter {
         cancel: &mut watch::Receiver<bool>,
         progress: &Progress,
     ) -> Result<Manifest, Failure> {
+        self.take_keeping(service, strategy, reason, estimate, None, cancel, progress)
+            .await
+    }
+
+    /// `take`, but pruning never removes the snapshot `protect` names. A
+    /// restore takes its pre-restore snapshot this way: with the oldest
+    /// kept snapshot being restored, pruning would delete it before the
+    /// restore read it.
+    #[allow(clippy::too_many_arguments)]
+    async fn take_keeping(
+        &self,
+        service: &ManagedService,
+        strategy: &Strategy,
+        reason: &str,
+        estimate: u64,
+        protect: Option<&str>,
+        cancel: &mut watch::Receiver<bool>,
+        progress: &Progress,
+    ) -> Result<Manifest, Failure> {
         self.check_disk(estimate)?;
 
         let id = format!(
@@ -247,6 +266,9 @@ impl Snapshotter {
             self.retention
         };
         for old in retention::to_prune(&group, keep) {
+            if protect == Some(old.id.as_str()) {
+                continue;
+            }
             let _ = std::fs::remove_dir_all(self.service_dir(&service.name).join(&old.id));
             progress.line(format!("pruned snapshot {}", old.id)).await;
         }
@@ -287,12 +309,14 @@ impl Snapshotter {
         }
 
         progress.phase("pre-restore snapshot", Some(15)).await;
+        // The snapshot being restored is left out of this one's pruning.
         let safety = self
-            .take(
+            .take_keeping(
                 service,
                 strategy,
                 "pre-restore",
                 manifest.total_bytes,
+                Some(&manifest.id),
                 cancel,
                 progress,
             )
@@ -671,5 +695,85 @@ mod tests {
             .map(|m| m.reason)
             .collect();
         assert_eq!(kept, vec!["pre-deploy", "scheduled", "weekly"]);
+    }
+
+    #[tokio::test]
+    async fn the_pre_restore_snapshot_never_prunes_the_snapshot_being_restored() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("srv/app");
+        std::fs::create_dir_all(app.join("node_modules")).unwrap();
+        std::fs::write(app.join("index.php"), "<?php echo 1;").unwrap();
+        std::fs::write(app.join("node_modules/junk"), "x").unwrap();
+
+        let snapshotter = Snapshotter {
+            backups_dir: dir.path().join("backups"),
+            disk_high_water_percent: 100,
+            retention: 2,
+        };
+        let service = ManagedService {
+            key: "x:app".into(),
+            name: "app".into(),
+            run_by: RunBy::Systemd {
+                unit: "app.service".into(),
+            },
+            origin: ServiceOrigin::Discovered,
+            adopted_at: 0,
+            capabilities: vec![],
+            roots: vec![app.clone()],
+            config_paths: vec![],
+            data_dir: None,
+            added_artifacts: vec![],
+        };
+        let strategy = Strategy::Files {
+            paths: vec![app.clone()],
+        };
+        let (_tx, mut cancel) = watch::channel(false);
+        let progress = progress();
+
+        let mut ids = Vec::new();
+        for reason in ["scheduled", "manual"] {
+            let manifest = snapshotter
+                .take(&service, &strategy, reason, 1024, &mut cancel, &progress)
+                .await
+                .unwrap();
+            ids.push(manifest.id);
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+        }
+
+        // Two are kept and the oldest is being restored: a plain snapshot
+        // here would prune it before the restore read it.
+        let safety = snapshotter
+            .take_keeping(
+                &service,
+                &strategy,
+                "pre-restore",
+                1024,
+                Some(&ids[0]),
+                &mut cancel,
+                &progress,
+            )
+            .await
+            .unwrap();
+        let kept: Vec<String> = snapshotter.list("app").into_iter().map(|m| m.id).collect();
+        assert_eq!(
+            kept,
+            vec![ids[0].clone(), ids[1].clone(), safety.id.clone()]
+        );
+
+        // The next backup brings it back down to what's kept.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let next = snapshotter
+            .take(
+                &service,
+                &strategy,
+                "scheduled",
+                1024,
+                &mut cancel,
+                &progress,
+            )
+            .await
+            .unwrap();
+        let kept: Vec<String> = snapshotter.list("app").into_iter().map(|m| m.id).collect();
+        assert_eq!(kept, vec![safety.id, next.id]);
     }
 }
