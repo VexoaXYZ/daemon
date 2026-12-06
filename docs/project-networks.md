@@ -156,8 +156,10 @@ send it get what they always did.
   the log, as deploy settings are (values of 8 characters or more).
 - The job as `state.db` keeps it has each value replaced with `[redacted]`.
 - Names are letters, digits and underscores, not starting with a digit, and
-  not `PATH`, `HOME` or `LC_ALL`, which the daemon sets itself. A bad name
-  fails the job before anything runs.
+  not one a program the daemon runs as root would act on: `PATH`, `HOME`,
+  `TMPDIR`, anything starting `LD_`, `DOCKER_`, `GIT_`, `LC_` and the like
+  (the same names [deploys](deploys.md) keep away from the build). A bad
+  name fails the job before anything runs.
 
 A command gets 60 seconds unless the job asks for more, and never more than
 an hour (3600 seconds), long enough to copy a database between machines.

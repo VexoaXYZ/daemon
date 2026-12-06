@@ -2,7 +2,7 @@ pub mod child;
 pub mod progress;
 pub mod runner;
 
-pub use child::{capture_child, run_child, Captured, ChildOutcome};
+pub use child::{capture_child, loader_reads, root_reads, run_child, Captured, ChildOutcome};
 pub use progress::Progress;
 pub use runner::{Handler, HandlerFuture, JobContext, Runner};
 

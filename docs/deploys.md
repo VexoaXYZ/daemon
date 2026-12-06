@@ -57,10 +57,15 @@ job's log or in state.db:
 - The values are scrubbed from the job's log and from the job kept in
   state.db, like `env`.
 
-Names the build tools use themselves (`PATH`, `HOME`, `TMPDIR`, and any
-starting `DOCKER_`, `BUILDKIT_`, `BUILDX_` or `SERVEROS_`) are left out of
-the build, and the log says so. A Dockerfile `ARG`'s value is kept in the
-image's history, as Docker does with every build argument; for a token a
+Names the build tools use themselves are left out of the build, and the
+log says so: the tools run as root with the settings in their own
+environment, so a setting can't be called something they, the loader or
+libc act on. That is `PATH`, `HOME`, `TMPDIR`, anything starting `LD_`,
+`GLIBC_`, `MALLOC_`, `DOCKER_`, `BUILDKIT_`, `BUILDX_`, `COMPOSE_`,
+`SERVEROS_`, `SYSTEMD_`, `DBUS_`, `XDG_`, `LC_`, `GIT_` or `SSH_`, and the
+like (`root_reads` in `daemon-jobs` has the list). The `*_PROXY` names
+stay, as build arguments Docker defines. A Dockerfile `ARG`'s value is
+kept in the image's history, as Docker does with every build argument; for a token a
 build needs and the image mustn't keep, use Railpack, or a BuildKit secret
 mount in the Dockerfile.
 

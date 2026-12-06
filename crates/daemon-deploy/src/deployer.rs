@@ -2504,13 +2504,18 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "APP_KEY=secret\n");
         assert!(deployer.write_env("app", "abc", "").unwrap().is_none());
 
-        // A container's file only has what docker can't be handed by name.
+        // A container's file has every value of one line; one that spans
+        // lines is handed to docker by name.
         let plan = container::plan_env(&BTreeMap::from([
             ("PATH".to_string(), "/app/bin:/usr/bin".to_string()),
+            ("PORT".to_string(), "3000".to_string()),
             ("KEY".to_string(), "line one\nline two".to_string()),
         ]))
         .unwrap();
-        assert_eq!(docker_env_file(&plan.file), "PATH=/app/bin:/usr/bin\n");
+        assert_eq!(
+            docker_env_file(&plan.file),
+            "PATH=/app/bin:/usr/bin\nPORT=3000\n"
+        );
     }
 
     #[test]

@@ -33,6 +33,106 @@ impl ChildOutcome {
 
 const TAIL_LINES: usize = 40;
 
+/// Names the dynamic loader, libc and shells read from a process's own
+/// environment: a value under one of these changes what code the process
+/// loads or which files it reads. No child the daemon starts as root is
+/// ever given one, whoever asked.
+pub fn loader_reads(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    ["LD_", "GLIBC_", "MALLOC_", "MUSL_"]
+        .iter()
+        .any(|p| upper.starts_with(p))
+        || matches!(
+            upper.as_str(),
+            "GCONV_PATH"
+                | "GETCONF_DIR"
+                | "HOSTALIASES"
+                | "LOCALDOMAIN"
+                | "LOCPATH"
+                | "NLSPATH"
+                | "NIS_PATH"
+                | "RES_OPTIONS"
+                | "RESOLV_HOST_CONF"
+                | "TZDIR"
+                | "BASH_ENV"
+                | "ENV"
+                | "IFS"
+                | "CDPATH"
+                | "POSIXLY_CORRECT"
+        )
+}
+
+/// Names the programs the daemon runs as root (systemd-run, the docker
+/// client and its plugins, git, the Go runtime) read from their own
+/// environment, on top of [`loader_reads`]. A setting somebody else named
+/// is never handed to one of them under such a name.
+pub fn root_reads(name: &str) -> bool {
+    if loader_reads(name) {
+        return true;
+    }
+    let upper = name.to_ascii_uppercase();
+    [
+        "DOCKER_",
+        "BUILDKIT_",
+        "BUILDX_",
+        "COMPOSE_",
+        "SERVEROS_",
+        "SYSTEMD_",
+        "DBUS_",
+        "LISTEN_",
+        "XDG_",
+        "LC_",
+        "GIT_",
+        "GRPC_",
+        "OTEL_",
+        "SSL_CERT_",
+        "SSH_",
+    ]
+    .iter()
+    .any(|p| upper.starts_with(p))
+        || matches!(
+            upper.as_str(),
+            "PATH"
+                | "HOME"
+                | "USER"
+                | "LOGNAME"
+                | "SHELL"
+                | "TMPDIR"
+                | "TMP"
+                | "TEMP"
+                | "TERM"
+                | "LANG"
+                | "LANGUAGE"
+                | "NOTIFY_SOCKET"
+                | "KUBECONFIG"
+                | "REGISTRY_AUTH_FILE"
+                | "PAGER"
+                | "EDITOR"
+                | "GODEBUG"
+                | "GOTRACEBACK"
+                | "GOGC"
+                | "GOMAXPROCS"
+                | "GOMEMLIMIT"
+                | "GOCOVERDIR"
+                | "GORACE"
+                | "GOROOT"
+                | "GOPATH"
+                | "GOFLAGS"
+        )
+}
+
+/// What a child is given on top of the daemon's own three: the caller's
+/// pairs, without the loader's names when the child runs as root.
+fn child_env<'a>(
+    env: &'a [(&'a str, &'a str)],
+    run_as: Option<(u32, u32)>,
+) -> impl Iterator<Item = (&'a str, &'a str)> {
+    let root = run_as.is_none_or(|(uid, _)| uid == 0);
+    env.iter()
+        .copied()
+        .filter(move |(name, _)| !(root && loader_reads(name)))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_child(
     program: &str,
@@ -54,7 +154,7 @@ pub async fn run_child(
         )
         .env("LC_ALL", "C.UTF-8")
         .env("HOME", "/var/lib/serveros")
-        .envs(env.iter().copied())
+        .envs(child_env(env, run_as))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -257,7 +357,7 @@ pub async fn capture_child(
         )
         .env("LC_ALL", "C.UTF-8")
         .env("HOME", "/var/lib/serveros")
-        .envs(env.iter().copied())
+        .envs(child_env(env, None))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -402,6 +502,75 @@ mod tests {
         let (tx, rx) = tokio::sync::mpsc::channel(64);
 
         (Progress::new(id, state, tx, vec!["hunter2".into()]), rx)
+    }
+
+    #[tokio::test]
+    async fn a_root_child_is_never_given_a_name_the_loader_reads() {
+        let (progress, _rx) = progress();
+        let (_cancel_tx, mut cancel) = watch::channel(false);
+        let env = [
+            ("LD_PRELOAD", "/nonexistent/x.so"),
+            ("ld_library_path", "/tmp"),
+            ("GLIBC_TUNABLES", "glibc.malloc.check=3"),
+            ("APP_KEY", "kept"),
+        ];
+        let outcome = run_child(
+            "env",
+            &[],
+            None,
+            &env,
+            Duration::from_secs(5),
+            &mut cancel,
+            &progress,
+            None,
+        )
+        .await;
+        let out = outcome.tail().join("\n");
+        assert!(out.contains("APP_KEY=kept"), "{out}");
+        assert!(!out.to_ascii_uppercase().contains("LD_"), "{out}");
+        assert!(!out.contains("GLIBC_TUNABLES"), "{out}");
+
+        let captured =
+            capture_child("env", &[], &env, Duration::from_secs(5), &mut cancel, 100).await;
+        let Captured::Exited { stdout, .. } = captured else {
+            panic!("env did not run");
+        };
+        let out = stdout.join("\n");
+        assert!(out.contains("APP_KEY=kept"), "{out}");
+        assert!(!out.contains("LD_PRELOAD"), "{out}");
+    }
+
+    #[test]
+    fn names_root_side_programs_read_are_known() {
+        for name in [
+            "LD_PRELOAD",
+            "ld_audit",
+            "GLIBC_TUNABLES",
+            "MALLOC_CHECK_",
+            "GCONV_PATH",
+            "BASH_ENV",
+        ] {
+            assert!(loader_reads(name) && root_reads(name), "{name}");
+        }
+        for name in [
+            "DOCKER_HOST",
+            "DBUS_SYSTEM_BUS_ADDRESS",
+            "SYSTEMD_LOG_LEVEL",
+            "GIT_CONFIG_COUNT",
+            "GODEBUG",
+            "TMPDIR",
+        ] {
+            assert!(root_reads(name) && !loader_reads(name), "{name}");
+        }
+        for name in [
+            "APP_KEY",
+            "NODE_ENV",
+            "TZ",
+            "DATABASE_URL",
+            "GOOGLE_API_KEY",
+        ] {
+            assert!(!root_reads(name), "{name}");
+        }
     }
 
     #[tokio::test]

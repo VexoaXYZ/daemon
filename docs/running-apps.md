@@ -64,11 +64,20 @@ the next free one is used and the log says so.
 ## Settings
 
 Every `env` value reaches the container exactly as sent, over several
-lines too (PEM keys, JSON). Values are never on a command line: docker is
-run with `-e NAME` and the value in its own environment. The few names the
-docker client reads itself (`PATH`, `HOME`, `TMPDIR`, `DOCKER_*`,
-`BUILDKIT_*` and the `*_PROXY` ones) go in a root-only env file instead,
-and those have to be one line.
+lines too (PEM keys, JSON). Values are never on a command line. A value of
+one line goes in a root-only env file docker reads (`--env-file`), so its
+name is never a variable of the docker client, which runs as root. A value
+that spans lines (or is longer than 32 KB) can't go in that file: docker
+is run with `-e NAME` and the value in its own environment.
+
+A name that docker, systemd, git, the loader or libc read themselves is
+never handed over that way: `PATH`, `HOME`, `TMPDIR`, the `*_PROXY` ones,
+anything starting `LD_`, `GLIBC_`, `MALLOC_`, `DOCKER_`, `BUILDKIT_`,
+`BUILDX_`, `COMPOSE_`, `SYSTEMD_`, `DBUS_`, `XDG_`, `LC_`, `GIT_`, `SSH_`,
+and the like (`root_reads` in `daemon-jobs` has the list). A setting with
+such a name still reaches the app through the env file, so `LD_PRELOAD`
+for the app's own process works, but its value has to be one line; a
+deploy with a longer one is turned down in the `env` phase.
 
 ## Health check
 
