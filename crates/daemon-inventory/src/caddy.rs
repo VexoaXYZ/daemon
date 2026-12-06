@@ -151,7 +151,7 @@ pub async fn load(process: &WebProcess) -> Option<Loaded> {
         return None;
     }
     let file = caddyfile.clone()?;
-    let config = adapt(&file).await?;
+    let config = adapt(&file, process.owner).await?;
     Some(Loaded {
         config,
         source: file.display().to_string(),
@@ -204,7 +204,7 @@ type Adapted = (
 static ADAPTED: std::sync::Mutex<Option<Adapted>> = std::sync::Mutex::new(None);
 
 /// `caddy adapt`: Caddy turns its Caddyfile into JSON, changing nothing.
-async fn adapt(caddyfile: &Path) -> Option<Value> {
+async fn adapt(caddyfile: &Path, owner: Option<(u32, u32)>) -> Option<Value> {
     let meta = std::fs::metadata(caddyfile).ok()?;
     let (len, modified) = (meta.len(), meta.modified().ok());
     if let Some((path, l, m, value)) = ADAPTED.lock().ok()?.as_ref() {
@@ -212,22 +212,26 @@ async fn adapt(caddyfile: &Path) -> Option<Value> {
             return Some(value.clone());
         }
     }
-    let value = adapt_now(caddyfile).await?;
+    let value = adapt_now(caddyfile, owner).await?;
     if let Ok(mut cache) = ADAPTED.lock() {
         *cache = Some((caddyfile.to_path_buf(), len, modified, value.clone()));
     }
     Some(value)
 }
 
-async fn adapt_now(caddyfile: &Path) -> Option<Value> {
-    let mut command = tokio::process::Command::new("caddy");
+/// Runs the machine's own `caddy` on a Caddyfile a running Caddy's command
+/// line names. Whoever started that Caddy chose the file, and a Caddyfile
+/// can import any file its reader can open, so it is read as the user that
+/// Caddy runs as, and as root only when the file is root's own (see
+/// `exec::probe_ids`).
+async fn adapt_now(caddyfile: &Path, owner: Option<(u32, u32)>) -> Option<Value> {
+    let caddy = crate::exec::find_program("caddy")?;
+    let mut command = crate::exec::probe_command(&caddy, crate::exec::probe_ids(owner, caddyfile));
     command
         .args(["adapt", "--adapter", "caddyfile", "--config"])
         .arg(caddyfile)
-        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true);
+        .stderr(std::process::Stdio::null());
     if let Some(dir) = caddyfile.parent() {
         command.current_dir(dir);
     }

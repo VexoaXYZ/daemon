@@ -42,6 +42,8 @@ pub struct WebProcess {
     pub root: PathBuf,
     /// Its working directory, inside its root.
     pub cwd: Option<PathBuf>,
+    /// The uid and gid it runs as.
+    pub owner: Option<(u32, u32)>,
 }
 
 impl WebProcess {
@@ -241,6 +243,10 @@ pub fn discover_in(proc_dir: &Path) -> Vec<WebProcess> {
             PathBuf::from("/")
         };
         let cwd = std::fs::read_link(dir.join("cwd")).ok();
+        let owner = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(&dir).ok().map(|m| (m.uid(), m.gid()))
+        };
         found.push(WebProcess {
             pid,
             server: server.to_string(),
@@ -249,6 +255,7 @@ pub fn discover_in(proc_dir: &Path) -> Vec<WebProcess> {
             container_id,
             root,
             cwd,
+            owner,
         });
     }
     found
