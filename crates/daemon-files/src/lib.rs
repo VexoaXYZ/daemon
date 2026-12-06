@@ -1,8 +1,11 @@
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use daemon_capability::PermittedRoots;
+use daemon_core::safefs::Dir;
 use serde::Serialize;
 use thiserror::Error;
 
@@ -28,6 +31,8 @@ pub enum FileError {
     },
     #[error("{0} is a directory; only files can be read")]
     IsDirectory(PathBuf),
+    #[error("{0} was not saved: the names its backup copy would take are in use")]
+    BackupNameTaken(PathBuf),
     #[error("unknown user {0}")]
     UnknownUser(String),
     #[error("{path}: {source}")]
@@ -58,6 +63,9 @@ pub enum EntryKind {
     Symlink,
     Other,
 }
+
+/// How many seconds on from now a backup copy's name is looked for.
+const BACKUP_NAMES_TRIED: i64 = 5;
 
 pub struct Files {
     roots: PermittedRoots,
@@ -115,46 +123,53 @@ impl Files {
         Ok(real)
     }
 
+    /// The folder a resolved path is in, and its name there. `resolve`
+    /// made the path real a moment ago, so the folder is opened one part
+    /// at a time with no link followed: whoever can write there (code in
+    /// a container, for a volume) can't swap a part of the path for a link
+    /// in between and send the daemon somewhere else.
+    fn parent_of(&self, requested: &Path, real: &Path) -> Result<(Dir, OsString)> {
+        let (Some(parent), Some(name)) = (real.parent(), real.file_name()) else {
+            return Err(FileError::OutsideRoots(requested.into()));
+        };
+        let dir =
+            Dir::open_strict(parent).map_err(|_| FileError::SymlinkEscape(requested.into()))?;
+        Ok((dir, name.to_os_string()))
+    }
+
     pub fn list(&self, dir: &Path) -> Result<Vec<Entry>> {
         let real = self.resolve(dir)?;
-        let entries = fs::read_dir(&real).map_err(|source| FileError::Io {
+        let io = |source| FileError::Io {
             path: real.clone(),
             source,
-        })?;
+        };
+        let opened = Dir::open_strict(&real).map_err(io)?;
         let mut out = Vec::new();
 
-        for entry in entries.flatten() {
-            let meta = match entry.metadata() {
-                Ok(m) => m,
-                Err(_) => continue,
+        for name in opened.names().map_err(io)? {
+            let Ok(stat) = opened.stat(&name) else {
+                continue;
             };
-            let symlink_meta = fs::symlink_metadata(entry.path()).ok();
-            let is_symlink = symlink_meta
-                .as_ref()
-                .is_some_and(|m| m.file_type().is_symlink());
 
             out.push(Entry {
-                name: entry.file_name().to_string_lossy().into_owned(),
-                kind: if is_symlink {
+                name: name.to_string_lossy().into_owned(),
+                kind: if stat.is_symlink() {
                     EntryKind::Symlink
-                } else if meta.is_dir() {
+                } else if stat.is_dir() {
                     EntryKind::Directory
-                } else if meta.is_file() {
+                } else if stat.is_file() {
                     EntryKind::File
                 } else {
                     EntryKind::Other
                 },
-                size: meta.len(),
-                mode: mode_of(&meta),
-                modified_ts: meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs() as i64)
-                    .unwrap_or(0),
-                symlink_target: is_symlink
+                size: stat.size,
+                mode: stat.permissions(),
+                modified_ts: stat.modified,
+                symlink_target: stat
+                    .is_symlink()
                     .then(|| {
-                        fs::read_link(entry.path())
+                        opened
+                            .read_link(&name)
                             .ok()
                             .map(|p| p.to_string_lossy().into_owned())
                     })
@@ -173,32 +188,44 @@ impl Files {
 
     pub fn read(&self, path: &Path) -> Result<Vec<u8>> {
         let real = self.resolve(path)?;
-        let meta = fs::metadata(&real).map_err(|_| FileError::NotFound(path.into()))?;
+        let (dir, name) = self.parent_of(path, &real)?;
+        let stat = dir
+            .stat(&name)
+            .map_err(|_| FileError::NotFound(path.into()))?;
 
-        if meta.is_dir() {
+        if stat.is_dir() {
             return Err(FileError::IsDirectory(path.into()));
         }
 
-        if meta.len() > self.max_read {
+        let io = |source| FileError::Io {
+            path: real.clone(),
+            source,
+        };
+        let file = dir.open_file(&name).map_err(io)?;
+        // The size of what was opened, not of whatever had its name before.
+        let size = file.metadata().map_err(io)?.len();
+        if size > self.max_read {
             return Err(FileError::TooLarge {
                 path: path.into(),
-                size: meta.len(),
+                size,
                 limit: self.max_read,
             });
         }
 
-        let file = fs::File::open(&real).map_err(|source| FileError::Io {
-            path: real.clone(),
-            source,
-        })?;
-        let mut buf = Vec::with_capacity(meta.len() as usize);
-        file.take(self.max_read)
-            .read_to_end(&mut buf)
-            .map_err(|source| FileError::Io { path: real, source })?;
+        let mut buf = Vec::with_capacity(size as usize);
+        file.take(self.max_read).read_to_end(&mut buf).map_err(io)?;
 
         Ok(buf)
     }
 
+    /// Writes a file, keeping a copy of what it replaces beside it.
+    ///
+    /// The copy and the new content both start as new files in the same
+    /// folder, which whoever owns the folder could have put links at. So
+    /// both are made only if nothing has their name (`create_new`), every
+    /// step works on the open folder and the files that were opened, and
+    /// the last one is a rename, which replaces a name and never writes
+    /// through it.
     pub fn write(&self, path: &Path, content: &[u8], mode: Option<u32>) -> Result<Option<PathBuf>> {
         if content.len() as u64 > self.max_write {
             return Err(FileError::TooLarge {
@@ -212,72 +239,126 @@ impl Files {
         let parent = real
             .parent()
             .ok_or_else(|| FileError::OutsideRoots(path.into()))?;
+        let (dir, name) = self.parent_of(path, &real)?;
 
         self.ensure_space(parent, content.len() as u64)?;
 
-        let backup = if real.is_file() {
-            let stamp = time::OffsetDateTime::now_utc().unix_timestamp();
-            let backup_path = real.with_file_name(format!(
-                "{}.serveros-backup-{stamp}",
-                real.file_name().unwrap_or_default().to_string_lossy()
-            ));
-            fs::copy(&real, &backup_path).map_err(|source| FileError::Io {
-                path: backup_path.clone(),
-                source,
-            })?;
-            Some(backup_path)
-        } else {
-            None
+        let existing = dir.stat(&name).ok();
+        if existing.is_some_and(|s| s.is_symlink()) {
+            // `resolve` follows a link to its file; one here now was put
+            // in since.
+            return Err(FileError::SymlinkEscape(path.into()));
+        }
+
+        let backup = match existing {
+            Some(stat) if stat.is_file() => Some(self.back_up(&dir, &name, &real)?),
+            _ => None,
         };
 
-        let existing_mode = fs::metadata(&real).ok().map(|m| mode_of(&m));
-        let temp = parent.join(format!(
-            ".{}.serveros-tmp",
-            real.file_name().unwrap_or_default().to_string_lossy()
-        ));
+        let mut temp = OsString::from(".");
+        temp.push(&name);
+        temp.push(".serveros-tmp");
+        let temp_path = parent.join(&temp);
+        let io = |source| FileError::Io {
+            path: temp_path.clone(),
+            source,
+        };
 
-        {
-            let mut file = fs::File::create(&temp).map_err(|source| FileError::Io {
-                path: temp.clone(),
-                source,
-            })?;
-            file.write_all(content).map_err(|source| FileError::Io {
-                path: temp.clone(),
-                source,
-            })?;
-            file.sync_all().map_err(|source| FileError::Io {
-                path: temp.clone(),
-                source,
-            })?;
+        // One left by a write that was cut short, or a link somebody put
+        // there: removed either way, never opened.
+        match dir.remove_file(&temp) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(io(e)),
+            _ => {}
         }
-
-        if let Some(mode) = mode.or(existing_mode) {
-            set_mode(&temp, mode)?;
+        let written = (|| {
+            let mut file = dir.create_new(&temp, 0o600).map_err(io)?;
+            file.write_all(content).map_err(io)?;
+            file.sync_all().map_err(io)?;
+            let mode = mode.or(existing.map(|s| s.permissions())).unwrap_or(0o644);
+            file.set_permissions(fs::Permissions::from_mode(mode))
+                .map_err(io)?;
+            if let Some(stat) = existing {
+                let _ = std::os::unix::fs::fchown(&file, Some(stat.uid), Some(stat.gid));
+            }
+            dir.rename(&temp, &dir, &name)
+                .map_err(|source| FileError::Io {
+                    path: real.clone(),
+                    source,
+                })
+        })();
+        if written.is_err() {
+            let _ = dir.remove_file(&temp);
         }
-
-        if let Ok(meta) = fs::metadata(&real) {
-            let _ = set_owner(&temp, uid_of(&meta), gid_of(&meta));
-        }
-
-        fs::rename(&temp, &real).map_err(|source| FileError::Io { path: real, source })?;
+        written?;
 
         Ok(backup)
     }
 
+    /// Copies the file `name` to `<name>.serveros-backup-<unix seconds>`
+    /// beside it. If something has that name already (an earlier copy
+    /// from the same second, or a link put there), the next few seconds
+    /// are tried, then the write is refused: nothing that's there is ever
+    /// written to.
+    fn back_up(&self, dir: &Dir, name: &OsStr, real: &Path) -> Result<PathBuf> {
+        let stamp = time::OffsetDateTime::now_utc().unix_timestamp();
+        let mut source = dir.open_file(name).map_err(|source| FileError::Io {
+            path: real.into(),
+            source,
+        })?;
+
+        for stamp in stamp..stamp + BACKUP_NAMES_TRIED {
+            let mut backup_name = name.to_os_string();
+            backup_name.push(format!(".serveros-backup-{stamp}"));
+            let backup_path = real.with_file_name(&backup_name);
+            let io = |source| FileError::Io {
+                path: backup_path.clone(),
+                source,
+            };
+
+            let mut copy = match dir.create_new(&backup_name, 0o600) {
+                Ok(copy) => copy,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(io(e)),
+            };
+            let copied = std::io::copy(&mut source, &mut copy)
+                .and_then(|_| source.metadata())
+                .and_then(|meta| {
+                    // As readable as the original; a copy root owns never
+                    // carries the original's setuid bits.
+                    copy.set_permissions(fs::Permissions::from_mode(
+                        meta.permissions().mode() & 0o777,
+                    ))
+                });
+            if let Err(e) = copied {
+                let _ = dir.remove_file(&backup_name);
+                return Err(io(e));
+            }
+            return Ok(backup_path);
+        }
+
+        Err(FileError::BackupNameTaken(real.into()))
+    }
+
     pub fn delete(&self, path: &Path) -> Result<()> {
         let real = self.resolve(path)?;
-        let meta = fs::symlink_metadata(&real).map_err(|_| FileError::NotFound(path.into()))?;
+        let (dir, name) = self.parent_of(path, &real)?;
+        let stat = dir
+            .stat(&name)
+            .map_err(|_| FileError::NotFound(path.into()))?;
 
-        if meta.is_dir() {
-            fs::remove_dir(&real).map_err(|source| FileError::Io { path: real, source })
+        if stat.is_dir() {
+            dir.remove_dir(&name)
         } else {
-            fs::remove_file(&real).map_err(|source| FileError::Io { path: real, source })
+            dir.remove_file(&name)
         }
+        .map_err(|source| FileError::Io { path: real, source })
     }
 
     pub fn chmod(&self, path: &Path, mode: u32) -> Result<()> {
         let real = self.resolve(path)?;
-        set_mode(&real, mode & 0o7777)
+        let (dir, name) = self.parent_of(path, &real)?;
+        dir.chmod(&name, mode & 0o7777)
+            .map_err(|source| FileError::Io { path: real, source })
     }
 
     pub fn chown(&self, path: &Path, user: &str, group: Option<&str>) -> Result<()> {
@@ -289,7 +370,9 @@ impl Files {
             None => primary_gid,
         };
 
-        set_owner(&real, uid, gid).map_err(|source| FileError::Io { path: real, source })
+        let (dir, name) = self.parent_of(path, &real)?;
+        dir.chown(&name, uid, gid)
+            .map_err(|source| FileError::Io { path: real, source })
     }
 
     fn ensure_space(&self, dir: &Path, needed: u64) -> Result<()> {
@@ -307,67 +390,6 @@ impl Files {
 
         Ok(())
     }
-}
-
-#[cfg(unix)]
-fn mode_of(meta: &fs::Metadata) -> u32 {
-    use std::os::unix::fs::PermissionsExt;
-    meta.permissions().mode() & 0o7777
-}
-
-#[cfg(not(unix))]
-fn mode_of(_meta: &fs::Metadata) -> u32 {
-    0
-}
-
-#[cfg(unix)]
-fn uid_of(meta: &fs::Metadata) -> u32 {
-    use std::os::unix::fs::MetadataExt;
-    meta.uid()
-}
-
-#[cfg(unix)]
-fn gid_of(meta: &fs::Metadata) -> u32 {
-    use std::os::unix::fs::MetadataExt;
-    meta.gid()
-}
-
-#[cfg(not(unix))]
-fn uid_of(_: &fs::Metadata) -> u32 {
-    0
-}
-
-#[cfg(not(unix))]
-fn gid_of(_: &fs::Metadata) -> u32 {
-    0
-}
-
-fn set_mode(path: &Path, mode: u32) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(|source| {
-            FileError::Io {
-                path: path.into(),
-                source,
-            }
-        })
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (path, mode);
-        Ok(())
-    }
-}
-
-#[cfg(unix)]
-fn set_owner(path: &Path, uid: u32, gid: u32) -> std::io::Result<()> {
-    std::os::unix::fs::chown(path, Some(uid), Some(gid))
-}
-
-#[cfg(not(unix))]
-fn set_owner(_: &Path, _: u32, _: u32) -> std::io::Result<()> {
-    Ok(())
 }
 
 pub fn lookup_user(name: &str) -> Option<(u32, u32)> {
@@ -416,6 +438,10 @@ fn free_bytes(_: &Path) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mode_of(path: &Path) -> u32 {
+        fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777
+    }
 
     fn sandbox() -> (tempfile::TempDir, Files, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
@@ -482,7 +508,7 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), b"new");
         assert_eq!(fs::read(&backup).unwrap(), b"old");
         assert!(backup.to_string_lossy().contains(".serveros-backup-"));
-        assert_eq!(mode_of(&fs::metadata(&path).unwrap()), 0o640);
+        assert_eq!(mode_of(&path), 0o640);
         assert!(!root.join(".config.yml.serveros-tmp").exists());
 
         assert!(files
@@ -517,5 +543,143 @@ mod tests {
         files.delete(&root.join("d/x")).unwrap();
         files.delete(&root.join("d")).unwrap();
         assert!(!root.join("d").exists());
+    }
+
+    /// A volume and a folder outside it: what code in a container can
+    /// write to, and what it can't.
+    fn volume() -> (tempfile::TempDir, Files, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let (volume, host) = (base.join("volume"), base.join("host"));
+        fs::create_dir_all(&volume).unwrap();
+        fs::create_dir_all(&host).unwrap();
+        let mut files = Files::new(PermittedRoots::new([volume.clone()]));
+        files.min_free_bytes = 0;
+        (dir, files, volume, host)
+    }
+
+    fn now() -> i64 {
+        time::OffsetDateTime::now_utc().unix_timestamp()
+    }
+
+    /// Saving a file makes a backup copy and a temporary file beside it.
+    /// Whoever owns the folder can put links at those names first; neither
+    /// may be followed out of the folder.
+    #[test]
+    fn links_planted_at_a_save_s_helper_files_are_not_followed() {
+        use std::os::unix::fs::symlink;
+
+        let (_dir, files, volume, host) = volume();
+        fs::write(
+            volume.join("note.txt"),
+            b"content chosen in the container\n",
+        )
+        .unwrap();
+        let stamp = now();
+        for t in stamp..stamp + 2 {
+            symlink(
+                host.join("from-backup"),
+                volume.join(format!("note.txt.serveros-backup-{t}")),
+            )
+            .unwrap();
+        }
+        symlink(
+            host.join("from-temp"),
+            volume.join(".note.txt.serveros-tmp"),
+        )
+        .unwrap();
+
+        let backup = files
+            .write(&volume.join("note.txt"), b"the edit\n", None)
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(fs::read_dir(&host).unwrap().count(), 0, "nothing outside");
+        let note = fs::symlink_metadata(volume.join("note.txt")).unwrap();
+        assert!(note.file_type().is_file(), "still a file, not a link");
+        assert_eq!(fs::read(volume.join("note.txt")).unwrap(), b"the edit\n");
+        assert!(backup.starts_with(&volume));
+        assert!(fs::symlink_metadata(&backup).unwrap().file_type().is_file());
+        assert_eq!(
+            fs::read(&backup).unwrap(),
+            b"content chosen in the container\n"
+        );
+        assert!(!volume.join(".note.txt.serveros-tmp").exists());
+    }
+
+    #[test]
+    fn a_save_is_refused_when_every_backup_name_is_taken() {
+        use std::os::unix::fs::symlink;
+
+        let (_dir, files, volume, host) = volume();
+        fs::write(volume.join("note.txt"), b"before\n").unwrap();
+        let stamp = now();
+        for t in stamp..stamp + 60 {
+            symlink(
+                host.join("from-backup"),
+                volume.join(format!("note.txt.serveros-backup-{t}")),
+            )
+            .unwrap();
+        }
+
+        assert!(matches!(
+            files.write(&volume.join("note.txt"), b"the edit\n", None),
+            Err(FileError::BackupNameTaken(_))
+        ));
+        assert_eq!(fs::read_dir(&host).unwrap().count(), 0, "nothing outside");
+        assert_eq!(fs::read(volume.join("note.txt")).unwrap(), b"before\n");
+    }
+
+    /// `resolve` checks a path and the operation uses it a moment later.
+    /// A folder swapped for a link in between must not be followed.
+    #[test]
+    fn a_folder_swapped_for_a_link_after_the_check_is_not_followed() {
+        use std::os::unix::fs::symlink;
+
+        let (_dir, files, volume, host) = volume();
+        fs::create_dir(volume.join("conf")).unwrap();
+        fs::write(volume.join("conf/app.yml"), b"inside").unwrap();
+        fs::write(host.join("app.yml"), b"the machine's").unwrap();
+        fs::set_permissions(host.join("app.yml"), fs::Permissions::from_mode(0o600)).unwrap();
+
+        // What `resolve` answered while conf was still a folder.
+        let requested = volume.join("conf/app.yml");
+        let real = files.resolve(&requested).unwrap();
+        fs::rename(volume.join("conf"), volume.join("conf.real")).unwrap();
+        symlink(&host, volume.join("conf")).unwrap();
+
+        assert!(matches!(
+            files.parent_of(&requested, &real),
+            Err(FileError::SymlinkEscape(_))
+        ));
+        // And asked afresh, the link is seen to lead out.
+        for refused in [
+            files.read(&requested).map(|_| ()),
+            files.write(&requested, b"x", None).map(|_| ()),
+            files.chmod(&requested, 0o777),
+            files.delete(&requested),
+            files.list(&volume.join("conf")).map(|_| ()),
+        ] {
+            assert!(matches!(refused, Err(FileError::SymlinkEscape(_))));
+        }
+        assert_eq!(fs::read(host.join("app.yml")).unwrap(), b"the machine's");
+        assert_eq!(mode_of(&host.join("app.yml")), 0o600);
+    }
+
+    #[test]
+    fn a_link_in_a_listing_is_shown_as_a_link_with_where_it_points() {
+        use std::os::unix::fs::symlink;
+
+        let (_dir, files, volume, host) = volume();
+        fs::write(volume.join("a.txt"), b"12345").unwrap();
+        symlink(&host, volume.join("out")).unwrap();
+
+        let listing = files.list(&volume).unwrap();
+        let link = listing.iter().find(|e| e.name == "out").unwrap();
+        assert_eq!(link.kind, EntryKind::Symlink);
+        assert_eq!(link.symlink_target.as_deref(), host.to_str());
+        let file = listing.iter().find(|e| e.name == "a.txt").unwrap();
+        assert_eq!((file.kind, file.size), (EntryKind::File, 5));
+        assert!(file.modified_ts > 0);
     }
 }

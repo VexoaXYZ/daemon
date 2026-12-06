@@ -80,6 +80,8 @@ pub struct Stat {
     pub links: u64,
     pub inode: u64,
     pub size: u64,
+    /// When it last changed, in Unix seconds.
+    pub modified: i64,
 }
 
 impl Stat {
@@ -254,6 +256,7 @@ impl Dir {
             links: st.st_nlink as u64,
             inode: st.st_ino as u64,
             size: st.st_size as u64,
+            modified: st.st_mtime as i64,
         })
     }
 
