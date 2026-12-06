@@ -32,6 +32,7 @@ impl ProcessSampler {
             .ok()
             .and_then(|t| t.split_whitespace().next()?.parse::<f64>().ok())?;
         let users = parse_passwd(&std::fs::read_to_string("/etc/passwd").unwrap_or_default());
+        let host_files = std::fs::read_link(proc_root.join("1/ns/mnt")).ok();
 
         let at = Instant::now();
         let before = self.last.replace((at, uptime));
@@ -81,7 +82,8 @@ impl ProcessSampler {
             let key = if kernel {
                 (KERNEL.to_string(), "root".to_string(), true)
             } else {
-                let user = users.get(&uid).cloned().unwrap_or_else(|| uid.to_string());
+                let files = std::fs::read_link(dir.join("ns/mnt")).ok();
+                let user = user_name(uid, &users, sees_other_files(&host_files, &files));
                 (stat.name, user, false)
             };
             let group = groups.entry(key.clone()).or_insert_with(|| ProcessGroup {
@@ -199,6 +201,22 @@ fn in_a_service(cgroup: &str) -> bool {
     container || service
 }
 
+/// Whether a process sees files of its own rather than the machine's, as one
+/// in a container does (Kubernetes, Podman, LXC). Its user ids then belong
+/// to the container's passwd file, not the machine's.
+fn sees_other_files<T: PartialEq>(host: &Option<T>, own: &Option<T>) -> bool {
+    matches!((host, own), (Some(host), Some(own)) if host != own)
+}
+
+/// The name the machine gives the user, or the bare id where the machine's
+/// names don't apply or it has none.
+fn user_name(uid: u32, users: &HashMap<u32, String>, foreign: bool) -> String {
+    match users.get(&uid) {
+        Some(name) if !foreign => name.clone(),
+        _ => uid.to_string(),
+    }
+}
+
 fn parse_passwd(text: &str) -> HashMap<u32, String> {
     text.lines()
         .filter_map(|line| {
@@ -273,6 +291,23 @@ mod tests {
         assert_eq!(users[&0], "root");
         assert_eq!(users[&1000], "deploy");
         assert_eq!(users.len(), 2);
+    }
+
+    #[test]
+    fn a_container_s_users_are_shown_by_id_not_by_the_machine_s_names() {
+        let users = parse_passwd(
+            "root:x:0:0::/root:/bin/sh\nmessagebus:x:101:101::/nonexistent:/bin/false\n",
+        );
+        let host = Some("mnt:[4026531841]");
+
+        assert!(!sees_other_files(&host, &Some("mnt:[4026531841]")));
+        assert!(sees_other_files(&host, &Some("mnt:[4026532500]")));
+        assert!(!sees_other_files(&host, &None));
+        assert!(!sees_other_files(&None, &Some("mnt:[4026532500]")));
+
+        assert_eq!(user_name(101, &users, false), "messagebus");
+        assert_eq!(user_name(101, &users, true), "101");
+        assert_eq!(user_name(472, &users, false), "472");
     }
 
     #[test]
