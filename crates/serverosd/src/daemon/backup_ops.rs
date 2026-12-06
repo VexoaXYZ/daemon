@@ -59,6 +59,17 @@ pub async fn backup_to(
     prefix: &str,
     destination: &BackupDestination,
 ) -> Result<Value, Failure> {
+    // Before anything is copied: where it would go has to be a plain path.
+    check_object_path(&object_base(prefix, &service.name, "snapshot"))?;
+    if let BackupDestination::Sftp {
+        host,
+        user,
+        host_key,
+        ..
+    } = destination
+    {
+        check_sftp_target(host, user, host_key.as_deref())?;
+    }
     let strategy = strategy_for(service).await?;
     ctx.progress
         .line(format!(
@@ -187,6 +198,107 @@ fn object_base(prefix: &str, service: &str, snapshot: &str) -> String {
         .join("/")
 }
 
+/// A backup's place in its destination has to be a plain path: parts with
+/// no control character (a line break would be a line of its own in an
+/// sftp batch file), none of them `.` or `..`. The panel makes the prefix
+/// from names people type, so it is checked here whatever the panel did.
+fn check_object_path(base: &str) -> Result<(), Failure> {
+    let plain = !base.is_empty()
+        && base.len() <= 1024
+        && base.split('/').all(|part| part != "." && part != "..")
+        && !base.chars().any(char::is_control);
+    if plain {
+        Ok(())
+    } else {
+        Err(Failure::new(
+            "upload",
+            "the backup's folder name has a line break or another character that can't be in a path",
+        )
+        .with_next_step("Rename the machine (letters, digits, spaces, dashes) and run the backup again."))
+    }
+}
+
+/// Who and where sftp is told to connect: they become one argument of the
+/// sftp command and a line of its known_hosts file, so neither can start
+/// with a dash or hold anything but the characters names are made of.
+fn check_sftp_target(host: &str, user: &str, host_key: Option<&str>) -> Result<(), Failure> {
+    let named = |s: &str, extra: &str| {
+        (1..=255).contains(&s.len())
+            && s.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
+    };
+    let key_ok = host_key.is_none_or(|key| {
+        let key = key.trim();
+        !key.is_empty() && key.len() <= 8192 && !key.chars().any(char::is_control)
+    });
+    // A host is a name or an address (IPv6 has colons); a user is an
+    // account name.
+    if named(host, ".-_:") && named(user, ".-_") && user.len() <= 64 && key_ok {
+        Ok(())
+    } else {
+        Err(Failure::new(
+            "upload",
+            "the backup destination's host, user or host key isn't one SFTP can be given",
+        )
+        .with_next_step("Check the destination's settings and run the backup again."))
+    }
+}
+
+/// A path as one word of an sftp batch line: in double quotes, with the
+/// quote and the backslash escaped. Nothing else means anything to sftp
+/// inside quotes for a path on the far side, which it never matches names
+/// against. Control characters are refused before this is reached.
+fn sftp_quote(path: &str) -> String {
+    let mut quoted = String::with_capacity(path.len() + 2);
+    quoted.push('"');
+    for c in path.chars() {
+        if matches!(c, '"' | '\\') {
+            quoted.push('\\');
+        }
+        quoted.push(c);
+    }
+    quoted.push('"');
+    quoted
+}
+
+/// The batch file sftp is run with: a folder made for each part of `base`
+/// (carrying on when it's there already), then each file put in it. Every
+/// path is quoted, and the remote ones start `./` so none reads as an
+/// option. Nothing but these two commands is ever in the file.
+fn sftp_batch(dir: &Path, names: &[String], base: &str) -> Result<String, Failure> {
+    check_object_path(base)?;
+    let mut script = String::new();
+    let mut path = String::from(".");
+    for part in base.split('/').filter(|part| !part.is_empty()) {
+        path = format!("{path}/{part}");
+        script.push_str(&format!("-mkdir {}\n", sftp_quote(&path)));
+    }
+    for name in names {
+        check_object_path(name)?;
+        let local = dir.join(name);
+        let local = local.to_string_lossy();
+        // sftp matches the local path against names (`*`, `?`, `[`), so
+        // the daemon's own folder can't have those in it.
+        if local
+            .chars()
+            .any(|c| c.is_control() || "\"\\*?[".contains(c))
+            || !local.starts_with('/')
+        {
+            return Err(Failure::new(
+                "upload",
+                "the backup's own folder has a character that can't be in a path",
+            ));
+        }
+        script.push_str(&format!(
+            "put {} {}\n",
+            sftp_quote(&local),
+            sftp_quote(&format!("./{base}/{name}"))
+        ));
+    }
+    Ok(script)
+}
+
 /// How to copy a service's data, or why there's nothing to copy. Containers
 /// go by what they run and mount, read now: a database's own dump tool, or
 /// their mounts; everything else by what's known about it.
@@ -284,6 +396,8 @@ async fn sftp_upload(
     private_key: &str,
     host_key: Option<&str>,
 ) -> Result<(), Failure> {
+    check_sftp_target(host, user, host_key)?;
+    let script = sftp_batch(dir, names, base)?;
     let scratch = dir.join(".sftp");
     std::fs::create_dir_all(&scratch).map_err(|e| Failure::new("upload", e.to_string()))?;
     let result = async {
@@ -304,18 +418,6 @@ async fn sftp_upload(
                 .unwrap_or_default(),
         )?;
 
-        let mut script = String::new();
-        let mut path = String::new();
-        for part in base.split('/') {
-            path = if path.is_empty() { part.into() } else { format!("{path}/{part}") };
-            script.push_str(&format!("-mkdir {path}\n"));
-        }
-        for name in names {
-            script.push_str(&format!(
-                "put {} {base}/{name}\n",
-                dir.join(name).to_string_lossy()
-            ));
-        }
         write_private(&batch, &script)?;
 
         let port = port.to_string();
@@ -346,6 +448,7 @@ async fn sftp_upload(
             &options[0],
             "-o",
             &options[1],
+            "--",
             &target,
         ];
 
@@ -877,6 +980,115 @@ mod tests {
             "workspace/machine/serveros-mc/1700-daily"
         );
         assert_eq!(object_base("", "a b", "1"), "a-b/1");
+    }
+
+    #[test]
+    fn a_machine_name_can_never_add_a_line_or_a_word_to_the_sftp_batch() {
+        let dir = Path::new("/var/lib/serveros/backups/shop-db/1700-daily");
+        let names = ["data.tar.gz".to_string(), "manifest.json".to_string()];
+
+        // A line break (or any control character) anywhere is refused.
+        for prefix in [
+            "acme/web-1\n!id>marker\n-mkdir x",
+            "acme/web\r1",
+            "acme/web\t1",
+            "acme/web\u{0}1",
+            "acme/web\u{7f}1",
+            "acme/web\u{85}1",
+            "acme/../../etc",
+            "acme/./x",
+        ] {
+            let base = object_base(prefix, "shop-db", "1700-daily");
+            assert!(check_object_path(&base).is_err(), "{prefix:?}");
+            assert!(sftp_batch(dir, &names, &base).is_err(), "{prefix:?}");
+        }
+        assert!(sftp_batch(dir, &["a\nb".to_string()], "acme/web").is_err());
+        assert!(sftp_batch(dir, &["../b".to_string()], "acme/web").is_err());
+        assert!(sftp_batch(Path::new("/var/lib/b*"), &names, "acme/web").is_err());
+
+        // Everything else is one quoted word, whatever is in it.
+        let base = object_base("acme/My \"big\" #1 [prod]* box\\?", "shop-db", "1700-daily");
+        let batch = sftp_batch(dir, &names, &base).unwrap();
+        let lines: Vec<&str> = batch.lines().collect();
+        assert_eq!(lines.len(), 6);
+        assert_eq!(lines[0], "-mkdir \"./acme\"");
+        assert_eq!(lines[1], r#"-mkdir "./acme/My \"big\" #1 [prod]* box\\?""#);
+        assert_eq!(
+            lines[4],
+            r#"put "/var/lib/serveros/backups/shop-db/1700-daily/data.tar.gz" "./acme/My \"big\" #1 [prod]* box\\?/shop-db/1700-daily/data.tar.gz""#
+        );
+        assert!(lines
+            .iter()
+            .all(|l| l.starts_with("-mkdir \"./") || l.starts_with("put \"/")));
+        // A name that starts with a dash is a path, not an option.
+        assert!(sftp_batch(dir, &names, "-R/x")
+            .unwrap()
+            .starts_with("-mkdir \"./-R\"\n"));
+    }
+
+    #[test]
+    fn sftp_is_never_given_a_host_or_user_that_reads_as_an_option() {
+        assert!(check_sftp_target("vault.example.com", "serveros-backups", None).is_ok());
+        assert!(check_sftp_target("203.0.113.9", "backup_1", Some("ssh-ed25519 AAAA")).is_ok());
+        assert!(check_sftp_target("2001:db8::1", "root", None).is_ok());
+        for (host, user) in [
+            ("-oProxyCommand=id", "u"),
+            ("h", "-oProxyCommand=id"),
+            ("h h", "u"),
+            ("h", "u@x"),
+            ("h\nx", "u"),
+            ("", "u"),
+            ("h", ""),
+            ("h/x", "u"),
+        ] {
+            assert!(
+                check_sftp_target(host, user, None).is_err(),
+                "{host:?} {user:?}"
+            );
+        }
+        assert!(check_sftp_target("h", "u", Some("ssh-ed25519 AAAA\n* ssh-ed25519 BBBB")).is_err());
+    }
+
+    /// The batch as the real OpenSSH sftp reads it, against a local
+    /// sftp-server: every file lands under the name it was given, and no
+    /// line of a name is run. Skipped where sftp isn't installed.
+    #[test]
+    fn real_sftp_puts_files_under_awkward_names_and_runs_nothing() {
+        let server = Path::new("/usr/lib/openssh/sftp-server");
+        let client = Path::new("/usr/bin/sftp");
+        if !server.exists() || !client.exists() {
+            eprintln!("skipped: no sftp client and server here");
+            return;
+        }
+        let local = tempfile::tempdir().unwrap();
+        let local_dir = local.path().canonicalize().unwrap();
+        std::fs::write(local_dir.join("data.tar.gz"), b"backup").unwrap();
+        let remote = tempfile::tempdir().unwrap();
+        let names = ["data.tar.gz".to_string()];
+
+        let prefix = "acme/My \"big\" #1 [prod]* box\\? !id>marker 'x' $(id) -R";
+        let base = object_base(prefix, "shop-db", "1700-daily");
+        let batch = local_dir.join("batch");
+        std::fs::write(&batch, sftp_batch(&local_dir, &names, &base).unwrap()).unwrap();
+        let out = std::process::Command::new(client)
+            .arg("-b")
+            .arg(&batch)
+            .arg("-D")
+            .arg(server)
+            .current_dir(remote.path())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            std::fs::read(remote.path().join(&base).join("data.tar.gz")).unwrap(),
+            b"backup"
+        );
+        assert!(!remote.path().join("marker").exists());
+        assert_eq!(std::fs::read_dir(remote.path()).unwrap().count(), 1);
     }
 
     #[test]
