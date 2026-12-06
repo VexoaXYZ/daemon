@@ -170,6 +170,16 @@ impl Networks {
             )
             .await;
         }
+        for (port, target) in forwarders.closed().await {
+            note(
+                progress,
+                format!(
+                    "no container on this machine publishes {target} right now, so {}:{port} refuses connections until one does",
+                    plan.address.ip
+                ),
+            )
+            .await;
+        }
 
         Ok(json!({
             "network": plan.network,

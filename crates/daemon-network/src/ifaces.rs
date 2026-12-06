@@ -19,6 +19,11 @@ fn prefix_len(mask: Ipv4Addr) -> u8 {
 /// The IPv4 subnets on the machine's Docker bridges, read now (bridges come
 /// and go with Docker networks).
 pub fn bridge_subnets() -> Vec<Cidr> {
+    bridges().into_iter().map(|(_, subnet)| subnet).collect()
+}
+
+/// Each Docker bridge's own address on this machine, and its subnet.
+pub fn bridges() -> Vec<(Ipv4Addr, Cidr)> {
     let mut found = Vec::new();
     let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: getifaddrs fills `list` with a linked list we only read, and
@@ -46,13 +51,14 @@ pub fn bridge_subnets() -> Vec<Cidr> {
             let mask = &*(ifa.ifa_netmask as *const libc::sockaddr_in);
             let ip = Ipv4Addr::from(u32::from_be(addr.sin_addr.s_addr));
             let mask = Ipv4Addr::from(u32::from_be(mask.sin_addr.s_addr));
-            found.push(
+            found.push((
+                ip,
                 Cidr {
                     ip,
                     prefix: prefix_len(mask),
                 }
                 .network(),
-            );
+            ));
         }
         libc::freeifaddrs(list);
     }
