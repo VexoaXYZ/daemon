@@ -291,6 +291,37 @@ pub struct TelemetryBatch {
     /// panels read the batch as they always did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub traffic_sites: Option<Vec<TrafficSite>>,
+    /// What is using the machine but isn't a service, sent beside the
+    /// service samples. Left out when it wasn't measured, so older panels
+    /// read the batch as they always did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other: Option<OtherUsage>,
+}
+
+/// Everything running outside systemd's system services and Docker's
+/// containers: what was started from a login session, tmux or cron,
+/// containers Docker doesn't run, and the kernel's own threads. The totals
+/// cover all of it; `top` names the busiest.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct OtherUsage {
+    /// Of the whole machine, like a service sample's.
+    pub cpu_percent: f32,
+    pub mem_used: u64,
+    pub processes: u32,
+    pub top: Vec<ProcessGroup>,
+}
+
+/// Processes with the same name run by the same user, added together.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ProcessGroup {
+    pub name: String,
+    pub user: String,
+    /// The kernel's own threads, all in one group.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kernel: bool,
+    pub cpu_percent: f32,
+    pub mem_used: u64,
+    pub processes: u32,
 }
 
 /// A site the daemon counts traffic for that ServerOS didn't write: one
@@ -1794,6 +1825,7 @@ mod tests {
             gap_before: false,
             traffic: Vec::new(),
             traffic_sites: Some(Vec::new()),
+            other: None,
         };
         assert_eq!(
             serde_json::to_value(&none).unwrap()["traffic_sites"],
@@ -1819,9 +1851,11 @@ mod tests {
                 ..Default::default()
             }],
             traffic_sites: None,
+            other: None,
         };
         let json = serde_json::to_value(&batch).unwrap();
         assert!(json.get("traffic_sites").is_none());
+        assert!(json.get("other").is_none());
         assert_eq!(json["traffic"][0]["site"], "shop");
         assert_eq!(json["traffic"][0]["paths"][0][0], "/");
         assert_eq!(json["traffic"][0]["paths"][0][1], 3);

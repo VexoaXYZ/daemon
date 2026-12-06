@@ -17,6 +17,7 @@ const SYSTEMD_SLICE: &str = "/sys/fs/cgroup/system.slice";
 pub async fn run(app: Arc<App>) {
     let mut tick = tokio::time::interval(EVERY);
     let mut previous: HashMap<String, (u64, Instant)> = HashMap::new();
+    let mut processes = super::process_stats::ProcessSampler::default();
 
     loop {
         tick.tick().await;
@@ -28,13 +29,16 @@ pub async fn run(app: Arc<App>) {
         let mut samples = docker_samples(now, cores, &mut previous).await;
         samples.extend(systemd_samples(now, cores, &mut previous).await);
 
-        if !samples.is_empty() && app.status.read().unwrap().connected {
+        let other = processes.sample(Path::new("/proc"), cores);
+
+        if (!samples.is_empty() || other.is_some()) && app.status.read().unwrap().connected {
             app.send(Outbound::Telemetry(TelemetryBatch {
                 samples,
                 backfill: false,
                 gap_before: false,
                 traffic: Vec::new(),
                 traffic_sites: None,
+                other,
             }))
             .await;
         }

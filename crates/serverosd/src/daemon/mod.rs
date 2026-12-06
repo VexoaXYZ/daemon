@@ -12,6 +12,7 @@ mod maintenance;
 mod network;
 mod packages;
 mod ports;
+mod process_stats;
 mod restarts;
 mod service_ops;
 mod service_stats;
