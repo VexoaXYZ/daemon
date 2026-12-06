@@ -231,7 +231,9 @@ impl Template {
         let mut out = Vec::new();
         let mut pos = 0;
         for (i, piece) in self.pieces.iter().enumerate() {
-            let rest = &line[pos..];
+            // Never a slice that could panic: a line is whatever a visitor
+            // sent, and a panic ends the whole daemon.
+            let rest = line.get(pos..)?;
             match piece {
                 Piece::Text(text) => {
                     if !rest.starts_with(text.as_str()) {
@@ -251,7 +253,7 @@ impl Template {
                             None => rest.len(),
                         },
                     };
-                    out.push((*field, &rest[..len]));
+                    out.push((*field, rest.get(..len)?));
                     pos += len;
                 }
             }
@@ -355,16 +357,20 @@ impl Template {
 }
 
 /// Where `needle` first starts in `text`, skipping backslash-escaped
-/// characters (both servers escape quotes in values).
+/// characters (both servers escape quotes in values). It walks the bytes,
+/// so a character of several bytes in the line (a server that writes
+/// values as they are, like nginx with `escape=json`) is stepped through
+/// rather than sliced into, and what comes back is always the start of a
+/// character.
 fn find_unescaped(text: &str, needle: &str) -> Option<usize> {
-    let bytes = text.as_bytes();
+    let (bytes, needle) = (text.as_bytes(), needle.as_bytes());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'\\' {
             i += 2;
             continue;
         }
-        if text[i..].starts_with(needle) {
+        if bytes[i..].starts_with(needle) && text.is_char_boundary(i) {
             return Some(i);
         }
         i += 1;
@@ -450,8 +456,8 @@ fn time_local(text: &str) -> Option<i64> {
         _ => return None,
     };
     let zone = zone.get(1..5)?;
-    let offset =
-        sign * (zone[..2].parse::<i64>().ok()? * 3600 + zone[2..].parse::<i64>().ok()? * 60);
+    let (hours, minutes) = (zone.get(..2)?, zone.get(2..)?);
+    let offset = sign * (hours.parse::<i64>().ok()? * 3600 + minutes.parse::<i64>().ok()? * 60);
     Some(midnight + hour * 3600 + minute * 60 + second - offset)
 }
 
@@ -1819,6 +1825,68 @@ mod tests {
                 .collect(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_line_with_characters_of_several_bytes_is_read_and_never_panics() {
+        // nginx with escape=json writes a value as the visitor sent it.
+        let json = Template::nginx(
+            r#"{"time":"$time_iso8601","request":"$request","status":"$status","agent":"$http_user_agent"}"#,
+        );
+        let line = r#"{"time":"2026-12-06T10:00:00+00:00","request":"GET /é HTTP/1.1","status":"200","agent":"Mozilla/5.0 (Café)"}"#;
+        let hit = json.parse(line, 0).unwrap();
+        assert_eq!(hit.user_agent, "Mozilla/5.0 (Café)");
+        assert_eq!(hit.status, 200);
+
+        // The same in a combined log somebody set by hand, unescaped.
+        let combined = Template::nginx(
+            r#"$remote_addr - $remote_user [$time_local] "$request" $status $body_bytes_sent "$http_referer" "$http_user_agent""#,
+        );
+        let line = "203.0.113.9 - - [06/Dec/2026:10:00:00 +0000] \"GET / HTTP/1.1\" 200 5 \"-\" \"Mozilla/5.0 (Café)\"";
+        assert_eq!(
+            combined.parse(line, 0).unwrap().user_agent,
+            "Mozilla/5.0 (Café)"
+        );
+
+        // Characters of two, three and four bytes at every place in a
+        // line, whole and cut short, with a backslash before them: a line
+        // is read or it isn't, and nothing panics.
+        let apache = Template::apache(r#"%h %l %u %t "%r" %>s %b "%{Referer}i" "%{User-agent}i""#);
+        for odd in [
+            "é",
+            "\\é",
+            "€",
+            "\\€",
+            "😀",
+            "\\😀",
+            "é\\",
+            "\u{85}",
+            "\\\u{a0}\"",
+        ] {
+            for line in [
+                format!("{odd} - - [06/Dec/2026:10:00:00 +0000] \"GET /{odd} HTTP/1.1\" 200 5 \"{odd}\" \"{odd}\""),
+                format!("1.2.3.4 - {odd} [06/Dec/2026:10:00:00 +00{odd}] \"{odd}\" 200 {odd} \"-\" \"x{odd}"),
+                format!("1.2.3.4 - - [06/Dec/2026:10:00:00{odd}+0000] \"GET / HTTP/1.1\" 200{odd} 5 \"-\" \"{odd}\"{odd}"),
+                format!("{{\"time\":\"{odd}\",\"request\":\"{odd}\",\"status\":\"200\",\"agent\":\"{odd}\"}}"),
+                format!("{{\"time\":\"x\",\"request\":\"GET / x{odd}\",\"status\":\"{odd}200\",\"agent\":\"{odd}"),
+            ] {
+                for template in [&json, &combined, &apache] {
+                    let _ = template.parse(&line, 0);
+                    // And cut off at every byte a read could stop at.
+                    for end in (0..line.len()).filter(|i| line.is_char_boundary(*i)) {
+                        let _ = template.parse(&line[..end], 0);
+                    }
+                }
+            }
+        }
+
+        // A time zone that isn't four digits is no time, not a panic.
+        assert_eq!(time_local("06/Dec/2026:10:00:00 +1é0"), None);
+        assert_eq!(time_local("06/Dec/2026:10:00:00 +é12"), None);
+        assert_eq!(time_local("06/Dec/2026:10:00:00 +"), None);
+        assert!(time_local("06/Dec/2026:10:00:00 +0100").is_some());
+        assert_eq!(find_unescaped("Café\" x", "\" "), Some(5));
+        assert_eq!(find_unescaped("\\é\" x", "\""), Some(3));
     }
 
     #[test]

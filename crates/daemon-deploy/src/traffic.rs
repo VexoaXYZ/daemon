@@ -662,7 +662,7 @@ pub fn log_files(dir: &Path) -> Vec<(PathBuf, Option<String>, bool)> {
                 return Some((path, Some(stem.to_string()), false));
             }
             // Caddy's backups: <site>-2006-01-02T15-04-05.000.log
-            let (site, when) = stem.split_at(stem.len().checked_sub(24)?);
+            let (site, when) = stem.split_at_checked(stem.len().checked_sub(24)?)?;
             let when = when.strip_prefix('-')?;
             let rolled = when.len() == 23
                 && when.as_bytes()[10] == b'T'
@@ -735,6 +735,27 @@ mod tests {
             referrer: None,
             router: None,
         }
+    }
+
+    #[test]
+    fn a_log_folder_with_any_file_name_in_it_is_listed_without_a_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [
+            "shop.log",
+            "shop-2026-12-06T10-00-00.000.log",
+            // 24 bytes from the end falls inside a character.
+            "é-2026-12-06T10-00-00.00é.log",
+            "ééééééééééééé.log",
+            "😀😀😀😀😀😀😀.log",
+        ] {
+            std::fs::write(dir.path().join(name), "").unwrap();
+        }
+        let mut sites: Vec<String> = log_files(dir.path())
+            .into_iter()
+            .filter_map(|(_, site, _)| site)
+            .collect();
+        sites.sort();
+        assert_eq!(sites, ["shop", "shop"]);
     }
 
     #[test]
