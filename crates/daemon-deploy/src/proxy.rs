@@ -1300,17 +1300,9 @@ impl Proxy {
             std::os::unix::fs::chown(dir, Some(uid), Some(gid)).map_err(|e| failed(dir, e))?;
         }
         for file in files {
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(file)
-                .map_err(|e| failed(file, e))?;
-            std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o640))
-                .map_err(|e| failed(file, e))?;
-            if let Some((uid, gid)) = owner {
-                std::os::unix::fs::chown(file, Some(uid), Some(gid))
-                    .map_err(|e| failed(file, e))?;
-            }
+            // The folder is the proxy's own user's: a link it left where a
+            // log goes is never followed.
+            crate::traffic::make_own(file, owner).map_err(|e| failed(file, e))?;
         }
         Ok(())
     }

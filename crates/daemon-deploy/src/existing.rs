@@ -1684,7 +1684,7 @@ pub fn empty_copies(traffic_dir: &Path) {
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().is_some_and(|x| x == "log") {
-            if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&path) {
+            if let Ok(file) = traffic::open_own(&path, false) {
                 let _ = file.set_len(0);
             }
         }
