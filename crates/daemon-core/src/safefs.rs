@@ -421,6 +421,32 @@ impl Dir {
         done(unsafe { libc::fchmod(self.raw(), mode as libc::mode_t) })
     }
 
+    /// Which folder this is: its device and inode. Two descriptors with
+    /// the same pair are the same folder, whatever path led to each.
+    pub fn identity(&self) -> io::Result<(u64, u64)> {
+        // SAFETY: fstat fills the zeroed struct it is given.
+        let st = unsafe {
+            let mut st: libc::stat = std::mem::zeroed();
+            done(libc::fstat(self.raw(), &mut st))?;
+            st
+        };
+        Ok((st.st_dev as u64, st.st_ino as u64))
+    }
+
+    /// A path to `name` that goes through this open folder itself
+    /// (`/proc/self/fd/<n>/<name>`), for code that works by path. Whatever
+    /// happens to the path the folder was found by, this one still leads
+    /// into the folder that was opened. It is only good while this `Dir`
+    /// is alive, and whoever uses it must not follow `name` if it's a link.
+    pub fn path_through(&self, name: &OsStr) -> io::Result<PathBuf> {
+        single(name)?;
+        #[cfg(target_os = "linux")]
+        let base = format!("/proc/self/fd/{}", self.raw());
+        #[cfg(not(target_os = "linux"))]
+        let base = format!("/dev/fd/{}", self.raw());
+        Ok(PathBuf::from(base).join(name))
+    }
+
     /// Who owns this folder.
     pub fn owner(&self) -> io::Result<(u32, u32)> {
         // SAFETY: fstat fills the zeroed struct it is given.
@@ -525,7 +551,9 @@ impl Dir {
                 Ok(stat) if stat.is_symlink() => {
                     links += 1;
                     if links > MAX_LINKS {
-                        return Err(invalid("too many links to follow"));
+                        // Not `InvalidInput`: that is how the root folder itself
+                        // is told apart below.
+                        return Err(io::Error::from_raw_os_error(libc::ELOOP));
                     }
                     let target = here.read_link(&name)?;
                     if target.is_absolute() {

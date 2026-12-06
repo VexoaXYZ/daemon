@@ -19,7 +19,7 @@ use crate::access_logs::{
     unix_socket, Container, LogFile, LogTarget, VhostLogs, FORMAT_CADDY, FORMAT_CADDY_CONSOLE,
 };
 use crate::local_http::{self, Target};
-use crate::procs::{read_in, rooted, WebProcess};
+use crate::procs::{read_in, WebProcess};
 
 /// The most of a config read.
 const MAX_CONFIG: usize = 16 * 1024 * 1024;
@@ -607,8 +607,16 @@ fn file_of(writer: &Value, format: &str, context: &Context) -> Option<Option<Log
     match output {
         "file" => {
             let path = PathBuf::from(writer.get("filename").and_then(Value::as_str)?);
+            // In a container, a file that can't be found inside its root
+            // (a folder on the way is missing, or leads nowhere) is a log
+            // that can't be read.
+            let Some(target) =
+                crate::access_logs::file_target(&context.root, context.container.as_ref(), &path)
+            else {
+                return Some(None);
+            };
             Some(Some(LogFile {
-                target: LogTarget::File(rooted(&context.root, &path)),
+                target,
                 path,
                 format: format.into(),
                 format_name: None,

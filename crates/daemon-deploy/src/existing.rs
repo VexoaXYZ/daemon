@@ -548,8 +548,46 @@ impl Tailer {
     /// is followed where it went. A file shorter than where the last read
     /// stopped was truncated (`copytruncate`) and is read from its start.
     pub fn read(&mut self, path: &Path) -> Vec<String> {
-        let now = std::fs::metadata(path).ok().filter(|m| m.is_file());
+        self.read_at(path, path, false)
+    }
+
+    /// `read`, for a file inside a container's root (`root`, a process's
+    /// `/proc/<pid>/root`; `file` under it, with no link in it when the
+    /// plan was made). The container owns everything on the way to the
+    /// file and can swap any of it for a link at any time, and a plain
+    /// open of `/proc/<pid>/root/...` would follow that link out to the
+    /// machine's own files, as root. So the file's folder is opened under
+    /// the root one name at a time, never through a link, and the file and
+    /// its rotated copies are opened inside that folder, never through a
+    /// link either. `id` is the folder the root was when the plan was
+    /// made: if the process has gone and its number is another's now,
+    /// nothing is read. Anything that doesn't hold reads as no new lines.
+    pub fn read_inside(&mut self, root: &Path, id: (u64, u64), file: &Path) -> Vec<String> {
+        use daemon_core::safefs::Dir;
+
+        let folder = (|| {
+            let opened = Dir::open(root).ok()?;
+            if opened.identity().ok()? != id {
+                return None;
+            }
+            let inside = file.strip_prefix(root).ok()?;
+            let folder = opened.descend(inside.parent()?).ok()?;
+            let through = folder.path_through(inside.file_name()?).ok()?;
+            Some((folder, through))
+        })();
+        // `folder` stays open for as long as the path through it is used.
+        match &folder {
+            Some((_folder, through)) => self.read_at(file, through, true),
+            None => Vec::new(),
+        }
+    }
+
+    /// Reads `path`, keeping its place under `key`. With `inside` set
+    /// (a container's file), no name is followed if it's a link.
+    fn read_at(&mut self, key: &Path, path: &Path, inside: bool) -> Vec<String> {
+        let now = stat_of(path, inside).filter(|m| m.is_file());
         let current = now.as_ref().map(|m| (m.ino(), m.len()));
+        let (file, path) = (path, key);
         let Some(mark) = self.mark(path) else {
             let (inode, len) = current.unwrap_or((0, 0));
             self.set(path, inode, len);
@@ -561,12 +599,12 @@ impl Tailer {
             Some((inode, _)) if inode == mark.inode => mark.offset,
             None if mark.inode != 0 => {
                 // Moved, and nothing in its place yet: keep following it.
-                if let Some(moved) = rotated_to(path, mark.inode) {
-                    let (more, next) = read_from(&moved, mark.offset, u64::MAX);
+                if let Some(moved) = rotated_to(file, mark.inode, inside) {
+                    let (more, next) = read_from(&moved, mark.offset, u64::MAX, inside);
                     self.set(path, mark.inode, next);
                     return more;
                 }
-                lines.extend(compressed_rest(path, &mark));
+                lines.extend(compressed_rest(file, &mark, inside));
                 self.set(path, 0, 0);
                 return lines;
             }
@@ -576,9 +614,11 @@ impl Tailer {
             }
             Some(_) => {
                 if mark.inode != 0 {
-                    match rotated_to(path, mark.inode) {
-                        Some(rotated) => lines.extend(read_from(&rotated, mark.offset, u64::MAX).0),
-                        None => lines.extend(compressed_rest(path, &mark)),
+                    match rotated_to(file, mark.inode, inside) {
+                        Some(rotated) => {
+                            lines.extend(read_from(&rotated, mark.offset, u64::MAX, inside).0)
+                        }
+                        None => lines.extend(compressed_rest(file, &mark, inside)),
                     }
                 }
                 0
@@ -593,12 +633,12 @@ impl Tailer {
             // truncated in place, or deleted and a new file given the old
             // inode number (Linux reuses them). Either way, what was left
             // unread went into a rotated copy if it was compressed.
-            lines.extend(compressed_rest(path, &mark));
+            lines.extend(compressed_rest(file, &mark, inside));
         }
         if len - offset > MAX_BEHIND {
             offset = len;
         }
-        let (more, next) = read_from(path, offset, len);
+        let (more, next) = read_from(file, offset, len, inside);
         lines.extend(more);
         self.set(path, inode, next);
         lines
@@ -609,7 +649,7 @@ impl Tailer {
 /// the newest `.gz` beside it named like it (`access-<time>.log.gz`,
 /// `access.log.1.gz`), written since the last read. Decompressed as a
 /// stream, skipping what was read, so a big one never sits in memory.
-fn compressed_rest(path: &Path, mark: &Mark) -> Vec<String> {
+fn compressed_rest(path: &Path, mark: &Mark, inside: bool) -> Vec<String> {
     let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
         return Vec::new();
     };
@@ -636,7 +676,7 @@ fn compressed_rest(path: &Path, mark: &Mark) -> Vec<String> {
     let Some((_, gz)) = newest else {
         return Vec::new();
     };
-    let bytes = gunzip_from(&gz, mark.offset, MAX_READ as usize);
+    let bytes = gunzip_from(&gz, mark.offset, MAX_READ as usize, inside);
     let whole = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |n| n + 1);
     String::from_utf8_lossy(&bytes[..whole])
         .lines()
@@ -647,11 +687,11 @@ fn compressed_rest(path: &Path, mark: &Mark) -> Vec<String> {
 
 /// The decompressed bytes of a gzip file from `skip`, at most `max` of
 /// them, reading and inflating a little at a time.
-fn gunzip_from(path: &Path, skip: u64, max: usize) -> Vec<u8> {
+fn gunzip_from(path: &Path, skip: u64, max: usize, inside: bool) -> Vec<u8> {
     use miniz_oxide::inflate::stream::{inflate, InflateState};
     use miniz_oxide::{DataFormat, MZFlush, MZStatus};
 
-    let Ok(mut file) = std::fs::File::open(path) else {
+    let Some(mut file) = open_log(path, inside) else {
         return Vec::new();
     };
     let mut head = [0u8; 10];
@@ -730,11 +770,11 @@ fn gunzip_from(path: &Path, skip: u64, max: usize) -> Vec<u8> {
 
 /// Where a rotated log went: `<path>.1`, or the file in the same folder
 /// with its old inode (compressed ones can't be, and aren't looked at).
-fn rotated_to(path: &Path, inode: u64) -> Option<PathBuf> {
+fn rotated_to(path: &Path, inode: u64, inside: bool) -> Option<PathBuf> {
     let mut first = path.as_os_str().to_owned();
     first.push(".1");
     let first = PathBuf::from(first);
-    if std::fs::metadata(&first).is_ok_and(|m| m.ino() == inode) {
+    if stat_of(&first, inside).is_some_and(|m| m.is_file() && m.ino() == inode) {
         return Some(first);
     }
     let entries = std::fs::read_dir(path.parent()?).ok()?;
@@ -743,13 +783,39 @@ fn rotated_to(path: &Path, inode: u64) -> Option<PathBuf> {
         .take(500)
         .map(|e| e.path())
         .filter(|p| p.extension().is_none_or(|x| x != "gz" && x != "zst"))
-        .find(|p| std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.ino() == inode))
+        .find(|p| stat_of(p, inside).is_some_and(|m| m.is_file() && m.ino() == inode))
+}
+
+/// What a log file is. A container's (`inside`) is looked at itself,
+/// never through a link: a link there can point at a file of the
+/// machine's.
+fn stat_of(path: &Path, inside: bool) -> Option<std::fs::Metadata> {
+    if inside {
+        std::fs::symlink_metadata(path).ok()
+    } else {
+        std::fs::metadata(path).ok()
+    }
+}
+
+/// Opens a log file for reading. A container's (`inside`) only when the
+/// name is a plain file itself, never a link to one.
+fn open_log(path: &Path, inside: bool) -> Option<std::fs::File> {
+    if !inside {
+        return std::fs::File::open(path).ok();
+    }
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    file.metadata().ok()?.is_file().then_some(file)
 }
 
 /// The whole lines from `offset`, up to `MAX_READ` bytes and not past
 /// `until`, and the offset after the last one.
-fn read_from(path: &Path, offset: u64, until: u64) -> (Vec<String>, u64) {
-    let Ok(mut file) = std::fs::File::open(path) else {
+fn read_from(path: &Path, offset: u64, until: u64, inside: bool) -> (Vec<String>, u64) {
+    let Some(mut file) = open_log(path, inside) else {
         return (Vec::new(), offset);
     };
     if file.seek(SeekFrom::Start(offset)).is_err() {
@@ -934,7 +1000,11 @@ fn server_tag(server: &str, container: Option<&Container>) -> String {
 /// server, the file's name and a hash of where it's read from.
 fn shared_key(server: &str, target: &LogTarget, path: &Path) -> String {
     let mut hash: u32 = 0x811c_9dc5;
-    let identity = format!("{target:?}");
+    // A container's file is told apart by where it is, as it always was.
+    let identity = match target {
+        LogTarget::Inside { file, .. } => format!("{:?}", LogTarget::File(file.clone())),
+        other => format!("{other:?}"),
+    };
     for b in identity.as_bytes() {
         hash ^= u32::from(*b);
         hash = hash.wrapping_mul(0x0100_0193);
@@ -1076,6 +1146,13 @@ const COMMON: &str =
 pub enum Reader {
     /// A file of the user's: followed, never written.
     Tail(PathBuf),
+    /// A file inside a container's root (see `LogTarget::Inside`):
+    /// followed inside the root only, never written.
+    TailInside {
+        root: PathBuf,
+        id: (u64, u64),
+        file: PathBuf,
+    },
     /// ServerOS's own file: emptied as it's read.
     Drain(PathBuf),
     /// A container's output, through Docker.
@@ -1223,7 +1300,7 @@ pub fn plan_with(
         });
         for log in &vhost.logs {
             let file = match &log.target {
-                LogTarget::File(file) => Some(file),
+                LogTarget::File(file) | LogTarget::Inside { file, .. } => Some(file),
                 LogTarget::Container { .. } => None,
             };
             match file {
@@ -1271,7 +1348,7 @@ pub fn plan_with(
                                 PathBuf::from("/dev/stderr")
                             }
                             LogTarget::Container { .. } => PathBuf::from("/dev/stdout"),
-                            LogTarget::File(_) => log.path.clone(),
+                            LogTarget::File(_) | LogTarget::Inside { .. } => log.path.clone(),
                         };
                         files.push((log.target.clone(), shown, format, vec![index]));
                     }
@@ -1304,6 +1381,11 @@ pub fn plan_with(
             Reader::Drain(path.clone())
         }
         LogTarget::File(path) => Reader::Tail(path.clone()),
+        LogTarget::Inside { root, file, id } => Reader::TailInside {
+            root: root.clone(),
+            id: *id,
+            file: file.clone(),
+        },
         LogTarget::Container { id, stderr } => Reader::Container {
             id: id.clone(),
             stderr: *stderr,
@@ -1510,6 +1592,7 @@ pub fn collect(
     for source in &plan.sources {
         let lines = match &source.reader {
             Reader::Tail(path) => tailer.read(path),
+            Reader::TailInside { root, id, file } => tailer.read_inside(root, *id, file),
             Reader::Drain(path) => drain_copy(path),
             Reader::Container { id, stderr } => streams
                 .get(&stream_key(id, *stderr))
@@ -1559,7 +1642,7 @@ pub fn collect(
         .sources
         .iter()
         .filter_map(|s| match &s.reader {
-            Reader::Tail(path) => Some(path.as_path()),
+            Reader::Tail(path) | Reader::TailInside { file: path, .. } => Some(path.as_path()),
             _ => None,
         })
         .collect();
@@ -1887,6 +1970,75 @@ mod tests {
         assert!(time_local("06/Dec/2026:10:00:00 +0100").is_some());
         assert_eq!(find_unescaped("Café\" x", "\" "), Some(5));
         assert_eq!(find_unescaped("\\é\" x", "\""), Some(3));
+    }
+
+    #[test]
+    fn a_container_s_log_is_only_ever_read_inside_its_root() {
+        use daemon_core::safefs::Dir;
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = tmp.path().canonicalize().unwrap();
+        // The machine's own files, and a container's root.
+        let machine = tmp.join("machine-etc");
+        std::fs::create_dir_all(&machine).unwrap();
+        std::fs::write(machine.join("access.log"), "root:hash-one\nroot:hash-two\n").unwrap();
+        std::fs::write(machine.join("access.log.1"), "root:hash-three\n").unwrap();
+        let root = tmp.join("root");
+        let folder = root.join("var/log/app");
+        std::fs::create_dir_all(&folder).unwrap();
+        let log = folder.join("access.log");
+        std::fs::write(&log, "old\n").unwrap();
+        let id = Dir::open(&root).unwrap().identity().unwrap();
+        let append = |path: &Path, text: &str| {
+            use std::io::Write;
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(path)
+                .unwrap()
+                .write_all(text.as_bytes())
+                .unwrap();
+        };
+
+        // It is followed like any log.
+        let mut tailer = Tailer::default();
+        assert!(tailer.read_inside(&root, id, &log).is_empty());
+        append(&log, "one\n");
+        assert_eq!(tailer.read_inside(&root, id, &log), ["one"]);
+        // Rotation inside the folder too.
+        std::fs::rename(&log, folder.join("access.log.1")).unwrap();
+        append(&folder.join("access.log.1"), "two\n");
+        std::fs::write(&log, "three\n").unwrap();
+        assert_eq!(tailer.read_inside(&root, id, &log), ["two", "three"]);
+
+        // The container swaps the folder for a link to the machine's: the
+        // kernel would follow `root/var/log/app/access.log` there. Nothing
+        // is read.
+        std::fs::rename(&folder, root.join("var/log/app-moved")).unwrap();
+        symlink(&machine, &folder).unwrap();
+        assert!(tailer.read_inside(&root, id, &log).is_empty());
+        assert!(tailer.read_inside(&root, id, &log).is_empty());
+        std::fs::remove_file(&folder).unwrap();
+        std::fs::rename(root.join("var/log/app-moved"), &folder).unwrap();
+
+        // The file itself swapped for a link, with the old one "rotated"
+        // to a link as well: neither is read.
+        std::fs::remove_file(&log).unwrap();
+        std::fs::remove_file(folder.join("access.log.1")).unwrap();
+        symlink(machine.join("access.log"), &log).unwrap();
+        symlink(machine.join("access.log.1"), folder.join("access.log.1")).unwrap();
+        assert!(tailer.read_inside(&root, id, &log).is_empty());
+        assert!(tailer.read_inside(&root, id, &log).is_empty());
+
+        // A root that isn't the folder it was when the plan was made (the
+        // process went, and its number is another's): nothing is read.
+        std::fs::remove_file(&log).unwrap();
+        std::fs::write(&log, "four\n").unwrap();
+        let mut fresh = Tailer::default();
+        assert!(fresh.read_inside(&root, id, &log).is_empty());
+        append(&log, "five\n");
+        assert!(fresh.read_inside(&root, (id.0, id.1 + 1), &log).is_empty());
+        assert_eq!(fresh.read_inside(&root, id, &log), ["five"]);
     }
 
     #[test]
