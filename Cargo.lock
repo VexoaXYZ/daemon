@@ -411,6 +411,7 @@ dependencies = [
  "anyhow",
  "daemon-http",
  "hex",
+ "libc",
  "regex",
  "sentry",
  "serde",
