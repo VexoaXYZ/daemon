@@ -69,6 +69,13 @@ kept in the image's history, as Docker does with every build argument; for a tok
 build needs and the image mustn't keep, use Railpack, or a BuildKit secret
 mount in the Dockerfile.
 
+Job files (`files`) are written into the build folder without following
+links. When the repository has a link under a job file's name, the link is
+replaced by the file and what it pointed at is left alone; a link where one
+of the file's folders should be turns the deploy down. The Dockerfile has
+to be a file in the repository too, not a path or a link to one elsewhere
+on the machine.
+
 ### Using the same image again
 
 An image built from the same files (the repository, commit, Dockerfile,

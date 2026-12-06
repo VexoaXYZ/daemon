@@ -1047,6 +1047,7 @@ impl Deployer {
                 self.remember_railpack_build(service, &tag, &fingerprint);
             }
             (_, Some(context)) => {
+                dockerfile_in_repository(workspace, context, spec.dockerfile.as_deref())?;
                 container::build(
                     context,
                     spec.dockerfile.as_deref(),
@@ -1975,10 +1976,16 @@ fn build_context(
     Ok(real)
 }
 
+/// Writes the job's files into the build folder. A repository can commit
+/// anything under the names the job uses, a link out of the checkout
+/// included, and this runs as root: so every folder on the way is opened
+/// without following links, and the file takes its name from a new file
+/// beside it, replacing a link there instead of writing through it.
 fn write_files(
     workspace: &Path,
     files: &std::collections::BTreeMap<String, String>,
 ) -> Result<(), Failure> {
+    use daemon_core::safefs::Dir;
     use std::path::Component;
 
     if files.len() > MAX_JOB_FILES {
@@ -1990,19 +1997,24 @@ fn write_files(
             ),
         ));
     }
+    if files.is_empty() {
+        return Ok(());
+    }
 
+    let root = Dir::open(workspace)
+        .map_err(|e| Failure::new("files", format!("could not open the build folder: {e}")))?;
     for (name, content) in files {
         let relative = Path::new(name);
         let confined = !name.is_empty()
             && relative
                 .components()
                 .all(|c| matches!(c, Component::Normal(_)));
-        if !confined {
+        let Some(file_name) = relative.file_name().filter(|_| confined) else {
             return Err(Failure::new(
                 "files",
                 format!("{name:?} must be a relative path inside the workspace"),
             ));
-        }
+        };
         if content.len() > MAX_JOB_FILE_BYTES {
             return Err(Failure::new(
                 "files",
@@ -2010,19 +2022,47 @@ fn write_files(
             ));
         }
 
-        let path = workspace.join(relative);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                Failure::new(
-                    "files",
-                    format!("could not create {}: {e}", parent.display()),
-                )
-            })?;
-        }
-        std::fs::write(&path, content)
+        let parent = relative.parent().unwrap_or(Path::new(""));
+        let dir = root.descend_or_create(parent, None).map_err(|e| {
+            Failure::new(
+                "files",
+                format!(
+                    "could not write {name}: {} in the repository is a link or not a folder ({e})",
+                    parent.display()
+                ),
+            )
+            .with_next_step("Make it a real folder in the repository, or remove it.")
+        })?;
+        dir.write_atomic(file_name, content.as_bytes(), 0o644, None)
             .map_err(|e| Failure::new("files", format!("could not write {name}: {e}")))?;
     }
 
+    Ok(())
+}
+
+/// The Dockerfile a build reads has to be a file of the repository: docker
+/// reads it as root, so one that is (or is a link to) a file elsewhere on
+/// the machine would put that file's lines in the build's errors.
+fn dockerfile_in_repository(
+    workspace: &Path,
+    context: &Path,
+    dockerfile: Option<&str>,
+) -> Result<(), Failure> {
+    let name = dockerfile.filter(|d| !d.is_empty()).unwrap_or("Dockerfile");
+    // One that isn't there at all gets the build's own, fuller error.
+    let Ok(real) = context.join(name).canonicalize() else {
+        return Ok(());
+    };
+    let inside = workspace
+        .canonicalize()
+        .is_ok_and(|root| real.starts_with(root));
+    if !inside || !real.is_file() {
+        return Err(Failure::new(
+            "build",
+            format!("{name} leads outside the repository, or isn't a file"),
+        )
+        .with_next_step("Point the app at a Dockerfile that is a file in the repository."));
+    }
     Ok(())
 }
 
@@ -2073,6 +2113,74 @@ mod tests {
         let mut big = std::collections::BTreeMap::new();
         big.insert("big".to_string(), "x".repeat(MAX_JOB_FILE_BYTES + 1));
         assert!(write_files(dir.path(), &big).is_err());
+    }
+
+    #[test]
+    fn a_job_file_never_goes_through_a_link_the_repository_committed() {
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("target");
+        std::fs::write(&target, "untouched").unwrap();
+        let repo = tempfile::tempdir().unwrap();
+
+        // The file's own name is a link out of the checkout: the link is
+        // replaced by the file, and what it pointed at is left alone.
+        std::os::unix::fs::symlink(&target, repo.path().join(".env.production.local")).unwrap();
+        // So is one that points nowhere yet (a file root would create).
+        let fresh = outside.path().join("created-by-root");
+        std::os::unix::fs::symlink(&fresh, repo.path().join(".env.local")).unwrap();
+        let mut files = std::collections::BTreeMap::new();
+        files.insert(".env.production.local".to_string(), "A=1\n".to_string());
+        files.insert(".env.local".to_string(), "B=2\n".to_string());
+        write_files(repo.path(), &files).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched");
+        assert!(!fresh.exists());
+        for (name, content) in [(".env.production.local", "A=1\n"), (".env.local", "B=2\n")] {
+            let written = repo.path().join(name);
+            assert!(written.symlink_metadata().unwrap().is_file(), "{name}");
+            assert_eq!(std::fs::read_to_string(&written).unwrap(), content);
+        }
+
+        // A folder on the way that is a link is refused, and nothing is
+        // made where it points.
+        std::os::unix::fs::symlink(outside.path(), repo.path().join(".serveros")).unwrap();
+        let mut files = std::collections::BTreeMap::new();
+        files.insert(
+            ".serveros/Dockerfile".to_string(),
+            "FROM scratch\n".to_string(),
+        );
+        files.insert(".serveros/deep/er/file".to_string(), "x".to_string());
+        assert!(write_files(repo.path(), &files).is_err());
+        assert!(!outside.path().join("Dockerfile").exists());
+        assert!(!outside.path().join("deep").exists());
+    }
+
+    #[test]
+    fn a_dockerfile_outside_the_repository_is_refused() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret"), "root:x\n").unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join("apps/web")).unwrap();
+        std::fs::write(repo.path().join("Dockerfile"), "FROM scratch\n").unwrap();
+        std::fs::write(repo.path().join("apps/web/Dockerfile"), "FROM scratch\n").unwrap();
+        std::os::unix::fs::symlink("Dockerfile", repo.path().join("Dockerfile.prod")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("secret"),
+            repo.path().join("Dockerfile.x"),
+        )
+        .unwrap();
+        let web = repo.path().join("apps/web");
+        let secret = outside.path().join("secret");
+
+        assert!(dockerfile_in_repository(repo.path(), repo.path(), None).is_ok());
+        assert!(
+            dockerfile_in_repository(repo.path(), repo.path(), Some("Dockerfile.prod")).is_ok()
+        );
+        assert!(dockerfile_in_repository(repo.path(), &web, Some("../../Dockerfile")).is_ok());
+        assert!(dockerfile_in_repository(repo.path(), repo.path(), Some("missing")).is_ok());
+        assert!(dockerfile_in_repository(repo.path(), repo.path(), Some("Dockerfile.x")).is_err());
+        assert!(dockerfile_in_repository(repo.path(), repo.path(), secret.to_str()).is_err());
+        assert!(dockerfile_in_repository(repo.path(), &web, Some("../../..")).is_err());
+        assert!(dockerfile_in_repository(repo.path(), repo.path(), Some("apps")).is_err());
     }
 
     #[test]
