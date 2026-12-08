@@ -58,6 +58,7 @@ pub async fn backup_to(
     reason: &str,
     prefix: &str,
     destination: &BackupDestination,
+    keep: Option<usize>,
 ) -> Result<Value, Failure> {
     // Before anything is copied: where it would go has to be a plain path.
     check_object_path(&object_base(prefix, &service.name, "snapshot"))?;
@@ -86,9 +87,13 @@ pub async fn backup_to(
         .map(|m| m.total_bytes)
         .unwrap_or(256 * 1024 * 1024);
     let mut cancel = ctx.cancel.clone();
-    let mut manifest = app
+    // Until the upload works, this snapshot doesn't count toward the backups
+    // kept, and the service's lock is held, so another backup or restore of
+    // it can't prune it while it's being sent.
+    let (mut manifest, uploading) = app
         .snapshotter
-        .take(
+        .keeping(keep)
+        .take_for_upload(
             service,
             &strategy,
             reason,
@@ -108,9 +113,25 @@ pub async fn backup_to(
         BackupDestination::Sftp { host, .. } => format!("sftp://{host}/{base}"),
     };
     manifest.uploaded_to = Some(location.clone());
+    let sent = send(ctx, &dir, &manifest, &base, destination).await;
+    let finished = uploading.finish(sent.is_ok(), &ctx.progress).await;
+    sent?;
+    finished?;
+
+    Ok(summary(&manifest, &location))
+}
+
+/// Uploads a snapshot's files, then its manifest.
+async fn send(
+    ctx: &JobContext,
+    dir: &Path,
+    manifest: &Manifest,
+    base: &str,
+    destination: &BackupDestination,
+) -> Result<(), Failure> {
     std::fs::write(
         dir.join("manifest.json"),
-        serde_json::to_vec_pretty(&manifest).unwrap_or_default(),
+        serde_json::to_vec_pretty(manifest).unwrap_or_default(),
     )
     .map_err(|e| Failure::new("record", e.to_string()))?;
 
@@ -153,9 +174,9 @@ pub async fn backup_to(
         } => {
             sftp_upload(
                 ctx,
-                &dir,
+                dir,
                 &names,
-                &base,
+                base,
                 host,
                 *port,
                 user,
@@ -165,8 +186,7 @@ pub async fn backup_to(
             .await?;
         }
     }
-
-    Ok(summary(&manifest, &location))
+    Ok(())
 }
 
 fn summary(manifest: &Manifest, location: &str) -> Value {

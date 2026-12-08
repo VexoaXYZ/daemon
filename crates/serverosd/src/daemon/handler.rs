@@ -212,19 +212,35 @@ async fn lifecycle(
     }
 }
 
+/// For the actions log: how many backups of the service the machine keeps,
+/// when the panel said.
+fn kept_note(app: &App, keep: Option<usize>) -> String {
+    if keep.is_none() {
+        return String::new();
+    }
+    format!(
+        ", keeping the last {}",
+        app.snapshotter.keeping(keep).kept()
+    )
+}
+
 /// Put a snapshot back, stopping and starting the service the way its
-/// manager does where the strategy needs it.
+/// manager does where the strategy needs it. With no `keep` (a rollback, or
+/// a panel that predates it) its pre-restore snapshot prunes only backups
+/// beyond the most a panel can ask for.
 async fn restore_one(
     app: &App,
     ctx: &JobContext,
     managed: &ManagedService,
     strategy: &daemon_backup::Strategy,
     snapshot: &str,
+    keep: Option<usize>,
 ) -> Result<(String, daemon_backup::Manifest), Failure> {
     let mut cancel = ctx.cancel.clone();
+    let snapshotter = app.snapshotter.keeping(keep);
     match &managed.run_by {
         RunBy::Systemd { .. } => {
-            app.snapshotter
+            snapshotter
                 .restore(
                     managed,
                     strategy,
@@ -236,7 +252,7 @@ async fn restore_one(
                 .await
         }
         _ => {
-            app.snapshotter
+            snapshotter
                 .restore(
                     managed,
                     strategy,
@@ -1034,7 +1050,8 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
                     service: managed.name.clone(),
                     snapshot: wanted.snapshot.clone(),
                 }))?;
-                let result = restore_one(&app, &ctx, &managed, &strategy, &wanted.snapshot).await;
+                let result =
+                    restore_one(&app, &ctx, &managed, &strategy, &wanted.snapshot, None).await;
                 grant.finish(
                     &result.as_ref().map(|_| ()),
                     result
@@ -1280,21 +1297,29 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
             reason,
             prefix,
             destination,
+            keep,
         } => {
             let managed = managed(&app, &service).await?;
             let grant = authorize(Operation::Data(DataOp::Snapshot {
                 service: managed.name.clone(),
             }))?;
-            let result =
-                super::backup_ops::backup_to(&app, &ctx, &managed, &reason, &prefix, &destination)
-                    .await;
+            let result = super::backup_ops::backup_to(
+                &app,
+                &ctx,
+                &managed,
+                &reason,
+                &prefix,
+                &destination,
+                keep,
+            )
+            .await;
             grant.finish(
                 &result.as_ref().map(|_| ()),
                 result
                     .as_ref()
                     .ok()
                     .and_then(|v| v["location"].as_str())
-                    .map(|l| format!("sent to {l}"))
+                    .map(|l| format!("sent to {l}{}", kept_note(&app, keep)))
                     .as_deref(),
             );
             result
@@ -1316,7 +1341,11 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
             result
         }
 
-        Job::Restore { service, snapshot } => {
+        Job::Restore {
+            service,
+            snapshot,
+            keep,
+        } => {
             let managed = managed(&app, &service).await?;
             // Containers' data is in what they mount, which only inspecting
             // them now tells; the same way the backup found it.
@@ -1325,13 +1354,15 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
                 service: managed.name.clone(),
                 snapshot: snapshot.clone(),
             }))?;
-            let result = restore_one(&app, &ctx, &managed, &strategy, &snapshot).await;
+            let result = restore_one(&app, &ctx, &managed, &strategy, &snapshot, keep).await;
             grant.finish(
                 &result.as_ref().map(|_| ()),
                 result
                     .as_ref()
                     .ok()
-                    .map(|(safety, _)| format!("pre-restore snapshot {safety}"))
+                    .map(|(safety, _)| {
+                        format!("pre-restore snapshot {safety}{}", kept_note(&app, keep))
+                    })
                     .as_deref(),
             );
             let (safety, restored) = result?;

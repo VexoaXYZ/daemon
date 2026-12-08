@@ -882,6 +882,11 @@ pub enum Job {
         reason: String,
         prefix: String,
         destination: BackupDestination,
+        /// How many of the service's backups the machine keeps, the oldest
+        /// removed beyond it; at least 2. Older panels don't send it, and the
+        /// daemon then keeps its default.
+        #[serde(default)]
+        keep: Option<usize>,
     },
     BackupReceiver {
         /// The one key to add (panels before key lists).
@@ -895,6 +900,10 @@ pub enum Job {
     Restore {
         service: String,
         snapshot: String,
+        /// The machine's number of backups kept, as on `BackupTo`, for the
+        /// snapshot taken just before the restore.
+        #[serde(default)]
+        keep: Option<usize>,
     },
     PackageUpdates {
         apply: bool,
@@ -2081,6 +2090,49 @@ mod tests {
             Job::PackageHold {
                 packages: vec!["nginx".into()],
                 hold: true,
+            }
+        );
+    }
+
+    #[test]
+    fn backup_jobs_keep_a_number_only_when_the_panel_sends_one() {
+        let destination = serde_json::json!({
+            "type": "sftp", "host": "backup.example", "user": "u", "private_key": "k", "host_key": null,
+        });
+        let raw = serde_json::json!({
+            "type": "backup_to", "service": "db", "reason": "scheduled", "prefix": "",
+            "destination": destination.clone(),
+        });
+        let Job::BackupTo { keep, .. } = serde_json::from_value::<Job>(raw).unwrap() else {
+            panic!("not a backup_to job");
+        };
+        assert_eq!(keep, None, "older panels send no keep");
+
+        let raw = serde_json::json!({
+            "type": "backup_to", "service": "db", "reason": "scheduled", "prefix": "",
+            "destination": destination, "keep": 3,
+        });
+        let Job::BackupTo { keep, .. } = serde_json::from_value::<Job>(raw).unwrap() else {
+            panic!("not a backup_to job");
+        };
+        assert_eq!(keep, Some(3));
+
+        let raw = serde_json::json!({"type": "restore", "service": "db", "snapshot": "1-manual"});
+        assert_eq!(
+            serde_json::from_value::<Job>(raw).unwrap(),
+            Job::Restore {
+                service: "db".into(),
+                snapshot: "1-manual".into(),
+                keep: None,
+            }
+        );
+        let raw = serde_json::json!({"type": "restore", "service": "db", "snapshot": "1-manual", "keep": 14});
+        assert_eq!(
+            serde_json::from_value::<Job>(raw).unwrap(),
+            Job::Restore {
+                service: "db".into(),
+                snapshot: "1-manual".into(),
+                keep: Some(14),
             }
         );
     }

@@ -8,10 +8,16 @@ pub mod retention;
 pub mod snapshot;
 pub mod strategy;
 
-pub use snapshot::{Manifest, Snapshotter};
+pub use snapshot::{Manifest, Snapshotter, Uploading};
 pub use strategy::Strategy;
 
 pub const DEFAULT_RETENTION: usize = 7;
+
+/// The fewest backups of a service a panel can ask a machine to keep.
+pub const MIN_KEEP: usize = 2;
+
+/// The most, as the panel allows.
+pub const MAX_KEEP: usize = 90;
 
 /// The reason a deploy's snapshot is taken with. They're kept apart from
 /// backups, so deploying often doesn't push those out.
