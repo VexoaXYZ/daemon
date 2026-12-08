@@ -3619,8 +3619,15 @@ mod tests {
         assert!(add_nginx_include("events {}\n").is_none());
     }
 
+    /// A directory of the test's own: tests run in parallel, each on its
+    /// own thread, and two that render the same site would otherwise share
+    /// one and remove it under each other. Within one test the same name
+    /// gives the same directory, so two renders of a site compare equal.
     fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("serveros-{name}-{}", std::process::id()));
+        let thread = format!("{:?}", std::thread::current().id());
+        let thread: String = thread.chars().filter(char::is_ascii_digit).collect();
+        let dir =
+            std::env::temp_dir().join(format!("serveros-{name}-{}-{thread}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
