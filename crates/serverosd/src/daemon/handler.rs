@@ -1147,7 +1147,19 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
             let grant = authorize(Operation::Deploy(DeployOp::WriteProxyConfig {
                 service: service.clone(),
             }))?;
-            let result = app.deployer.upstreams(&ctx, &service, &remote).await;
+            // Copies on other machines are only reached over a project
+            // network this machine is in.
+            let networks: Vec<String> = app
+                .networks
+                .stored()
+                .into_iter()
+                .filter(|n| n.action == daemon_protocol::NetworkAction::Up)
+                .filter_map(|n| n.address)
+                .collect();
+            let result = app
+                .deployer
+                .upstreams(&ctx, &service, &remote, &networks)
+                .await;
             grant.finish(
                 &result.as_ref().map(|_| ()),
                 Some(&format!("{} on other machines", remote.len())),

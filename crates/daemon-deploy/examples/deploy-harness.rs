@@ -6,7 +6,8 @@
 //! update and its log as one JSON line. Secrets are scrubbed from the log
 //! as serverosd scrubs them.
 //!
-//!   deploy-harness serve --socket /run/sosdeploy.sock
+//!   deploy-harness serve --socket /run/sosdeploy.sock \
+//!       [--network-state /var/lib/serveros-net]
 //!   echo '{"type":"deploy",...}' | socat - UNIX-CONNECT:/run/sosdeploy.sock
 //!
 //! Every job update is also appended to `/var/lib/serveros/harness.log`.
@@ -30,11 +31,32 @@ use tokio::sync::mpsc;
 
 struct DeployHandler {
     deployer: Arc<Deployer>,
+    /// The network-harness's state folder, for this machine's networks.
+    network_state: PathBuf,
+}
+
+/// This machine's address on each network the network-harness has up, as
+/// serverosd reads them from its own state. None when it has none.
+fn network_addresses(dir: &std::path::Path) -> Vec<String> {
+    let db = dir.join("state.db");
+    if !db.exists() {
+        return Vec::new();
+    }
+    let Ok(state) = State::open(&db) else {
+        return Vec::new();
+    };
+    daemon_network::Networks::new(Arc::new(state), dir.join("networks"))
+        .stored()
+        .into_iter()
+        .filter(|n| n.action == daemon_protocol::NetworkAction::Up)
+        .filter_map(|n| n.address)
+        .collect()
 }
 
 impl Handler for DeployHandler {
     fn handle(&self, ctx: JobContext) -> HandlerFuture {
         let deployer = Arc::clone(&self.deployer);
+        let network_state = self.network_state.clone();
         Box::pin(async move {
             let mut cancel = ctx.cancel.clone();
             let value = |v: serde_json::Result<serde_json::Value>| v.unwrap_or_default();
@@ -51,10 +73,15 @@ impl Handler for DeployHandler {
                     }
                     result.map(|r| value(serde_json::to_value(r)))
                 }
-                Job::Upstreams { service, remote } => deployer
-                    .upstreams(&ctx, &service, &remote)
-                    .await
-                    .map(|r| value(serde_json::to_value(r))),
+                Job::Upstreams { service, remote } => {
+                    // As serverosd does, from the networks the
+                    // network-harness beside it was told to have.
+                    let networks = network_addresses(&network_state);
+                    deployer
+                        .upstreams(&ctx, &service, &remote, &networks)
+                        .await
+                        .map(|r| value(serde_json::to_value(r)))
+                }
                 Job::Retire { service } => deployer
                     .retire(&ctx, &service)
                     .await
@@ -174,6 +201,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(2);
     }
     let socket = PathBuf::from(arg(&args, "--socket").unwrap_or("/run/sosdeploy.sock".into()));
+    let network_state =
+        PathBuf::from(arg(&args, "--network-state").unwrap_or("/var/lib/serveros-net".into()));
     let paths = Paths::default();
     for (dir, _) in paths.owned_directories() {
         std::fs::create_dir_all(dir)?;
@@ -208,6 +237,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Arc::clone(&state),
         Arc::new(DeployHandler {
             deployer: Arc::clone(&deployer),
+            network_state,
         }),
         tx,
         Duration::from_secs(3600),
