@@ -73,12 +73,27 @@ impl Handler for DeployHandler {
                     }
                     result.map(|r| value(serde_json::to_value(r)))
                 }
-                Job::Upstreams { service, remote } => {
+                Job::Upstreams {
+                    service,
+                    remote,
+                    edge,
+                    domains,
+                    tls_mode,
+                    dns_provider,
+                    env,
+                } => {
                     // As serverosd does, from the networks the
                     // network-harness beside it was told to have.
                     let networks = network_addresses(&network_state);
+                    let options = daemon_deploy::EdgeUpstreams {
+                        edge,
+                        domains: &domains,
+                        tls_mode: tls_mode.as_deref(),
+                        dns_provider: dns_provider.as_deref(),
+                        env: &env,
+                    };
                     deployer
-                        .upstreams(&ctx, &service, &remote, &networks)
+                        .upstreams(&ctx, &service, &remote, &networks, &options)
                         .await
                         .map(|r| value(serde_json::to_value(r)))
                 }
@@ -91,12 +106,20 @@ impl Handler for DeployHandler {
                     replicas,
                     drain_secs,
                     elsewhere,
-                } => {
-                    deployer
-                        .scale(&ctx, &service, replicas, drain_secs, elsewhere)
-                        .await
-                        .map(|r| value(serde_json::to_value(r)))
-                }
+                    compose_service,
+                    shared_storage,
+                } => deployer
+                    .scale(
+                        &ctx,
+                        &service,
+                        replicas,
+                        drain_secs,
+                        elsewhere,
+                        compose_service.as_deref(),
+                        shared_storage,
+                    )
+                    .await
+                    .map(|r| value(serde_json::to_value(r))),
                 Job::Rollback { service, release, .. } => {
                     let domains: Vec<String> = deployer
                         .state
@@ -172,6 +195,7 @@ impl Handler for DeployHandler {
             Job::RepoInspect { repo_token, .. } | Job::ResolveRef { repo_token, .. } => {
                 repo_token.iter().map(|t| t.0.clone()).collect()
             }
+            Job::Upstreams { env, .. } => env.values().filter(|s| !s.is_empty()).cloned().collect(),
             _ => Vec::new(),
         }
     }

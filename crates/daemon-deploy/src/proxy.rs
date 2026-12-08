@@ -293,6 +293,7 @@ impl Switches {
             vec![format!("127.0.0.1:{MAINTENANCE_PORT}")]
         } else {
             std::iter::once(upstream_port)
+                .filter(|&p| p > 0)
                 .chain(self.copies.iter().copied())
                 .map(|p| format!("127.0.0.1:{p}"))
                 .chain(self.remote.iter().cloned())
@@ -378,21 +379,31 @@ fn next_site(
     https: Option<bool>,
     remote: Option<&[String]>,
 ) -> Result<Site, Failure> {
-    let Some((&port, copies)) = ports.split_first() else {
-        return Err(Failure::new("proxy", "no port to send the site to"));
-    };
     let https = https.unwrap_or_else(|| existing.as_ref().is_none_or(|site| site.https));
     let remote = match remote {
         Some(remote) => remote.to_vec(),
         None => existing.map(|site| site.remote).unwrap_or_default(),
     };
+    let (port, copies) = match ports.split_first() {
+        Some((&port, copies)) => (port, copies.to_vec()),
+        None if !remote.is_empty() => (0, Vec::new()),
+        None => return Err(Failure::new("proxy", "no port to send the site to")),
+    };
     Ok(Site {
         domains: domains.to_vec(),
         port,
         https,
-        copies: copies.to_vec(),
+        copies,
         remote,
     })
+}
+
+/// A loopback upstream on this machine (`127.0.0.1:<port>`), used when a
+/// secondary multi-entry machine serves its own local copies directly.
+pub fn valid_local_upstream(address: &str) -> Option<u16> {
+    let port = address.strip_prefix("127.0.0.1:")?;
+    let parsed: u16 = port.parse().ok()?;
+    (parsed > 0 && parsed.to_string() == port).then_some(parsed)
 }
 
 /// An upstream on another machine: an IPv4 address in a private range a
@@ -2116,6 +2127,80 @@ impl Proxy {
             progress,
         )
         .await
+    }
+
+    /// Publishes or unpublishes an edge / multi-entry site on this machine
+    /// without requiring a local app release: `local_ports` serve copies on
+    /// this host (`127.0.0.1`) and `remote` serves copies over WireGuard.
+    /// Empty `domains` or empty upstreams unpublishes the edge site.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn publish_edge(
+        &self,
+        service: &str,
+        domains: &[String],
+        local_ports: &[u16],
+        remote: &[String],
+        https: Option<bool>,
+        cancel: &mut watch::Receiver<bool>,
+        progress: &Progress,
+    ) -> Result<Option<PathBuf>, Failure> {
+        if domains.is_empty() || (local_ports.is_empty() && remote.is_empty()) {
+            self.unpublish(service, cancel, progress).await?;
+            return Ok(None);
+        }
+        if let Some(bad) = remote.iter().find(|a| !valid_remote(a)) {
+            return Err(Failure::new(
+                "upstreams",
+                format!("{bad} isn't a private address and port another machine's copy can be on"),
+            ));
+        }
+        let path = self
+            .publish_with(
+                service,
+                domains,
+                local_ports,
+                https,
+                Some(remote),
+                cancel,
+                progress,
+            )
+            .await?;
+        Ok(Some(path))
+    }
+
+    /// Writes a custom Origin CA certificate and private key for `service`
+    /// under `sites_dir/certs/` with owner-only permissions on the key.
+    pub fn write_origin_cert(
+        &self,
+        service: &str,
+        cert_pem: &str,
+        key_pem: &str,
+    ) -> Result<(PathBuf, PathBuf), Failure> {
+        let stem = crate::git::sanitise(service);
+        let dir = self.sites_dir.join("certs");
+        std::fs::create_dir_all(&dir).map_err(|e| {
+            Failure::new("proxy", format!("could not create {}: {e}", dir.display()))
+        })?;
+        let cert_path = dir.join(format!("{stem}.crt"));
+        let key_path = dir.join(format!("{stem}.key"));
+        std::fs::write(&cert_path, cert_pem.trim()).map_err(|e| {
+            Failure::new(
+                "proxy",
+                format!("could not write {}: {e}", cert_path.display()),
+            )
+        })?;
+        std::fs::write(&key_path, key_pem.trim()).map_err(|e| {
+            Failure::new(
+                "proxy",
+                format!("could not write {}: {e}", key_path.display()),
+            )
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok((cert_path, key_path))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5169,6 +5254,51 @@ mod tests {
             .set_traffic(true, &mut cancel, &progress)
             .await
             .is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edge_upstreams_allow_loopback_and_origin_certs_write_privately() {
+        assert_eq!(valid_local_upstream("127.0.0.1:21000"), Some(21000));
+        assert_eq!(valid_local_upstream("127.0.0.1:0"), None);
+        assert_eq!(valid_local_upstream("127.0.0.1:02100"), None);
+        assert_eq!(valid_local_upstream("10.88.3.2:21000"), None);
+
+        // Edge site with zero local port and only WireGuard remotes renders cleanly.
+        let site = next_site(
+            None,
+            &["edge.example.com".to_string()],
+            &[],
+            Some(true),
+            Some(&["10.88.3.2:21000".to_string(), "10.88.3.3:21001".to_string()]),
+        )
+        .unwrap();
+        assert_eq!(site.port, 0);
+        assert_eq!(site.remote.len(), 2);
+
+        let switches = Switches::new(&site.domains, SiteOptions::default(), None).with_copies(
+            "edge",
+            &site.copies,
+            &site.remote,
+        );
+        assert_eq!(
+            switches.upstreams(site.port),
+            vec!["10.88.3.2:21000", "10.88.3.3:21001"]
+        );
+
+        let dir =
+            std::env::temp_dir().join(format!("serveros-origin-cert-{}", uuid::Uuid::new_v4()));
+        let proxy = proxy_in(ProxyBackend::Caddy, &dir);
+        let (cert, key) = proxy
+            .write_origin_cert(
+                "shop",
+                "-----BEGIN CERTIFICATE-----\nCERT\n-----END CERTIFICATE-----\n",
+                "-----BEGIN PRIVATE KEY-----\nKEY\n-----END PRIVATE KEY-----\n",
+            )
+            .unwrap();
+        assert!(cert.exists());
+        assert!(key.exists());
+        assert!(std::fs::read_to_string(&cert).unwrap().contains("CERT"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

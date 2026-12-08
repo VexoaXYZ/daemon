@@ -298,17 +298,20 @@ pub fn with_app_volumes(
     let own: Vec<(String, String)> = own
         .iter()
         .map(|v| {
-            (
-                app_volume_name(service, &v.name),
-                v.path.trim_end_matches('/').to_string(),
-            )
+            let base = v.path.trim_end_matches('/');
+            let dest = if v.read_only {
+                format!("{base}:ro")
+            } else {
+                base.to_string()
+            };
+            (app_volume_name(service, &v.name), dest)
         })
         .collect();
     let mut all: Vec<(String, String)> = declared
         .into_iter()
         .filter(|(_, path)| {
             let path = path.trim_end_matches('/');
-            !own.iter().any(|(_, p)| p == path)
+            !own.iter().any(|(_, p)| p.trim_end_matches(":ro") == path)
         })
         .collect();
     all.extend(own);
@@ -1349,6 +1352,7 @@ pub async fn compose_up(
     project: &str,
     env_file: Option<&Path>,
     extra_env: &[(&str, &str)],
+    scale: Option<(&str, u32)>,
     timeout: Duration,
     cancel: &mut watch::Receiver<bool>,
     progress: &Progress,
@@ -1367,6 +1371,10 @@ pub async fn compose_up(
     }
 
     args.extend(["up", "-d", "--build", "--remove-orphans"].map(String::from));
+    if let Some((svc, replicas)) = scale {
+        args.push("--scale".into());
+        args.push(format!("{svc}={replicas}"));
+    }
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let env = [builder_env(has_buildx(cancel).await), extra_env].concat();
     let outcome = run_child(
@@ -2086,6 +2094,7 @@ mod tests {
         daemon_protocol::VolumeMount {
             name: name.into(),
             path: path.into(),
+            read_only: false,
         }
     }
 
@@ -2197,5 +2206,30 @@ mod tests {
             BTreeMap::from([("/data".to_string(), "serveros-shop_data".to_string())])
         );
         assert!(parse_container_volumes("").is_empty());
+    }
+
+    #[test]
+    fn with_app_volumes_appends_ro_for_read_only_mounts() {
+        let own = vec![
+            daemon_protocol::VolumeMount {
+                name: "assets".into(),
+                path: "/assets".into(),
+                read_only: true,
+            },
+            daemon_protocol::VolumeMount {
+                name: "uploads".into(),
+                path: "/uploads".into(),
+                read_only: false,
+            },
+        ];
+        let combined =
+            with_app_volumes("shop", vec![("old_assets".into(), "/assets".into())], &own);
+        assert_eq!(
+            combined,
+            vec![
+                ("serveros-shop-assets".to_string(), "/assets:ro".to_string()),
+                ("serveros-shop-uploads".to_string(), "/uploads".to_string()),
+            ]
+        );
     }
 }

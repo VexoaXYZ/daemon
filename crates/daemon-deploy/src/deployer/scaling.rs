@@ -250,11 +250,18 @@ pub struct Running {
     /// The app's own settings: the container's, less what its image sets
     /// to the same value.
     pub env: BTreeMap<String, String>,
-    /// Folders kept in volumes or bind mounts, as `kind source:path`.
+    /// Writable folders kept in volumes or bind mounts, as `kind source:path`.
+    /// Read-only mounts are excluded because copies can safely share them.
     pub mounts: Vec<String>,
+    /// All volumes/bind mounts as `(source, destination[:ro])` for starting copies.
+    pub volume_specs: Vec<(String, String)>,
     /// The shared network it's on, if any.
     pub network: Option<String>,
     pub limits: ResourceLimits,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Deserialize)]
@@ -290,6 +297,8 @@ struct InspectedMount {
     source: String,
     #[serde(rename = "Destination")]
     destination: String,
+    #[serde(rename = "RW", default = "default_true")]
+    rw: bool,
 }
 
 #[derive(Deserialize)]
@@ -332,6 +341,7 @@ pub fn parse_running(container_json: &str, image_env_json: &str) -> Option<Runni
     let mounts = inspected
         .mounts
         .iter()
+        .filter(|m| m.rw)
         .map(|m| {
             let source = if m.name.is_empty() {
                 &m.source
@@ -339,6 +349,26 @@ pub fn parse_running(container_json: &str, image_env_json: &str) -> Option<Runni
                 &m.name
             };
             format!("{} {source}:{}", m.kind, m.destination)
+        })
+        .collect();
+    let volume_specs = inspected
+        .mounts
+        .iter()
+        .filter_map(|m| {
+            let source = if m.name.is_empty() {
+                m.source.as_str()
+            } else {
+                m.name.as_str()
+            };
+            if source.is_empty() || m.destination.is_empty() {
+                return None;
+            }
+            let dest = if m.rw {
+                m.destination.clone()
+            } else {
+                format!("{}:ro", m.destination)
+            };
+            Some((source.to_string(), dest))
         })
         .collect();
     let network = inspected
@@ -359,6 +389,7 @@ pub fn parse_running(container_json: &str, image_env_json: &str) -> Option<Runni
         },
         env,
         mounts,
+        volume_specs,
         network,
         limits: ResourceLimits {
             cpu_millis,
@@ -746,15 +777,16 @@ impl Deployer {
     }
 
     /// A copy plan for `release`, from its running container: refused for
-    /// an app that keeps data in volumes or bind mounts, since copies would
-    /// share it.
+    /// an app that keeps writable data in volumes or bind mounts unless
+    /// `shared_storage` is confirmed. Read-only mounts are allowed.
     async fn plan_from_running(
         &self,
         service: &str,
         release: &Release,
+        shared_storage: bool,
     ) -> Result<(Running, container::EnvPlan, Option<std::path::PathBuf>), Failure> {
         let running = inspect_running(&release.container).await?;
-        if !running.mounts.is_empty() {
+        if !running.mounts.is_empty() && !shared_storage {
             return Err(Failure::new(
                 "scale",
                 format!(
@@ -763,7 +795,7 @@ impl Deployer {
                 ),
             )
             .with_next_step(
-                "Keep the app's data in a database or object storage instead, then scale it.",
+                "Keep the app's data in a database or object storage instead, or confirm shared storage, then scale it.",
             ));
         }
         let env = container::plan_env(&running.env)?;
@@ -791,7 +823,7 @@ impl Deployer {
         if wanted == 0 {
             return Ok((Vec::new(), None));
         }
-        let (running, env, env_file) = self.plan_from_running(service, release).await?;
+        let (running, env, env_file) = self.plan_from_running(service, release, false).await?;
         let limits = (!running.limits.is_empty()).then_some(&running.limits);
         let admission = admit(service, &release.container, limits).await?;
         let (count, note) = match admission.room {
@@ -812,7 +844,7 @@ impl Deployer {
             image: &running.image,
             env: &env,
             env_file: env_file.as_deref(),
-            volumes: &[],
+            volumes: &running.volume_specs,
             network: running.network.as_deref(),
             container_port,
             limits,
@@ -925,7 +957,9 @@ impl Deployer {
 
     /// Runs the app's live release as `replicas` copies. `elsewhere`: they
     /// are served by another machine's proxy, so nothing is published
-    /// here, and 0 stops them all.
+    /// here, and 0 stops them all. For Compose apps, `compose_service` names
+    /// the stateless service inside the Compose file to scale.
+    #[allow(clippy::too_many_arguments)]
     pub async fn scale(
         &self,
         ctx: &JobContext,
@@ -933,6 +967,8 @@ impl Deployer {
         replicas: u32,
         drain: Option<u32>,
         elsewhere: bool,
+        compose_service: Option<&str>,
+        shared_storage: bool,
     ) -> Result<ScaleResult, Failure> {
         let progress = &ctx.progress;
         let mut cancel = ctx.cancel.clone();
@@ -971,10 +1007,16 @@ impl Deployer {
                 .with_next_step("Deploy it first.")
         })?;
         if release.is_compose() {
-            return Err(
-                Failure::new("scale", "apps run from a Compose file can't be scaled here")
-                    .with_next_step("Set replicas in the Compose file instead."),
-            );
+            let Some(target) = compose_service.map(str::trim).filter(|s| !s.is_empty()) else {
+                return Err(Failure::new(
+                    "scale",
+                    "apps run from a Compose file need a stateless compose service to scale",
+                )
+                .with_next_step("Pick a stateless service in the Compose file, then scale it."));
+            };
+            return self
+                .scale_compose(service, &release, target, replicas, &mut cancel, progress)
+                .await;
         }
         // Stopping them all starts nothing, so needs no health check.
         if !release.http && replicas > 0 {
@@ -1149,7 +1191,9 @@ impl Deployer {
                     "scaling {service} up from {have} to {replicas} copies of release {short}"
                 ))
                 .await;
-            let (running, env, env_file) = self.plan_from_running(service, &release).await?;
+            let (running, env, env_file) = self
+                .plan_from_running(service, &release, shared_storage)
+                .await?;
             let limits = (!running.limits.is_empty()).then_some(&running.limits);
             let mut count = replicas - have;
             let admission = admit(service, &release.container, limits).await?;
@@ -1182,7 +1226,7 @@ impl Deployer {
                 image: &running.image,
                 env: &env,
                 env_file: env_file.as_deref(),
-                volumes: &[],
+                volumes: &running.volume_specs,
                 network: running.network.as_deref(),
                 container_port,
                 limits,
@@ -1382,6 +1426,156 @@ impl Deployer {
             .await;
         Ok(result)
     }
+
+    /// Scales a single stateless service inside a Compose app using
+    /// `docker compose up -d --no-recreate --scale <service>=<replicas>`.
+    async fn scale_compose(
+        &self,
+        service: &str,
+        release: &Release,
+        target: &str,
+        replicas: u32,
+        cancel: &mut watch::Receiver<bool>,
+        progress: &Progress,
+    ) -> Result<ScaleResult, Failure> {
+        if !valid_compose_service(target) {
+            return Err(Failure::new(
+                "scale",
+                format!("{target:?} isn't a valid Compose service name"),
+            ));
+        }
+        if is_database_service(target) {
+            return Err(Failure::new(
+                "scale",
+                format!("{target} looks like a database service and can't be scaled automatically"),
+            )
+            .with_next_step("Pick a stateless web or API service from the Compose file."));
+        }
+        let dir = self.compose_dir(service);
+        if !dir.exists() {
+            return Err(Failure::new(
+                "scale",
+                format!("{service}'s Compose directory is missing on this machine"),
+            )
+            .with_next_step("Deploy the app again first."));
+        }
+        let file = release.compose_file.as_deref().unwrap_or("compose.yaml");
+        let env_file = self.env_file(service, &release.commit);
+        let scale_arg = format!("{target}={replicas}");
+        let mut args: Vec<String> = vec![
+            "compose".into(),
+            "-p".into(),
+            release.container.clone(),
+            "-f".into(),
+            file.into(),
+        ];
+        if env_file.exists() {
+            args.push("--env-file".into());
+            args.push(env_file.to_string_lossy().into_owned());
+        }
+        args.extend([
+            "up".into(),
+            "-d".into(),
+            "--no-recreate".into(),
+            "--scale".into(),
+            scale_arg,
+            target.into(),
+        ]);
+        progress.phase("scale", Some(40)).await;
+        progress
+            .line(format!(
+                "scaling Compose service {target} in {service} to {replicas} {}",
+                copies_word(replicas)
+            ))
+            .await;
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let outcome = daemon_jobs::run_child(
+            "docker",
+            &arg_refs,
+            Some(&dir),
+            &[],
+            Duration::from_secs(180),
+            cancel,
+            progress,
+            None,
+        )
+        .await;
+        if !outcome.success() {
+            return Err(Failure::new(
+                "scale",
+                format!("docker compose failed to scale {target} to {replicas}"),
+            )
+            .with_output(outcome.tail().to_vec()));
+        }
+        progress
+            .line(format!(
+                "Compose service {target} in {service} runs as {replicas} {} now",
+                copies_word(replicas)
+            ))
+            .await;
+        Ok(ScaleResult {
+            service: service.to_string(),
+            commit: release.commit.clone(),
+            port: release.port,
+            replicas,
+            wanted: replicas,
+            copies: Vec::new(),
+            started: Vec::new(),
+            stopped: Vec::new(),
+            note: Some(format!("Scaled Compose service {target} to {replicas}.")),
+            memory: None,
+        })
+    }
+}
+
+/// Whether `name` is a safe Compose service name.
+pub fn valid_compose_service(name: &str) -> bool {
+    let mut chars = name.chars();
+    (1..=63).contains(&name.len())
+        && matches!(chars.next(), Some(c) if c.is_ascii_alphanumeric())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// Whether a Compose service name looks like a database or stateful datastore.
+pub fn is_database_service(name: &str) -> bool {
+    const DATABASE_TOKENS: &[&str] = &[
+        "postgres",
+        "postgresql",
+        "pgsql",
+        "pg",
+        "mysql",
+        "mariadb",
+        "redis",
+        "valkey",
+        "mongo",
+        "mongodb",
+        "memcached",
+        "clickhouse",
+        "influxdb",
+        "cockroach",
+        "cassandra",
+        "elasticsearch",
+        "opensearch",
+        "sqlite",
+        "db",
+        "database",
+    ];
+    let lower = name.to_ascii_lowercase();
+    if DATABASE_TOKENS.contains(&lower.as_str()) {
+        return true;
+    }
+    lower
+        .split(['-', '_', '.'])
+        .any(|token| DATABASE_TOKENS.contains(&token))
+}
+
+#[derive(Debug)]
+pub struct EdgeUpstreams<'a> {
+    pub edge: bool,
+    pub domains: &'a [String],
+    pub tls_mode: Option<&'a str>,
+    pub dns_provider: Option<&'a str>,
+    pub env: &'a BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1496,32 +1690,44 @@ impl Deployer {
 
     /// Sends the app's site here to its copies on other machines too.
     /// `networks` is this machine's address on each project network it's
-    /// in, like 10.88.3.2/24: every copy must be another machine on one.
+    /// in, like 10.88.3.2/24: every remote copy must be another machine on one.
+    /// When `options.edge` is true, this machine acts as an edge/multi-entry
+    /// proxy and may also list local loopback copies (`127.0.0.1:<port>`).
     pub async fn upstreams(
         &self,
         ctx: &JobContext,
         service: &str,
         remote: &[String],
         networks: &[String],
+        options: &EdgeUpstreams<'_>,
     ) -> Result<UpstreamsResult, Failure> {
-        if let Some(bad) = remote
-            .iter()
-            .find(|a| !crate::proxy::on_network(a, networks))
-        {
-            let on = if networks.is_empty() {
-                "this machine is on no project network".to_string()
-            } else {
-                format!(
-                    "this machine's project networks are {}",
-                    networks.join(", ")
+        let mut local_ports = Vec::new();
+        let mut wireguard = Vec::new();
+        for addr in remote {
+            if options.edge {
+                if let Some(port) = crate::proxy::valid_local_upstream(addr) {
+                    local_ports.push(port);
+                    continue;
+                }
+            }
+            if !crate::proxy::on_network(addr, networks) {
+                let on = if networks.is_empty() {
+                    "this machine is on no project network".to_string()
+                } else {
+                    format!(
+                        "this machine's project networks are {}",
+                        networks.join(", ")
+                    )
+                };
+                return Err(Failure::new(
+                    "upstreams",
+                    format!("{addr} isn't another machine on this machine's project network: {on}"),
                 )
-            };
-            return Err(Failure::new(
-                "upstreams",
-                format!("{bad} isn't another machine on this machine's project network: {on}"),
-            )
-            .with_next_step("Put both machines on the project's network, then scale again."));
+                .with_next_step("Put both machines on the project's network, then scale again."));
+            }
+            wireguard.push(addr.clone());
         }
+
         let progress = &ctx.progress;
         let mut cancel = ctx.cancel.clone();
         let until = std::time::Instant::now() + super::deploy_budget(ctx.timeout);
@@ -1533,21 +1739,83 @@ impl Deployer {
                 "this machine uses an external proxy, so ServerOS can't share its requests with other machines",
             ));
         }
-        if !remote.is_empty() {
+
+        if options.edge {
+            if options.tls_mode == Some("origin_ca") {
+                if let (Some(cert), Some(key)) = (
+                    options.env.get("SERVEROS_ORIGIN_CERT"),
+                    options.env.get("SERVEROS_ORIGIN_KEY"),
+                ) {
+                    if !cert.trim().is_empty() && !key.trim().is_empty() {
+                        proxy.write_origin_cert(service, cert, key)?;
+                        progress
+                            .line(format!("installed Origin CA certificate for {service}"))
+                            .await;
+                    }
+                }
+            } else if matches!(options.tls_mode, Some("dns01" | "dns_01"))
+                && options.dns_provider.is_some()
+            {
+                progress
+                    .line(format!(
+                        "TLS mode set to ACME DNS-01 via {} for {service}",
+                        options.dns_provider.unwrap_or_default()
+                    ))
+                    .await;
+            }
+            let active =
+                !options.domains.is_empty() && (!local_ports.is_empty() || !wireguard.is_empty());
+            if active {
+                proxy.ensure_installed(&mut cancel, progress).await?;
+                proxy.ensure_import()?;
+            }
+            let https = match options.tls_mode {
+                Some("tunnel") => Some(false),
+                _ => Some(true),
+            };
+            progress
+                .line(if active {
+                    format!(
+                        "{service}'s edge site routes {} to {} upstream(s)",
+                        options.domains.join(", "),
+                        local_ports.len() + wireguard.len()
+                    )
+                } else {
+                    format!("removing {service}'s edge site from this machine")
+                })
+                .await;
+            proxy
+                .publish_edge(
+                    service,
+                    options.domains,
+                    &local_ports,
+                    &wireguard,
+                    https,
+                    &mut cancel,
+                    progress,
+                )
+                .await?;
+            return Ok(UpstreamsResult {
+                service: service.to_string(),
+                remote: remote.to_vec(),
+            });
+        }
+
+        if !wireguard.is_empty() {
             proxy.ensure_installed(&mut cancel, progress).await?;
         }
         progress
-            .line(if remote.is_empty() {
+            .line(if wireguard.is_empty() {
                 format!("{service}'s site sends nothing to other machines now")
             } else {
                 format!(
                     "{service}'s site also sends requests to {} on other machines",
-                    remote.join(", ")
+                    wireguard.join(", ")
                 )
             })
             .await;
         proxy
-            .set_remote(service, remote, &mut cancel, progress)
+            .set_remote(service, &wireguard, &mut cancel, progress)
             .await?;
         Ok(UpstreamsResult {
             service: service.to_string(),
@@ -2052,5 +2320,46 @@ mod tests {
                 "serveros-shop-c12345678901-c2".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn read_only_mounts_do_not_block_scaling_and_keep_ro_spec() {
+        let with_ro = r#"[{
+            "Config": {"Image": "x", "Env": null},
+            "Mounts": [
+                {"Type": "volume", "Name": "serveros-shop-assets", "Source": "/var/lib/docker/volumes/a", "Destination": "/assets", "RW": false},
+                {"Type": "bind", "Source": "/srv/config", "Destination": "/etc/app", "RW": false}
+            ],
+            "HostConfig": {},
+            "NetworkSettings": {"Networks": {"bridge": {}}}
+        }]"#;
+        let running = parse_running(with_ro, "null").unwrap();
+        assert!(running.mounts.is_empty());
+        assert_eq!(
+            running.volume_specs,
+            vec![
+                ("serveros-shop-assets".to_string(), "/assets:ro".to_string()),
+                ("/srv/config".to_string(), "/etc/app:ro".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn compose_service_names_are_validated_and_databases_blocked() {
+        assert!(valid_compose_service("web"));
+        assert!(valid_compose_service("api-v2"));
+        assert!(valid_compose_service("worker_1.0"));
+        assert!(!valid_compose_service(""));
+        assert!(!valid_compose_service("-bad"));
+        assert!(!valid_compose_service("bad name"));
+        assert!(!valid_compose_service("bad;rm"));
+
+        assert!(is_database_service("postgres"));
+        assert!(is_database_service("app-redis"));
+        assert!(is_database_service("primary_mysql"));
+        assert!(is_database_service("db"));
+        assert!(!is_database_service("web"));
+        assert!(!is_database_service("api"));
+        assert!(!is_database_service("worker"));
     }
 }
