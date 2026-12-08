@@ -220,6 +220,7 @@ impl Client {
             .ok_or_else(|| HttpError::Url(url.into()))?
             .to_string();
         let port = parsed.port().unwrap_or(443);
+        let host_header = host_header(url).ok_or_else(|| HttpError::Url(url.into()))?;
         let path = match parsed.query() {
             Some(q) => format!("{}?{}", parsed.path(), q),
             None => parsed.path().to_string(),
@@ -252,7 +253,7 @@ impl Client {
                 })?;
 
             let mut request = format!(
-                "{method} {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {}\r\nAccept: application/json, */*\r\nConnection: close\r\n",
+                "{method} {path} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: {}\r\nAccept: application/json, */*\r\nConnection: close\r\n",
                 self.user_agent
             );
 
@@ -393,6 +394,20 @@ fn interleave(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
         out.extend(other.pop());
     }
     out
+}
+
+/// The `Host` header [`Client`] sends for `url`: the port is named unless
+/// it's the scheme's default (RFC 9110, section 7.2), and an IPv6 address
+/// keeps its brackets. A request signature that covers `host` has to be
+/// made over exactly this.
+pub fn host_header(url: &str) -> Option<String> {
+    let parsed = Url::parse(url).ok()?;
+    let host = parsed.host_str()?;
+
+    Some(match parsed.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    })
 }
 
 fn host_of(url: &str) -> String {
@@ -627,9 +642,28 @@ mod tests {
         let (head, got) = received.await.unwrap();
         assert_eq!(response.status, 200);
         assert!(head.starts_with("PUT /bucket/key HTTP/1.1\r\n"));
+        assert!(head.contains(&format!("\r\nHost: localhost:{port}\r\n")));
         assert!(head.contains("x-amz-content-sha256: abc\r\n"));
         assert_eq!(got.len(), body.len());
         assert!(got == body, "the file arrived changed");
+    }
+
+    #[test]
+    fn the_host_header_names_the_port_only_when_it_is_not_the_default() {
+        for (url, host) in [
+            ("https://s3.example.test/b/k", "s3.example.test"),
+            ("https://s3.example.test:443/b/k", "s3.example.test"),
+            ("https://s3.example.test:9000/b/k", "s3.example.test:9000"),
+            ("https://s3.example.test:80/", "s3.example.test:80"),
+            ("http://s3.example.test:80/", "s3.example.test"),
+            ("http://s3.example.test:443/", "s3.example.test:443"),
+            ("https://192.0.2.1:9000/", "192.0.2.1:9000"),
+            ("https://[2001:db8::1]/", "[2001:db8::1]"),
+            ("https://[2001:db8::1]:443/", "[2001:db8::1]"),
+            ("https://[2001:db8::1]:9000/", "[2001:db8::1]:9000"),
+        ] {
+            assert_eq!(host_header(url).as_deref(), Some(host), "{url}");
+        }
     }
 
     #[test]
