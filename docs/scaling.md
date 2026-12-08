@@ -230,9 +230,12 @@ fails if an old release's container won't stop. Until then, a
 { "type": "upstreams", "service": "shop", "remote": ["10.64.3.3:23104", "10.64.3.4:23200"] }
 ```
 
-Sends the app's site to these copies too, beside its own. Each is an IPv4
-address in 10.0.0.0/8, 100.64.0.0/10 or 192.168.0.0/16 and a port; anything
-else is refused. The list replaces the one before, and empty takes them all
+Sends the app's site to these copies too, beside its own. Each is another
+machine's address on a project network this machine is in (in the subnet of
+its own address there, like 10.64.3.0/24 for 10.64.3.2/24, and not its own
+address or the subnet's first or last) and a port; anything else is refused,
+so a mistake can't send a domain's visitors to anything else on the private
+network. The list replaces the one before, and empty takes them all
 out. The site's first line keeps it (`remote=…`), so a deploy, a scale or a
 switch on this machine rewrites the site with it, and only `upstreams`
 changes it. It waits for a deploy, rollback or scale of the app to finish.

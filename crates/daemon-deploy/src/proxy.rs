@@ -414,6 +414,40 @@ pub fn valid_remote(address: &str) -> bool {
             .is_ok_and(|p| p > 0 && p.to_string() == port)
 }
 
+/// Whether `address` is another machine on one of this machine's project
+/// networks: a `valid_remote` whose IP is in the subnet of one of
+/// `networks` (this machine's addresses on them, like 10.88.3.2/24), and
+/// is neither this machine's own address nor the subnet's first or last.
+/// So a mistake can't point a public domain at anything else internal.
+pub fn on_network(address: &str, networks: &[String]) -> bool {
+    if !valid_remote(address) {
+        return false;
+    }
+    let Some(Ok(ip)) = address
+        .rsplit_once(':')
+        .map(|(ip, _)| ip.parse::<std::net::Ipv4Addr>())
+    else {
+        return false;
+    };
+    networks
+        .iter()
+        .filter_map(|n| own_address(n))
+        .any(|(own, prefix)| {
+            let mask = u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0);
+            let (ip, own) = (u32::from(ip), u32::from(own));
+            let host = ip & !mask;
+            ip & mask == own & mask && ip != own && (prefix >= 31 || (host != 0 && host != !mask))
+        })
+}
+
+/// This machine's address on a network and the subnet's prefix length,
+/// from `10.88.3.2/24`.
+fn own_address(text: &str) -> Option<(std::net::Ipv4Addr, u8)> {
+    let (ip, prefix) = text.split_once('/')?;
+    let prefix = prefix.parse::<u8>().ok().filter(|p| (1..=32).contains(p))?;
+    Some((ip.parse().ok()?, prefix))
+}
+
 /// ` remote=10.88.3.3:23104,…` for a site with copies on other machines.
 fn remote_part(remote: &[String]) -> String {
     if remote.is_empty() {
@@ -4625,6 +4659,46 @@ mod tests {
         ] {
             assert!(!valid_remote(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn remote_upstreams_are_only_other_machines_on_this_machines_networks() {
+        let networks = vec!["10.64.9.2/24".to_string(), "192.168.40.1/30".to_string()];
+        for good in ["10.64.9.3:23104", "10.64.9.254:80", "192.168.40.2:20000"] {
+            assert!(on_network(good, &networks), "{good}");
+        }
+        for bad in [
+            // Private, but not on a network this machine is in.
+            "10.64.10.3:23104",
+            "10.0.0.5:80",
+            "100.64.0.9:80",
+            "192.168.1.2:20000",
+            "192.168.40.5:80",
+            // This machine, and the subnet's first and last addresses.
+            "10.64.9.2:23104",
+            "10.64.9.0:80",
+            "10.64.9.255:80",
+            "192.168.40.3:80",
+            // Not an address and port at all.
+            "8.8.8.8:80",
+            "10.64.9.3",
+            "10.64.9.3:0",
+            "10.64.9.3:023104",
+        ] {
+            assert!(!on_network(bad, &networks), "{bad}");
+        }
+        // On no network, nothing is.
+        assert!(!on_network("10.64.9.3:23104", &[]));
+        // A stored address that doesn't parse is skipped, not trusted.
+        for broken in ["10.64.9.2", "10.64.9.2/0", "10.64.9.2/33", "nope/24"] {
+            assert!(
+                !on_network("10.64.9.3:23104", &[broken.to_string()]),
+                "{broken}"
+            );
+        }
+        // A /31 or /32 has no network or broadcast address to skip.
+        assert!(on_network("10.64.9.3:80", &["10.64.9.2/31".to_string()]));
+        assert!(!on_network("10.64.9.3:80", &["10.64.9.2/32".to_string()]));
     }
 
     #[test]

@@ -281,6 +281,13 @@ check "b answers with 2 ports" sh -c "[ \$(echo $B_PORTS | wc -w) = 2 ]"
 EXPOSE_b=$B_PORTS
 check "b offers them on the network" succeeded "$(network_up b)"
 check "a reaches b's copy over the network" m a curl -fsS --max-time 5 http://${ADDR[b]}:${B_PORTS%% *}/up
+# Private, but not on a network a is in (10.64.9.0/24), and a itself.
+for off in 10.64.10.3:${B_PORTS%% *} 192.168.1.3:${B_PORTS%% *} ${ADDR[a]}:${B_PORTS%% *}; do
+    answer=$(job a "$(upstreams "$off")")
+    check "a refuses $off, not another machine on its network" state_is failed "$answer"
+    check "saying so" json_has "$answer" .error.message "project network"
+done
+check "a's site still sends to nothing else" site_lacks "remote="
 answer=$(job a "$(upstreams $(addresses b $B_PORTS))")
 check "a's proxy sends to b's copies too" succeeded "$answer"
 check "a's site lists b's copies" site_has "remote=${ADDR[b]}:"

@@ -1495,12 +1495,33 @@ impl Deployer {
     }
 
     /// Sends the app's site here to its copies on other machines too.
+    /// `networks` is this machine's address on each project network it's
+    /// in, like 10.88.3.2/24: every copy must be another machine on one.
     pub async fn upstreams(
         &self,
         ctx: &JobContext,
         service: &str,
         remote: &[String],
+        networks: &[String],
     ) -> Result<UpstreamsResult, Failure> {
+        if let Some(bad) = remote
+            .iter()
+            .find(|a| !crate::proxy::on_network(a, networks))
+        {
+            let on = if networks.is_empty() {
+                "this machine is on no project network".to_string()
+            } else {
+                format!(
+                    "this machine's project networks are {}",
+                    networks.join(", ")
+                )
+            };
+            return Err(Failure::new(
+                "upstreams",
+                format!("{bad} isn't another machine on this machine's project network: {on}"),
+            )
+            .with_next_step("Put both machines on the project's network, then scale again."));
+        }
         let progress = &ctx.progress;
         let mut cancel = ctx.cancel.clone();
         let until = std::time::Instant::now() + super::deploy_budget(ctx.timeout);
