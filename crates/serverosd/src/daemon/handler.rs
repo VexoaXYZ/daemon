@@ -81,8 +81,74 @@ fn deploy_secrets(spec: &daemon_protocol::DeploySpec) -> Vec<String> {
         .chain(spec.build.iter().flat_map(|b| b.args.values().cloned()))
         .chain(spec.repo_token.iter().map(|t| t.0.clone()))
         .chain(spec.registries.iter().map(|r| r.password.0.clone()))
+        .chain(wrap_tokens(spec))
         .filter(|s| !s.is_empty())
         .collect()
+}
+
+/// Every value fetched from OpenBao, to scrub from the log: all of them,
+/// whatever their names, and a value over several lines (a PEM key) line
+/// by line too, since that's how it would turn up.
+fn fetched_secrets(values: &std::collections::BTreeMap<String, String>) -> Vec<String> {
+    values
+        .values()
+        .flat_map(|value| {
+            let lines = value
+                .lines()
+                .map(|line| line.trim().to_string())
+                .filter(|_| value.contains('\n'));
+            std::iter::once(value.clone()).chain(lines)
+        })
+        .collect()
+}
+
+/// Takes in the settings fetched from OpenBao: every value is scrubbed
+/// from the job's log from here on, before anything can print it, and
+/// they join the deploy's settings.
+async fn take_in_secrets(
+    progress: &daemon_jobs::Progress,
+    spec: &mut daemon_protocol::DeploySpec,
+    values: std::collections::BTreeMap<String, String>,
+) {
+    progress.add_secrets(fetched_secrets(&values));
+    progress
+        .line(format!("{} setting(s) read from OpenBao", values.len()))
+        .await;
+    spec.env.extend(values);
+}
+
+/// The event for a one-time token OpenBao turned down before it ran out:
+/// someone else unwrapped it first, so the panel can show it apart from
+/// a failed deploy. It names the settings, never a value or a token.
+fn secret_token_used(service: &str, host: &str, settings: &[String]) -> daemon_protocol::Event {
+    daemon_protocol::Event {
+        kind: daemon_protocol::EventKind::SecretTokenUsed,
+        severity: daemon_protocol::Severity::Warning,
+        summary: format!(
+            "A one-time OpenBao token for {} was already used before this machine could unwrap it",
+            settings.join(", ")
+        ),
+        detail: Some(format!(
+            "OpenBao at {host} turned the token down before it ran out, so something else unwrapped it first. The deploy of {service} stopped before anything was built."
+        )),
+        service: Some(service.to_string()),
+        data: [
+            ("host".to_string(), host.to_string()),
+            ("settings".to_string(), settings.join(",")),
+        ]
+        .into_iter()
+        .collect(),
+        suggested_action: Some(
+            "Look in OpenBao's audit log for who unwrapped it, then deploy again.".into(),
+        ),
+    }
+}
+
+/// The one-time tokens a deploy's secret settings are fetched with.
+fn wrap_tokens(spec: &daemon_protocol::DeploySpec) -> impl Iterator<Item = String> + '_ {
+    spec.secrets
+        .iter()
+        .flat_map(|s| s.wraps.iter().map(|w| w.token.0.clone()))
 }
 
 /// What's scrubbed from a deploy's log: the token and registry passwords
@@ -99,6 +165,7 @@ fn deploy_log_secrets(spec: &daemon_protocol::DeploySpec) -> Vec<String> {
         .into_iter()
         .chain(spec.repo_token.iter().map(|t| t.0.clone()))
         .chain(spec.registries.iter().map(|r| r.password.0.clone()))
+        .chain(wrap_tokens(spec))
         .filter(|s| !s.is_empty())
         .collect()
 }
@@ -800,12 +867,47 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
             Ok(serde_json::to_value(result).unwrap_or(Value::Null))
         }
 
-        Job::Deploy(spec) => {
+        Job::Deploy(mut spec) => {
             let workspace = app.paths.jobs_dir().join(ctx.id.to_string());
             let grant = authorize(Operation::Deploy(DeployOp::Build {
                 service: spec.service.clone(),
                 workspace,
             }))?;
+            // Settings kept in the workspace's OpenBao are fetched first, so
+            // a token that ran out stops the deploy before anything is
+            // snapshotted or built. From here they are settings like any
+            // other, and every value is scrubbed from the log.
+            if let Some(refs) = spec.secrets.take() {
+                use daemon_deploy::secrets;
+                ctx.progress.phase("env", Some(2)).await;
+                // Read again for each answer: a few slow calls can
+                // outlast a token, and that isn't someone else using it.
+                let now = || time::OffsetDateTime::now_utc().unix_timestamp();
+                // Checked before actions.log names anything from it.
+                if let Err(failure) = secrets::check(&refs, &spec.env, now()) {
+                    grant.finish(&Err(failure.clone()), None);
+                    return Err(failure);
+                }
+                let host = secrets::host(&refs.address).unwrap_or_default().to_string();
+                let reading = authorize(Operation::Deploy(DeployOp::ReadSecrets {
+                    service: spec.service.clone(),
+                    host: host.clone(),
+                    settings: secrets::settings(&refs),
+                }))?;
+                let resolved = secrets::resolve(&refs, now).await;
+                reading.finish(&resolved.as_ref().map(|_| ()).map_err(|u| &u.failure), None);
+                match resolved {
+                    Ok(values) => take_in_secrets(&ctx.progress, &mut spec, values).await,
+                    Err(unresolved) => {
+                        if !unresolved.used.is_empty() {
+                            app.raise(secret_token_used(&spec.service, &host, &unresolved.used))
+                                .await;
+                        }
+                        grant.finish(&Err(unresolved.failure.clone()), None);
+                        return Err(unresolved.failure);
+                    }
+                }
+            }
             // Snapshot what this deploy replaces, so it can be rolled back
             // with its data. If that fails, nothing is deployed.
             let mut snapshots = Vec::new();
@@ -1901,6 +2003,193 @@ mod secret_tests {
         let mut secrets = deploy_secrets(&spec);
         secrets.sort();
         assert_eq!(secrets, ["base64:k", "ghp_secret", "ghs_token"]);
+    }
+
+    /// Runs a deploy the way the real handler keeps its secrets: the same
+    /// lists of what to scrub, and the same way fetched values are taken
+    /// in. Then it prints every token and value it has.
+    struct FetchingDeploy;
+
+    impl daemon_jobs::Handler for FetchingDeploy {
+        fn handle(&self, ctx: daemon_jobs::JobContext) -> daemon_jobs::HandlerFuture {
+            Box::pin(async move {
+                let daemon_protocol::Job::Deploy(mut spec) = ctx.command.job.clone() else {
+                    unreachable!()
+                };
+                let refs = spec.secrets.take().unwrap();
+                let fetched = std::collections::BTreeMap::from([
+                    ("DB_PASSWORD".to_string(), "fetched-db-pass".to_string()),
+                    ("API_KEY".to_string(), "sk-fetched-key".to_string()),
+                    ("MODE".to_string(), "live".to_string()),
+                ]);
+                super::take_in_secrets(&ctx.progress, &mut spec, fetched).await;
+                for wrap in &refs.wraps {
+                    ctx.progress
+                        .line(format!("unwrapping {}", wrap.token.0))
+                        .await;
+                }
+                ctx.progress
+                    .line(format!(
+                        "cloning with {}",
+                        spec.repo_token.as_ref().unwrap().0
+                    ))
+                    .await;
+                for (name, value) in &spec.env {
+                    ctx.progress.line(format!("{name}={value}")).await;
+                }
+                Ok(serde_json::Value::Null)
+            })
+        }
+
+        fn known_secrets(&self, job: &daemon_protocol::Job) -> Vec<String> {
+            match job {
+                daemon_protocol::Job::Deploy(spec) => deploy_secrets(spec),
+                _ => Vec::new(),
+            }
+        }
+
+        fn log_secrets(&self, job: &daemon_protocol::Job) -> Vec<String> {
+            match job {
+                daemon_protocol::Job::Deploy(spec) => super::deploy_log_secrets(spec),
+                _ => Vec::new(),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn tokens_and_fetched_values_never_reach_state_db_or_the_log() {
+        let state = std::sync::Arc::new(daemon_state::State::in_memory().unwrap());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+        let runner = daemon_jobs::Runner::new(
+            std::sync::Arc::clone(&state),
+            std::sync::Arc::new(FetchingDeploy),
+            tx,
+            std::time::Duration::from_secs(5),
+        );
+        let job: daemon_protocol::Job = serde_json::from_value(serde_json::json!({
+            "type": "deploy",
+            "service": "web",
+            "commit": "abc",
+            "env": {"APP_ENV": "production"},
+            "repo_token": "ghs_repo_token_1",
+            "secrets": {
+                "address": "https://bao.example.com:8200",
+                "wraps": [
+                    {"token": "hvs.wrap-one", "expires_at": 1800000300, "env": {"DB_PASSWORD": "password"}},
+                    {"token": "hvs.wrap-two", "env": {"API_KEY": "key", "MODE": "mode"}},
+                ],
+            },
+        }))
+        .unwrap();
+        let id = uuid::Uuid::new_v4();
+        runner
+            .submit(
+                id,
+                daemon_protocol::Command {
+                    actor: daemon_protocol::Actor {
+                        kind: daemon_protocol::ActorKind::User,
+                        name: "someone".into(),
+                        id: None,
+                        via: None,
+                        client: None,
+                        tool: None,
+                        call: None,
+                    },
+                    confirmed: true,
+                    timeout_secs: None,
+                    job,
+                },
+            )
+            .await;
+        let mut sent = Vec::new();
+        while let Some(update) = rx.recv().await {
+            sent.extend(update.log);
+            if update.state.is_terminal() {
+                assert_eq!(update.state, daemon_protocol::JobState::Succeeded);
+                break;
+            }
+        }
+
+        let record = state.job(id).unwrap().unwrap();
+        let never = [
+            "hvs.wrap-one",
+            "hvs.wrap-two",
+            "ghs_repo_token_1",
+            "fetched-db-pass",
+            "sk-fetched-key",
+        ];
+        for secret in never {
+            assert!(
+                !record.payload.contains(secret),
+                "{secret} in {}",
+                record.payload
+            );
+            assert!(!record.log.contains(secret), "{secret} in {}", record.log);
+            assert!(
+                !sent.iter().any(|l| l.contains(secret)),
+                "{secret} in {sent:?}"
+            );
+        }
+        // Every fetched value is scrubbed whatever its name, down to the
+        // shortest the log scrubs (4 characters); plain settings stay.
+        assert!(record.log.contains("MODE=[redacted]"), "{}", record.log);
+        assert!(record.log.contains("APP_ENV=production"), "{}", record.log);
+        assert!(
+            record.log.contains("unwrapping [redacted]"),
+            "{}",
+            record.log
+        );
+        // The job as kept still says where its secrets came from.
+        assert!(record.payload.contains("bao.example.com:8200"));
+    }
+
+    #[test]
+    fn the_used_token_event_names_settings_and_never_a_token() {
+        let event = super::secret_token_used(
+            "web",
+            "bao.example.com:8200",
+            &["API_KEY".to_string(), "DB_PASSWORD".to_string()],
+        );
+        assert_eq!(event.kind, daemon_protocol::EventKind::SecretTokenUsed);
+        assert_eq!(event.service.as_deref(), Some("web"));
+        assert_eq!(event.data["settings"], "API_KEY,DB_PASSWORD");
+        assert_eq!(event.data["host"], "bao.example.com:8200");
+        assert!(event.summary.contains("API_KEY, DB_PASSWORD"));
+        let wire = serde_json::to_value(&event).unwrap();
+        assert_eq!(wire["kind"], "secret_token_used");
+    }
+
+    #[test]
+    fn a_deploy_s_one_time_tokens_and_fetched_values_are_secrets() {
+        let spec: daemon_protocol::DeploySpec = serde_json::from_value(serde_json::json!({
+            "service": "web",
+            "commit": "abc",
+            "env": {"APP_ENV": "production"},
+            "secrets": {
+                "address": "https://bao.example.com:8200",
+                "wraps": [
+                    {"token": "hvs.wrap-one", "env": {"DB_PASSWORD": "password"}},
+                    {"token": "hvs.wrap-two", "env": {"API_KEY": "key"}},
+                ],
+            },
+        }))
+        .unwrap();
+        // Scrubbed from the job state.db keeps, and from its log.
+        for list in [deploy_secrets(&spec), super::deploy_log_secrets(&spec)] {
+            assert!(list.iter().any(|s| s == "hvs.wrap-one"), "{list:?}");
+            assert!(list.iter().any(|s| s == "hvs.wrap-two"), "{list:?}");
+        }
+
+        let fetched = super::fetched_secrets(&std::collections::BTreeMap::from([
+            ("MODE".to_string(), "live".to_string()),
+            (
+                "SIGNING_PEM".to_string(),
+                "-----BEGIN X-----\n  QUJDREVGR0hJSktM\n-----END X-----".to_string(),
+            ),
+        ]));
+        for scrubbed in ["live", "QUJDREVGR0hJSktM", "-----BEGIN X-----"] {
+            assert!(fetched.iter().any(|s| s == scrubbed), "{scrubbed}");
+        }
     }
 
     #[test]

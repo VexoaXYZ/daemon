@@ -112,6 +112,14 @@ pub enum DeployOp {
         service: String,
         path: PathBuf,
     },
+    /// Fetch a deploy's secret settings from the OpenBao the panel named,
+    /// by unwrapping the single-use tokens it sent. `settings` are their
+    /// names, never a value.
+    ReadSecrets {
+        service: String,
+        host: String,
+        settings: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -182,6 +190,7 @@ impl Operation {
                 DeployOp::WriteEnvFile { .. } => "deploy.env",
                 DeployOp::Rollback { .. } => "deploy.rollback",
                 DeployOp::Release { .. } => "deploy.release",
+                DeployOp::ReadSecrets { .. } => "deploy.secrets",
             },
             Operation::Data(d) => match d {
                 DataOp::Snapshot { .. } => "backup.create",
@@ -252,6 +261,11 @@ impl Operation {
                     format!("{service} {}", path.display())
                 }
                 DeployOp::ObtainCertificate { domains } => domains.join(","),
+                DeployOp::ReadSecrets {
+                    service,
+                    host,
+                    settings,
+                } => format!("{service} {} from {host}", settings.join(",")),
             },
             Operation::Data(d) => match d {
                 DataOp::Snapshot { service } | DataOp::UploadSnapshot { service } => {

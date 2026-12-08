@@ -1,7 +1,7 @@
 use daemon_core::redact::redact;
 use daemon_protocol::{JobState, JobUpdate};
 use daemon_state::State;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -20,7 +20,7 @@ pub struct Progress {
     job_id: Uuid,
     state: Arc<State>,
     updates: mpsc::Sender<JobUpdate>,
-    known_secrets: Arc<Vec<String>>,
+    known_secrets: Arc<RwLock<Vec<String>>>,
     /// Lines that didn't fit in the channel yet: they go out with the
     /// next update, so the panel's copy of the log has every line.
     held: Arc<Mutex<Vec<String>>>,
@@ -37,7 +37,7 @@ impl Progress {
             job_id,
             state,
             updates,
-            known_secrets: Arc::new(known_secrets),
+            known_secrets: Arc::new(RwLock::new(known_secrets)),
             held: Arc::default(),
         }
     }
@@ -132,8 +132,20 @@ impl Progress {
     /// A line with secrets taken out: the usual patterns, and the values this
     /// job was told are secret.
     pub fn scrub(&self, line: &str) -> String {
-        let known: Vec<&str> = self.known_secrets.iter().map(String::as_str).collect();
+        let known = self.known_secrets.read().unwrap_or_else(|p| p.into_inner());
+        let known: Vec<&str> = known.iter().map(String::as_str).collect();
         daemon_core::redact::redact_known(&redact(line), &known)
+    }
+
+    /// More values to take out of every line from here on: ones the job
+    /// only learned while running (a secret it fetched), so they weren't
+    /// known when it was submitted.
+    pub fn add_secrets(&self, values: impl IntoIterator<Item = String>) {
+        let mut known = self
+            .known_secrets
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        known.extend(values.into_iter().filter(|v| !v.is_empty()));
     }
 
     /// A live update. One with log lines waits a moment for room and is
@@ -155,6 +167,36 @@ impl Progress {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_secret_learned_while_running_is_scrubbed_from_then_on() {
+        let state = Arc::new(State::in_memory().unwrap());
+        let id = Uuid::new_v4();
+        state.record_job(id, "test", "test", "{}").unwrap();
+        let (tx, mut rx) = mpsc::channel(4);
+        let progress = Progress::new(id, Arc::clone(&state), tx, vec![]);
+        let held_elsewhere = progress.clone();
+
+        assert_eq!(
+            progress.scrub("connecting with fetched-value-1"),
+            "connecting with fetched-value-1"
+        );
+        progress.add_secrets(["fetched-value-1".to_string(), String::new()]);
+
+        // Every copy of the job's progress scrubs it, so output tails do too.
+        assert_eq!(
+            held_elsewhere.scrub("connecting with fetched-value-1"),
+            "connecting with [redacted]"
+        );
+        progress.line("connecting with fetched-value-1").await;
+        assert_eq!(rx.recv().await.unwrap().log, ["connecting with [redacted]"]);
+        assert!(!state
+            .job(id)
+            .unwrap()
+            .unwrap()
+            .log
+            .contains("fetched-value-1"));
+    }
 
     #[tokio::test]
     async fn lines_that_do_not_fit_go_out_with_the_next_update() {

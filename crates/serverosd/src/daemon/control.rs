@@ -87,6 +87,7 @@ fn hello(app: &App) -> Hello {
         error_reports: Some(config.error_reports.enabled),
         pinned_version: Some(config.updates.pinned_version.clone()),
         proxy: Some(config.integrations.proxy.name().to_string()),
+        deploy_secrets: Some(true),
     }
 }
 

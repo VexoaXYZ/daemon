@@ -52,6 +52,12 @@ pub struct Hello {
     /// switch proxies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<String>,
+    /// Whether deploys can carry `secrets` (OpenBao response-wrapping
+    /// tokens) and have them unwrapped here. Missing from daemons that
+    /// would ignore the field and deploy without those settings, so the
+    /// panel only sends it when this is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deploy_secrets: Option<bool>,
 }
 
 /// What the panel decides for a machine: each one present is applied and
@@ -735,6 +741,9 @@ pub enum EventKind {
     DaemonRestarted,
     ClockSkew,
     PreExisting,
+    /// A deploy's one-time OpenBao token was turned down before it ran
+    /// out: someone else unwrapped it first.
+    SecretTokenUsed,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -1351,6 +1360,11 @@ pub struct DeploySpec {
     /// installation token), sent fresh with each deploy and never stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo_token: Option<RepoToken>,
+    /// Settings whose values the daemon fetches from the workspace's
+    /// OpenBao as the deploy starts, so the panel never holds them. Sent
+    /// fresh with each deploy and never stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secrets: Option<SecretRefs>,
     /// The reverse proxy the machine should serve its domains with
     /// (caddy, nginx, apache or traefik). When it isn't the one in use,
     /// the deploy moves every site on the machine over to it first.
@@ -1620,6 +1634,53 @@ pub struct RepoToken(pub String);
 impl std::fmt::Debug for RepoToken {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("RepoToken([redacted])")
+    }
+}
+
+/// Where a deploy's secret settings come from: an OpenBao, and one
+/// single-use response-wrapping token per secret. The panel asks OpenBao
+/// to wrap each secret it would have read, so it gets a token instead of
+/// the values, and only the machine that unwraps one ever sees them.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SecretRefs {
+    /// The OpenBao's API address, like `https://bao.example.com:8200`.
+    pub address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    /// The key-value mount's version, 1 or 2: it decides where the keys
+    /// sit in what a token unwraps to.
+    #[serde(default = "default_kv_version")]
+    pub kv: u8,
+    pub wraps: Vec<SecretWrap>,
+}
+
+fn default_kv_version() -> u8 {
+    2
+}
+
+/// One wrapped secret, and the settings filled from it: setting name to
+/// the key in the secret.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SecretWrap {
+    pub token: WrapToken,
+    /// When the token runs out, in Unix seconds: OpenBao's `creation_time`
+    /// plus `ttl` from the `wrap_info` it answered the panel with. A token
+    /// OpenBao turns down before then was used by someone else, which is
+    /// worth an event of its own; after it, it only ran out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    pub env: BTreeMap<String, String>,
+}
+
+/// A response-wrapping token. Its Debug says nothing, so a logged spec
+/// doesn't leak it.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct WrapToken(pub String);
+
+impl std::fmt::Debug for WrapToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WrapToken([redacted])")
     }
 }
 
@@ -1913,6 +1974,38 @@ mod tests {
             panic!("not a resolve_ref");
         };
         assert_eq!(repo_token, Some(RepoToken("ghs_abc".into())));
+    }
+
+    #[test]
+    fn a_deploy_can_carry_wrapped_secrets_and_their_tokens_never_print() {
+        let raw = serde_json::json!({
+            "type": "deploy", "service": "web", "commit": "abc",
+            "secrets": {
+                "address": "https://bao.example.com:8200",
+                "namespace": "team-a",
+                "wraps": [{"token": "hvs.wrap-one", "expires_at": 1796547900, "env": {"DB_PASSWORD": "password"}}],
+            },
+        });
+        let Job::Deploy(spec) = serde_json::from_value::<Job>(raw).unwrap() else {
+            panic!("not a deploy");
+        };
+        let secrets = spec.secrets.clone().expect("secrets");
+        assert_eq!(secrets.address, "https://bao.example.com:8200");
+        assert_eq!(secrets.namespace.as_deref(), Some("team-a"));
+        assert_eq!(secrets.kv, 2, "version 2 unless the panel says otherwise");
+        assert_eq!(secrets.wraps[0].token, WrapToken("hvs.wrap-one".into()));
+        assert_eq!(secrets.wraps[0].expires_at, Some(1796547900));
+        assert_eq!(secrets.wraps[0].env["DB_PASSWORD"], "password");
+        assert!(!format!("{spec:?}").contains("hvs.wrap-one"));
+
+        // A deploy without any is sent, and read, as before.
+        let plain: DeploySpec =
+            serde_json::from_value(serde_json::json!({"service": "web", "commit": "abc"})).unwrap();
+        assert!(plain.secrets.is_none());
+        assert!(serde_json::to_value(&plain)
+            .unwrap()
+            .get("secrets")
+            .is_none());
     }
 
     #[test]

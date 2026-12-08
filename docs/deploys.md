@@ -76,6 +76,83 @@ of the file's folders should be turns the deploy down. The Dockerfile has
 to be a file in the repository too, not a path or a link to one elsewhere
 on the machine.
 
+### Settings kept in OpenBao
+
+A deploy can leave some settings out of `env` and say where they come from
+instead, in `secrets`. The panel never reads those values. For each secret it
+asks the workspace's OpenBao for a single-use
+[response-wrapping](https://openbao.org/docs/concepts/response-wrapping/)
+token, and sends the tokens:
+
+```json
+"secrets": {
+  "address": "https://bao.example.com:8200",
+  "namespace": "team-a",
+  "kv": 2,
+  "wraps": [
+    {
+      "token": "…",
+      "expires_at": 1796547900,
+      "env": { "DB_PASSWORD": "password", "API_KEY": "stripe_key" }
+    }
+  ]
+}
+```
+
+- `address` is a plain `https://host[:port]`. `namespace` is optional, and
+  only letters, digits, `.`, `_`, `-` and `/`. `kv` is the key-value mount's
+  version, 1 or 2 (2 when missing).
+- Each of `wraps` is one secret: its token (letters, digits, `.`, `_` and
+  `-`), when it runs out, and the settings filled from it, setting name to
+  the key in the secret.
+- `expires_at` is in Unix seconds: `creation_time` plus `ttl` from the
+  `wrap_info` OpenBao answered the panel with.
+- A setting can be filled once: not by two secrets, and not by a secret and
+  `env` both. Setting names are letters, digits and underscores; keys are
+  letters, digits, `.`, `_` and `-`.
+
+A daemon that can do this says `"deploy_secrets": true` in its hello. One
+that doesn't would ignore `secrets` and deploy without those settings, so
+the panel only sends them to a daemon that says so.
+
+Before anything is snapshotted or built, in the `env` phase, the daemon checks
+all of the above, then unwraps each token once
+(`POST {address}/v1/sys/wrapping/unwrap`, the token in `X-Vault-Token`) and
+adds the values to the deploy's settings. That one route on that address is
+all it calls. A redirect is never followed: a standby node of a cluster
+answers with one (HTTP 307), and the deploy stops there with a message
+saying so, so the token never goes anywhere else. Each call gives up after
+15 seconds, and an answer over 1 MiB is refused. The tokens are unwrapped
+one by one, and the deploy gets the values only when all of them are
+fetched: when a later token fails, the values already fetched are dropped,
+not written anywhere. From there the values are
+settings like any other: in the root-only env file, and scrubbed from the
+log, every one of 4 characters or more whatever its name (a value over
+several lines line by line too). The tokens are scrubbed from the job kept
+in state.db and from the log, and `actions.log` gets a `deploy.secrets` line
+naming the host and the settings, never a value.
+
+A token can be unwrapped once and runs out at `expires_at`. One that ran out
+more than 30 seconds (a margin for the clocks being apart) before the deploy
+started, because it waited in the queue too long, fails it in the `env`
+phase without asking OpenBao, saying to deploy again for fresh ones.
+OpenBao answers the same for a token that was used and one that ran out
+(HTTP 400, "wrapping token is not valid or does not exist"), so
+`expires_at` tells them apart, by the clock when that answer came: turned
+down more than 30 seconds before it runs out, the token was used by
+something else, and besides failing the deploy the daemon raises a
+`secret_token_used` event naming the app, the host and the settings, never
+a value or a token. Any other refusal (a 403 or 404, from a proxy say, or a
+revoked token), no `expires_at`, or too close to it to tell, says it was used
+or ran out, with no event. A key the
+secret doesn't have, or one that isn't a single value, fails the deploy the
+same way, naming the setting and the key. A restart reuses the last deploy's
+env file: nothing is fetched again until the next deploy.
+
+Anyone who can deploy an app can read, from inside it, any secret the
+panel's OpenBao sign-in can read. Keep that sign-in's policy to the secrets
+apps need.
+
 ### Using the same image again
 
 An image built from the same files (the repository, commit, Dockerfile,
