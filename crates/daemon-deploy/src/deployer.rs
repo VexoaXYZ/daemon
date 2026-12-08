@@ -19,7 +19,7 @@ use crate::releases::{self, Copy, Release, ReleaseLedger};
 use crate::{git, health, RETAINED_RELEASES};
 
 mod scaling;
-pub use scaling::{ScaleResult, MAX_REPLICAS};
+pub use scaling::{EdgeUpstreams, ScaleResult, MAX_REPLICAS};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DeployResult {
@@ -808,6 +808,7 @@ impl Deployer {
             &prev.container,
             env_file.as_deref(),
             docker_env,
+            None,
             time,
             &mut cancel,
             progress,
@@ -1264,11 +1265,13 @@ impl Deployer {
             let proxied = spec.elsewhere
                 || (!spec.domains.is_empty()
                     && self.proxy().backend != daemon_core::config::ProxyBackend::None);
+            let has_writable_volumes =
+                !spec.shared_storage && volumes.iter().any(|(_, path)| !path.ends_with(":ro"));
             let why_not = if spec.health.is_none() {
                 Some("it has no health check")
             } else if !proxied {
                 Some("no reverse proxy serves its domains")
-            } else if !volumes.is_empty() {
+            } else if has_writable_volumes {
                 Some("it keeps data in volumes, which copies would share")
             } else {
                 None
@@ -1557,6 +1560,13 @@ impl Deployer {
         replace_dir(workspace, &dir)?;
         let env_file = self.write_env(service, commit, &body)?;
 
+        let compose_scale = spec
+            .compose_service
+            .as_deref()
+            .map(str::trim)
+            .filter(|svc| scaling::valid_compose_service(svc) && !scaling::is_database_service(svc))
+            .zip(spec.replicas.map(|r| r.clamp(1, MAX_REPLICAS)));
+
         progress.phase("build", Some(40)).await;
         container::compose_up(
             &dir,
@@ -1564,6 +1574,7 @@ impl Deployer {
             &project,
             env_file.as_deref(),
             docker_env,
+            compose_scale,
             left(until),
             cancel,
             progress,

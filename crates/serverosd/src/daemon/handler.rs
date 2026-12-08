@@ -57,6 +57,10 @@ impl Handler for JobHandler {
                 .into_iter()
                 .filter(|t| !t.is_empty())
                 .collect(),
+            Job::Upstreams { env, .. } => fetched_secrets(env)
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect(),
             _ => Vec::new(),
         }
     }
@@ -1143,7 +1147,16 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
             Ok(serde_json::to_value(result?).unwrap_or(Value::Null))
         }
 
-        Job::Upstreams { service, remote } => {
+        Job::Upstreams {
+            service,
+            remote,
+            edge,
+            domains,
+            tls_mode,
+            dns_provider,
+            env,
+            options: site_options,
+        } => {
             let grant = authorize(Operation::Deploy(DeployOp::WriteProxyConfig {
                 service: service.clone(),
             }))?;
@@ -1156,9 +1169,17 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
                 .filter(|n| n.action == daemon_protocol::NetworkAction::Up)
                 .filter_map(|n| n.address)
                 .collect();
+            let options = daemon_deploy::EdgeUpstreams {
+                edge,
+                domains: &domains,
+                tls_mode: tls_mode.as_deref(),
+                dns_provider: dns_provider.as_deref(),
+                env: &env,
+                options: site_options.as_ref(),
+            };
             let result = app
                 .deployer
-                .upstreams(&ctx, &service, &remote, &networks)
+                .upstreams(&ctx, &service, &remote, &networks, &options)
                 .await;
             grant.finish(
                 &result.as_ref().map(|_| ()),
@@ -1167,11 +1188,11 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
             Ok(serde_json::to_value(result?).unwrap_or(Value::Null))
         }
 
-        Job::Retire { service } => {
+        Job::Retire { service, rollback } => {
             let grant = authorize(Operation::Deploy(DeployOp::Scale {
                 service: service.clone(),
             }))?;
-            let result = app.deployer.retire(&ctx, &service).await;
+            let result = app.deployer.retire(&ctx, &service, rollback).await;
             grant.finish(&result.as_ref().map(|_| ()), None);
             Ok(serde_json::to_value(result?).unwrap_or(Value::Null))
         }
@@ -1181,13 +1202,23 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
             replicas,
             drain_secs,
             elsewhere,
+            compose_service,
+            shared_storage,
         } => {
             let grant = authorize(Operation::Deploy(DeployOp::Scale {
                 service: service.clone(),
             }))?;
             let result = app
                 .deployer
-                .scale(&ctx, &service, replicas, drain_secs, elsewhere)
+                .scale(
+                    &ctx,
+                    &service,
+                    replicas,
+                    drain_secs,
+                    elsewhere,
+                    compose_service.as_deref(),
+                    shared_storage,
+                )
                 .await;
             grant.finish(
                 &result.as_ref().map(|_| ()),
@@ -2328,6 +2359,32 @@ mod secret_tests {
         let all = deploy_secrets(&spec);
         for value in ["production", "npm_abc", "22"] {
             assert!(all.iter().any(|s| s == value), "{value}");
+        }
+    }
+
+    #[test]
+    fn upstreams_env_secrets_are_scrubbed_including_multiline_pems() {
+        let env = std::collections::BTreeMap::from([
+            (
+                "CLOUDFLARE_API_TOKEN".to_string(),
+                "cf_secret_token_12345".to_string(),
+            ),
+            (
+                "SERVEROS_ORIGIN_KEY".to_string(),
+                "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0B\n-----END PRIVATE KEY-----"
+                    .to_string(),
+            ),
+        ]);
+        let scrubbed: Vec<String> = super::fetched_secrets(&env)
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect();
+        for secret in [
+            "cf_secret_token_12345",
+            "-----BEGIN PRIVATE KEY-----",
+            "MIIEvQIBADANBgkqhkiG9w0B",
+        ] {
+            assert!(scrubbed.iter().any(|s| s == secret), "{secret}");
         }
     }
 }

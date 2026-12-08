@@ -77,6 +77,7 @@ fn spec(service: &str, commit: &str, network: &str) -> DeploySpec {
     spec.volumes = vec![VolumeMount {
         name: "data".into(),
         path: "/data".into(),
+        read_only: false,
     }];
     spec.network = Some(network.into());
     spec.release_command =

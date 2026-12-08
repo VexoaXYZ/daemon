@@ -892,18 +892,43 @@ pub enum Job {
         /// and 0 stops them all.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         elsewhere: bool,
+        /// Named stateless service inside a Compose app to scale.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        compose_service: Option<String>,
+        /// Operator confirmed the app's read-write volumes use shared
+        /// external storage across copies.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        shared_storage: bool,
     },
     /// Sends the app's site here to its copies on other machines too, as
     /// `address:port` on a project network, keeping everything else about
-    /// the site. Replaces the list; empty takes them all out.
+    /// the site. Replaces the list; empty takes them all out. When `edge` is
+    /// true, publishes or unpublishes an edge/multi-entry site for `domains`.
     Upstreams {
         service: String,
         remote: Vec<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        edge: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        domains: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tls_mode: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dns_provider: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        env: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        options: Option<SiteOptions>,
     },
     /// Stops the app's containers that aren't its live release's: the
     /// release a `keep_previous` deploy left running, and copies of it.
+    /// When `rollback` is true, unstages a failed coordinated rollout by
+    /// stopping and removing the newly staged release and restoring the
+    /// previous release as live.
     Retire {
         service: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        rollback: bool,
     },
     Rollback {
         service: String,
@@ -1469,6 +1494,12 @@ pub struct DeploySpec {
     /// copies it runs as many as fit rather than fail.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rollback: bool,
+    /// Named stateless service inside a Compose app to scale on deploy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compose_service: Option<String>,
+    /// Operator confirmed read-write volumes use shared external storage.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared_storage: bool,
 }
 
 /// How an app's image is made.
@@ -1545,6 +1576,9 @@ pub struct VolumeMount {
     pub name: String,
     /// An absolute path in the container.
     pub path: String,
+    /// Mounted read-only (`:ro`), safe to share across scaled copies.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
 }
 
 /// Limits on what an app's container may use.
@@ -2501,5 +2535,102 @@ mod tests {
     fn terminal_states_are_terminal() {
         assert!(JobState::Failed.is_terminal());
         assert!(!JobState::Running.is_terminal());
+    }
+
+    #[test]
+    fn scale_and_upstreams_new_fields_are_backwards_compatible() {
+        // Older panel payloads without new fields still deserialize cleanly.
+        let old_scale: Job = serde_json::from_value(serde_json::json!({
+            "type": "scale",
+            "service": "web",
+            "replicas": 3,
+        }))
+        .unwrap();
+        assert_eq!(
+            old_scale,
+            Job::Scale {
+                service: "web".into(),
+                replicas: 3,
+                drain_secs: None,
+                elsewhere: false,
+                compose_service: None,
+                shared_storage: false,
+            }
+        );
+        let wire_scale = serde_json::to_value(&old_scale).unwrap();
+        assert!(wire_scale.get("compose_service").is_none(), "{wire_scale}");
+        assert!(wire_scale.get("shared_storage").is_none(), "{wire_scale}");
+
+        let old_upstreams: Job = serde_json::from_value(serde_json::json!({
+            "type": "upstreams",
+            "service": "web",
+            "remote": ["10.88.3.3:21000"],
+        }))
+        .unwrap();
+        assert_eq!(
+            old_upstreams,
+            Job::Upstreams {
+                service: "web".into(),
+                remote: vec!["10.88.3.3:21000".into()],
+                edge: false,
+                domains: Vec::new(),
+                tls_mode: None,
+                dns_provider: None,
+                env: BTreeMap::new(),
+                options: None,
+            }
+        );
+        let wire_upstreams = serde_json::to_value(&old_upstreams).unwrap();
+        assert!(wire_upstreams.get("edge").is_none(), "{wire_upstreams}");
+        assert!(wire_upstreams.get("env").is_none(), "{wire_upstreams}");
+        assert!(wire_upstreams.get("options").is_none(), "{wire_upstreams}");
+
+        let edge_upstreams = Job::Upstreams {
+            service: "web".into(),
+            remote: vec!["127.0.0.1:21000".into(), "10.88.3.3:21000".into()],
+            edge: true,
+            domains: vec!["app.example.com".into()],
+            tls_mode: Some("origin_ca".into()),
+            dns_provider: Some("cloudflare".into()),
+            env: BTreeMap::from([("CLOUDFLARE_API_TOKEN".into(), "tok_123".into())]),
+            options: Some(SiteOptions {
+                maintenance: true,
+                ..SiteOptions::default()
+            }),
+        };
+        let wire = serde_json::to_value(&edge_upstreams).unwrap();
+        assert_eq!(serde_json::from_value::<Job>(wire).unwrap(), edge_upstreams);
+
+        let old_retire: Job = serde_json::from_value(serde_json::json!({
+            "type": "retire",
+            "service": "web",
+        }))
+        .unwrap();
+        assert_eq!(
+            old_retire,
+            Job::Retire {
+                service: "web".into(),
+                rollback: false,
+            }
+        );
+        let rollback_retire = Job::Retire {
+            service: "web".into(),
+            rollback: true,
+        };
+        assert_eq!(
+            serde_json::from_value::<Job>(serde_json::to_value(&rollback_retire).unwrap()).unwrap(),
+            rollback_retire
+        );
+
+        let vol: VolumeMount = serde_json::from_value(serde_json::json!({
+            "name": "assets",
+            "path": "/assets",
+        }))
+        .unwrap();
+        assert!(!vol.read_only);
+        assert!(serde_json::to_value(&vol)
+            .unwrap()
+            .get("read_only")
+            .is_none());
     }
 }

@@ -20,7 +20,7 @@ pub mod site_options;
 pub mod timing;
 pub mod traffic;
 
-pub use deployer::{DeployResult, Deployer};
+pub use deployer::{DeployResult, Deployer, EdgeUpstreams};
 pub use releases::{Release, ReleaseLedger};
 
 pub const RETAINED_RELEASES: usize = 5;
