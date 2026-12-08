@@ -240,6 +240,16 @@ out. The site's first line keeps it (`remote=…`), so a deploy, a scale or a
 switch on this machine rewrites the site with it, and only `upstreams`
 changes it. It waits for a deploy, rollback or scale of the app to finish.
 
+### What isn't checked between machines
+
+Nothing authenticates one machine to another. A copy on another machine
+answers anyone who can reach its port: every peer on the project network,
+and every container on that machine. A request sent to it directly skips
+what the app's own proxy does for the site: its basic auth, redirects
+and maintenance mode. Within one project that's the trade made for
+now; an app that relies on the proxy for any of these should check them
+itself too, or keep its copies on its own machine.
+
 ### The order
 
 - **More copies on a machine**: `deploy` (`elsewhere`) or `scale`
