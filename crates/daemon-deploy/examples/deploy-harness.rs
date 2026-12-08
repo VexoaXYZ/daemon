@@ -81,6 +81,7 @@ impl Handler for DeployHandler {
                     tls_mode,
                     dns_provider,
                     env,
+                    options: site_options,
                 } => {
                     // As serverosd does, from the networks the
                     // network-harness beside it was told to have.
@@ -91,14 +92,15 @@ impl Handler for DeployHandler {
                         tls_mode: tls_mode.as_deref(),
                         dns_provider: dns_provider.as_deref(),
                         env: &env,
+                        options: site_options.as_ref(),
                     };
                     deployer
                         .upstreams(&ctx, &service, &remote, &networks, &options)
                         .await
                         .map(|r| value(serde_json::to_value(r)))
                 }
-                Job::Retire { service } => deployer
-                    .retire(&ctx, &service)
+                Job::Retire { service, rollback } => deployer
+                    .retire(&ctx, &service, rollback)
                     .await
                     .map(|r| value(serde_json::to_value(r))),
                 Job::Scale {

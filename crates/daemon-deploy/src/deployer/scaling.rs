@@ -823,7 +823,16 @@ impl Deployer {
         if wanted == 0 {
             return Ok((Vec::new(), None));
         }
-        let (running, env, env_file) = self.plan_from_running(service, release, false).await?;
+        let shared_storage = self
+            .state
+            .kv_get(&format!("deploy.{service}.shared_storage"))
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some("1");
+        let (running, env, env_file) = self
+            .plan_from_running(service, release, shared_storage)
+            .await?;
         let limits = (!running.limits.is_empty()).then_some(&running.limits);
         let admission = admit(service, &release.container, limits).await?;
         let (count, note) = match admission.room {
@@ -1006,6 +1015,11 @@ impl Deployer {
             Failure::new("scale", format!("{service} has no live release to scale"))
                 .with_next_step("Deploy it first.")
         })?;
+        if shared_storage {
+            let _ = self
+                .state
+                .kv_set(&format!("deploy.{service}.shared_storage"), "1");
+        }
         if release.is_compose() {
             let Some(target) = compose_service.map(str::trim).filter(|s| !s.is_empty()) else {
                 return Err(Failure::new(
@@ -1015,7 +1029,15 @@ impl Deployer {
                 .with_next_step("Pick a stateless service in the Compose file, then scale it."));
             };
             return self
-                .scale_compose(service, &release, target, replicas, &mut cancel, progress)
+                .scale_compose(
+                    service,
+                    &release,
+                    target,
+                    replicas,
+                    super::deploy_budget(ctx.timeout),
+                    &mut cancel,
+                    progress,
+                )
                 .await;
         }
         // Stopping them all starts nothing, so needs no health check.
@@ -1429,12 +1451,14 @@ impl Deployer {
 
     /// Scales a single stateless service inside a Compose app using
     /// `docker compose up -d --no-recreate --scale <service>=<replicas>`.
+    #[allow(clippy::too_many_arguments)]
     async fn scale_compose(
         &self,
         service: &str,
         release: &Release,
         target: &str,
         replicas: u32,
+        timeout: Duration,
         cancel: &mut watch::Receiver<bool>,
         progress: &Progress,
     ) -> Result<ScaleResult, Failure> {
@@ -1494,7 +1518,7 @@ impl Deployer {
             &arg_refs,
             Some(&dir),
             &[],
-            Duration::from_secs(180),
+            timeout,
             cancel,
             progress,
             None,
@@ -1576,6 +1600,7 @@ pub struct EdgeUpstreams<'a> {
     pub tls_mode: Option<&'a str>,
     pub dns_provider: Option<&'a str>,
     pub env: &'a BTreeMap<String, String>,
+    pub options: Option<&'a daemon_protocol::SiteOptions>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1598,16 +1623,83 @@ impl Deployer {
     /// `keep_previous` deploy, once another machine's proxy has moved to
     /// the new release. Old releases' own containers are stopped and kept
     /// for a rollback; copies of them are removed.
-    pub async fn retire(&self, ctx: &JobContext, service: &str) -> Result<RetireResult, Failure> {
+    /// When `rollback` is true, unstages a failed coordinated rollout: stops
+    /// and removes the newly staged current release and restores the previous
+    /// release as current so live traffic on the old copies is never interrupted.
+    pub async fn retire(
+        &self,
+        ctx: &JobContext,
+        service: &str,
+        rollback: bool,
+    ) -> Result<RetireResult, Failure> {
         let progress = &ctx.progress;
         let mut cancel = ctx.cancel.clone();
         let until = std::time::Instant::now() + super::deploy_budget(ctx.timeout);
         let _lock = super::lock_app(service, until, &mut cancel, progress).await?;
         let ledger = ReleaseLedger::new(&self.state);
         // Unreadable, every container could look old: nothing is stopped.
-        let all = ledger.try_load(service).map_err(|e| {
+        let mut all = ledger.try_load(service).map_err(|e| {
             Failure::new("retire", format!("couldn't read {service}'s releases: {e}"))
         })?;
+        if rollback {
+            let current_commit = all.current.clone();
+            let previous = all
+                .releases
+                .iter()
+                .rev()
+                .find(|r| current_commit.as_deref() != Some(r.commit.as_str()))
+                .map(|r| r.commit.clone());
+            let Some(prev_commit) = previous else {
+                return Err(Failure::new(
+                    "retire",
+                    format!("{service} has no previous release to restore when unstaging"),
+                ));
+            };
+            let staged_containers: Vec<String> = current_commit
+                .as_deref()
+                .and_then(|c| all.releases.iter().find(|r| r.commit == c))
+                .map(|r| {
+                    std::iter::once(r.container.clone())
+                        .chain(r.copies.iter().map(|c| c.container.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut result = RetireResult {
+                service: service.to_string(),
+                stopped: Vec::new(),
+                removed: Vec::new(),
+            };
+            let (_tx, mut never) = super::never();
+            for name in &staged_containers {
+                if let Err(e) =
+                    container::stop(name, Duration::from_secs(30), &mut never, progress).await
+                {
+                    progress
+                        .line(format!("{name} did not stop cleanly: {}", e.message))
+                        .await;
+                }
+                container::remove(name, progress).await;
+                result.removed.push(name.clone());
+            }
+            if let Some(staged) = &current_commit {
+                all.releases.retain(|r| &r.commit != staged);
+            }
+            all.current = Some(prev_commit.clone());
+            ledger.save(service, &all).map_err(|e| {
+                Failure::new(
+                    "retire",
+                    format!("couldn't restore {service}'s previous release in ledger: {e}"),
+                )
+            })?;
+            progress
+                .line(format!(
+                    "unstaged failed rollout of {service} ({} removed) and kept release {}",
+                    result.removed.len(),
+                    &prev_commit[..prev_commit.len().min(7)]
+                ))
+                .await;
+            return Ok(result);
+        }
         let live: Vec<String> = all
             .current
             .as_ref()
@@ -1701,11 +1793,36 @@ impl Deployer {
         networks: &[String],
         options: &EdgeUpstreams<'_>,
     ) -> Result<UpstreamsResult, Failure> {
+        let progress = &ctx.progress;
+        let mut cancel = ctx.cancel.clone();
+        let until = std::time::Instant::now() + super::deploy_budget(ctx.timeout);
+        let _lock = super::lock_app(service, until, &mut cancel, progress).await?;
+
+        let allowed_local_ports: Vec<u16> = if options.edge {
+            ReleaseLedger::new(&self.state)
+                .load(service)
+                .releases
+                .iter()
+                .flat_map(crate::releases::Release::ports)
+                .filter(|&p| p > 0)
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         let mut local_ports = Vec::new();
         let mut wireguard = Vec::new();
         for addr in remote {
             if options.edge {
                 if let Some(port) = crate::proxy::valid_local_upstream(addr) {
+                    if !allowed_local_ports.contains(&port) {
+                        return Err(Failure::new(
+                            "upstreams",
+                            format!(
+                                "127.0.0.1:{port} does not belong to {service} on this machine"
+                            ),
+                        ));
+                    }
                     local_ports.push(port);
                     continue;
                 }
@@ -1728,10 +1845,6 @@ impl Deployer {
             wireguard.push(addr.clone());
         }
 
-        let progress = &ctx.progress;
-        let mut cancel = ctx.cancel.clone();
-        let until = std::time::Instant::now() + super::deploy_budget(ctx.timeout);
-        let _lock = super::lock_app(service, until, &mut cancel, progress).await?;
         let proxy = self.proxy();
         if proxy.backend == daemon_core::config::ProxyBackend::None {
             return Err(Failure::new(
@@ -1741,30 +1854,45 @@ impl Deployer {
         }
 
         if options.edge {
-            if options.tls_mode == Some("origin_ca") {
-                if let (Some(cert), Some(key)) = (
-                    options.env.get("SERVEROS_ORIGIN_CERT"),
-                    options.env.get("SERVEROS_ORIGIN_KEY"),
-                ) {
-                    if !cert.trim().is_empty() && !key.trim().is_empty() {
-                        proxy.write_origin_cert(service, cert, key)?;
-                        progress
-                            .line(format!("installed Origin CA certificate for {service}"))
-                            .await;
-                    }
-                }
-            } else if matches!(options.tls_mode, Some("dns01" | "dns_01"))
-                && options.dns_provider.is_some()
-            {
-                progress
-                    .line(format!(
-                        "TLS mode set to ACME DNS-01 via {} for {service}",
-                        options.dns_provider.unwrap_or_default()
-                    ))
-                    .await;
-            }
+            let edge_name = crate::proxy::Proxy::edge_site_name(service);
+            let edge_stem = crate::git::sanitise(&edge_name);
             let active =
                 !options.domains.is_empty() && (!local_ports.is_empty() || !wireguard.is_empty());
+            if active && options.tls_mode == Some("origin_ca") {
+                let cert = options
+                    .env
+                    .get("SERVEROS_ORIGIN_CERT")
+                    .map(String::as_str)
+                    .unwrap_or("")
+                    .trim();
+                let key = options
+                    .env
+                    .get("SERVEROS_ORIGIN_KEY")
+                    .map(String::as_str)
+                    .unwrap_or("")
+                    .trim();
+                if cert.is_empty() || key.is_empty() {
+                    return Err(Failure::new(
+                        "upstreams",
+                        format!(
+                            "origin_ca TLS requested for {service} without certificate and key"
+                        ),
+                    ));
+                }
+                proxy.write_origin_cert(&edge_name, cert, key)?;
+                progress
+                    .line(format!("installed Origin CA certificate for {service}"))
+                    .await;
+            } else if active {
+                proxy.remove_origin_cert(&edge_stem);
+                if matches!(options.tls_mode, Some("dns01" | "dns_01")) {
+                    progress
+                        .line(format!(
+                            "edge HTTPS for {service} will use the proxy's configured ACME certificate handler"
+                        ))
+                        .await;
+                }
+            }
             if active {
                 proxy.ensure_installed(&mut cancel, progress).await?;
                 proxy.ensure_import()?;
@@ -1791,6 +1919,7 @@ impl Deployer {
                     &local_ports,
                     &wireguard,
                     https,
+                    options.options,
                     &mut cancel,
                     progress,
                 )

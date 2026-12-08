@@ -591,7 +591,13 @@ pub fn is_wildcard(domain: &str) -> bool {
 /// gets any nor redirects to HTTPS. Apps are told the visitor came over
 /// HTTPS, since that's how the edge was reached.
 pub fn render(domains: &[String], upstream_port: u16, plain_http: bool) -> Result<String, Failure> {
-    render_caddy(domains, upstream_port, plain_http, &Switches::default())
+    render_caddy(
+        domains,
+        upstream_port,
+        plain_http,
+        None,
+        &Switches::default(),
+    )
 }
 
 /// What goes inside a Caddy site block: redirects first, then the
@@ -666,6 +672,7 @@ fn render_caddy(
     domains: &[String],
     upstream_port: u16,
     plain_http: bool,
+    origin_tls: Option<&Path>,
     switches: &Switches,
 ) -> Result<String, Failure> {
     validate_domains(domains)?;
@@ -698,10 +705,21 @@ fn render_caddy(
             .join(", ")
     };
 
+    let tls_directive = origin_tls
+        .map(|dir| {
+            format!(
+                "\ttls {} {}\n",
+                dir.join("fullchain.pem").display(),
+                dir.join("privkey.pem").display(),
+            )
+        })
+        .unwrap_or_default();
+
     if !plain.is_empty() {
         out.push_str(&format!(
-            "{} {{\n{}}}\n",
+            "{} {{\n{}{}}}\n",
             join(&plain),
+            tls_directive,
             caddy_body(switches, upstream_port, false)
         ));
     }
@@ -709,9 +727,15 @@ fn render_caddy(
         if !plain.is_empty() {
             out.push('\n');
         }
+        let wildcard_tls = if !tls_directive.is_empty() {
+            tls_directive
+        } else {
+            "\ttls {\n\t\ton_demand\n\t}\n".to_string()
+        };
         out.push_str(&format!(
-            "{} {{\n\ttls {{\n\t\ton_demand\n\t}}\n{}}}\n",
+            "{} {{\n{}{}}}\n",
             join(&wildcards),
+            wildcard_tls,
             caddy_body(switches, upstream_port, false)
         ));
     }
@@ -1172,6 +1196,7 @@ pub fn render_traefik(
         domains,
         upstream_port,
         plain_http,
+        None,
         &Switches::default(),
     )
 }
@@ -1181,6 +1206,7 @@ fn render_traefik_with(
     domains: &[String],
     upstream_port: u16,
     plain_http: bool,
+    origin_tls: Option<&Path>,
     switches: &Switches,
 ) -> Result<String, Failure> {
     validate_domains(domains)?;
@@ -1202,8 +1228,13 @@ fn render_traefik_with(
     } else {
         let (wildcards, plain) = split_wildcards(domains);
         if !plain.is_empty() {
+            let tls_block = if origin_tls.is_some() {
+                format!("  [http.routers.{id}.tls]\n")
+            } else {
+                format!("  [http.routers.{id}.tls]\n    certResolver = \"{TRAEFIK_RESOLVER}\"\n")
+            };
             out.push_str(&format!(
-                "[http.routers.{id}]\n  rule = '{rule}'\n  entryPoints = [\"websecure\"]\n{chain}  service = \"{id}\"\n  [http.routers.{id}.tls]\n    certResolver = \"{TRAEFIK_RESOLVER}\"\n\n[http.routers.{id}-http]\n  rule = '{rule}'\n  entryPoints = [\"web\"]\n  middlewares = [\"{id}-https\"]\n  service = \"{id}\"\n\n[http.middlewares.{id}-https.redirectScheme]\n  scheme = \"https\"\n  permanent = true\n",
+                "[http.routers.{id}]\n  rule = '{rule}'\n  entryPoints = [\"websecure\"]\n{chain}  service = \"{id}\"\n{tls_block}\n[http.routers.{id}-http]\n  rule = '{rule}'\n  entryPoints = [\"web\"]\n  middlewares = [\"{id}-https\"]\n  service = \"{id}\"\n\n[http.middlewares.{id}-https.redirectScheme]\n  scheme = \"https\"\n  permanent = true\n",
                 rule = traefik_rule(&switches.with_alias(&plain)),
                 chain = traefik_middleware_line(&middlewares),
             ));
@@ -1216,6 +1247,13 @@ fn render_traefik_with(
                 "# Wildcard subdomains: plain HTTP, certificates for them need Caddy.\n[http.routers.{id}-wildcard]\n  rule = '{rule}'\n  entryPoints = [\"web\"]\n{chain}  service = \"{id}\"\n",
                 rule = traefik_rule(&wildcards),
                 chain = traefik_middleware_line(&middlewares),
+            ));
+        }
+        if let Some(dir) = origin_tls {
+            out.push_str(&format!(
+                "\n[[tls.certificates]]\n  certFile = \"{}\"\n  keyFile = \"{}\"\n",
+                dir.join("fullchain.pem").display(),
+                dir.join("privkey.pem").display(),
             ));
         }
     }
@@ -1738,9 +1776,18 @@ impl Proxy {
         if !site.https && !plain_http {
             return render_http_only_with(self.backend, stem, &site.domains, site.port, &switches);
         }
-        let tls = (!plain_http && self.has_cert(stem)).then(|| self.cert_dir(stem));
+        let origin_tls = (!plain_http).then(|| self.origin_cert_dir(stem)).flatten();
+        let tls = origin_tls
+            .clone()
+            .or_else(|| (!plain_http && self.has_cert(stem)).then(|| self.cert_dir(stem)));
         match self.backend {
-            ProxyBackend::Caddy => render_caddy(&site.domains, site.port, plain_http, &switches),
+            ProxyBackend::Caddy => render_caddy(
+                &site.domains,
+                site.port,
+                plain_http,
+                origin_tls.as_deref(),
+                &switches,
+            ),
             ProxyBackend::Nginx => render_nginx_with(
                 &site.domains,
                 site.port,
@@ -1756,9 +1803,14 @@ impl Proxy {
                 plain_http,
                 &switches,
             ),
-            ProxyBackend::Traefik => {
-                render_traefik_with(stem, &site.domains, site.port, plain_http, &switches)
-            }
+            ProxyBackend::Traefik => render_traefik_with(
+                stem,
+                &site.domains,
+                site.port,
+                plain_http,
+                origin_tls.as_deref(),
+                &switches,
+            ),
             ProxyBackend::None => Err(Self::none_configured()),
         }
     }
@@ -2129,6 +2181,12 @@ impl Proxy {
         .await
     }
 
+    /// Dedicated edge/multi-entry site name so edge configs never collide with
+    /// or erase a local app of the same service name.
+    pub fn edge_site_name(service: &str) -> String {
+        format!("edge-{service}")
+    }
+
     /// Publishes or unpublishes an edge / multi-entry site on this machine
     /// without requiring a local app release: `local_ports` serve copies on
     /// this host (`127.0.0.1`) and `remote` serves copies over WireGuard.
@@ -2141,11 +2199,14 @@ impl Proxy {
         local_ports: &[u16],
         remote: &[String],
         https: Option<bool>,
+        options: Option<&SiteOptions>,
         cancel: &mut watch::Receiver<bool>,
         progress: &Progress,
     ) -> Result<Option<PathBuf>, Failure> {
+        let edge_name = Self::edge_site_name(service);
+        let edge_stem = crate::git::sanitise(&edge_name);
         if domains.is_empty() || (local_ports.is_empty() && remote.is_empty()) {
-            self.unpublish(service, cancel, progress).await?;
+            self.unpublish(&edge_name, cancel, progress).await?;
             return Ok(None);
         }
         if let Some(bad) = remote.iter().find(|a| !valid_remote(a)) {
@@ -2154,9 +2215,39 @@ impl Proxy {
                 format!("{bad} isn't a private address and port another machine's copy can be on"),
             ));
         }
+        // Refuse to collide with another site on this machine serving the same domain.
+        for (other_stem, other_site) in self.our_sites() {
+            if other_stem == edge_stem {
+                continue;
+            }
+            if let Some(dup) = domains.iter().find(|d| {
+                other_site
+                    .domains
+                    .iter()
+                    .any(|od| od.eq_ignore_ascii_case(d))
+            }) {
+                return Err(Failure::new(
+                    "upstreams",
+                    format!("{dup} is already served by {other_stem} on this machine"),
+                )
+                .with_next_step("Pick an edge machine that does not already serve that domain."));
+            }
+        }
+        match options {
+            Some(opts) => {
+                site_options::validate(opts)?;
+                site_options::save(&self.sites_dir, &edge_stem, opts).map_err(|e| {
+                    Failure::new(
+                        "proxy",
+                        format!("could not save site options for {edge_name}: {e}"),
+                    )
+                })?;
+            }
+            None => site_options::remove(&self.sites_dir, &edge_stem),
+        }
         let path = self
             .publish_with(
-                service,
+                &edge_name,
                 domains,
                 local_ports,
                 https,
@@ -2168,8 +2259,18 @@ impl Proxy {
         Ok(Some(path))
     }
 
+    fn origin_cert_dir(&self, stem: &str) -> Option<PathBuf> {
+        let dir = self.sites_dir.join("certs").join(stem);
+        (dir.join("fullchain.pem").exists() && dir.join("privkey.pem").exists()).then_some(dir)
+    }
+
+    pub fn remove_origin_cert(&self, stem: &str) {
+        let dir = self.sites_dir.join("certs").join(stem);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Writes a custom Origin CA certificate and private key for `service`
-    /// under `sites_dir/certs/` with owner-only permissions on the key.
+    /// under `sites_dir/certs/<stem>/` with atomic owner-only permissions on the key.
     pub fn write_origin_cert(
         &self,
         service: &str,
@@ -2177,28 +2278,53 @@ impl Proxy {
         key_pem: &str,
     ) -> Result<(PathBuf, PathBuf), Failure> {
         let stem = crate::git::sanitise(service);
-        let dir = self.sites_dir.join("certs");
+        let dir = self.sites_dir.join("certs").join(&stem);
         std::fs::create_dir_all(&dir).map_err(|e| {
             Failure::new("proxy", format!("could not create {}: {e}", dir.display()))
         })?;
-        let cert_path = dir.join(format!("{stem}.crt"));
-        let key_path = dir.join(format!("{stem}.key"));
+        let cert_path = dir.join("fullchain.pem");
+        let key_path = dir.join("privkey.pem");
         std::fs::write(&cert_path, cert_pem.trim()).map_err(|e| {
             Failure::new(
                 "proxy",
                 format!("could not write {}: {e}", cert_path.display()),
             )
         })?;
-        std::fs::write(&key_path, key_pem.trim()).map_err(|e| {
-            Failure::new(
-                "proxy",
-                format!("could not write {}: {e}", key_path.display()),
-            )
-        })?;
-        #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
+            use std::io::Write;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&key_path).map_err(|e| {
+                Failure::new(
+                    "proxy",
+                    format!("could not open {}: {e}", key_path.display()),
+                )
+            })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600))
+                    .map_err(|e| {
+                        Failure::new(
+                            "proxy",
+                            format!(
+                                "could not tighten permissions on {}: {e}",
+                                key_path.display()
+                            ),
+                        )
+                    })?;
+            }
+            file.write_all(key_pem.trim().as_bytes()).map_err(|e| {
+                Failure::new(
+                    "proxy",
+                    format!("could not write {}: {e}", key_path.display()),
+                )
+            })?;
         }
         Ok((cert_path, key_path))
     }
@@ -2810,6 +2936,7 @@ impl Proxy {
         let site = self.site_file(service);
         let stem = crate::git::sanitise(service);
         site_options::remove(&self.sites_dir, &stem);
+        self.remove_origin_cert(&stem);
         let _ = std::fs::remove_file(self.auth_file(&stem));
 
         if site.exists() {
@@ -5352,5 +5479,37 @@ mod tests {
                 .unwrap();
             }
         }
+    }
+
+    #[test]
+    fn origin_ca_certificates_render_for_all_proxies_and_clean_up() {
+        let dir = Path::new("/tmp/test-origin-ca/certs/edge-shop");
+        let domains = vec!["shop.example.com".to_string()];
+        let switches =
+            Switches::default().with_copies("edge-shop", &[], &["10.88.3.2:21000".into()]);
+
+        let caddy = render_caddy(&domains, 0, false, Some(dir), &switches).unwrap();
+        assert!(caddy.contains("fullchain.pem"));
+        assert!(caddy.contains("privkey.pem"));
+        assert!(caddy.contains("tls "));
+
+        let nginx = render_nginx_with(&domains, 0, Some(dir), false, &switches).unwrap();
+        assert!(nginx.contains("ssl_certificate "));
+        assert!(nginx.contains("fullchain.pem"));
+        assert!(nginx.contains("privkey.pem"));
+
+        let apache =
+            render_apache_with("edge-shop", &domains, 0, Some(dir), false, &switches).unwrap();
+        assert!(apache.contains("SSLCertificateFile "));
+        assert!(apache.contains("SSLCertificateKeyFile "));
+
+        let traefik =
+            render_traefik_with("edge-shop", &domains, 0, false, Some(dir), &switches).unwrap();
+        assert!(traefik.contains("[[tls.certificates]]"));
+        assert!(traefik.contains("certFile ="));
+        assert!(traefik.contains("keyFile ="));
+        assert!(!traefik.contains("certResolver ="));
+
+        assert_eq!(Proxy::edge_site_name("shop"), "edge-shop");
     }
 }

@@ -1155,6 +1155,7 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
             tls_mode,
             dns_provider,
             env,
+            options: site_options,
         } => {
             let grant = authorize(Operation::Deploy(DeployOp::WriteProxyConfig {
                 service: service.clone(),
@@ -1174,6 +1175,7 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
                 tls_mode: tls_mode.as_deref(),
                 dns_provider: dns_provider.as_deref(),
                 env: &env,
+                options: site_options.as_ref(),
             };
             let result = app
                 .deployer
@@ -1186,11 +1188,11 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
             Ok(serde_json::to_value(result?).unwrap_or(Value::Null))
         }
 
-        Job::Retire { service } => {
+        Job::Retire { service, rollback } => {
             let grant = authorize(Operation::Deploy(DeployOp::Scale {
                 service: service.clone(),
             }))?;
-            let result = app.deployer.retire(&ctx, &service).await;
+            let result = app.deployer.retire(&ctx, &service, rollback).await;
             grant.finish(&result.as_ref().map(|_| ()), None);
             Ok(serde_json::to_value(result?).unwrap_or(Value::Null))
         }
