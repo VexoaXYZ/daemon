@@ -523,6 +523,17 @@ fn is_copy_name(service: &str, name: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// Whether `retire` removes `name` as a copy rather than stopping and
+/// keeping it as a release to roll back to: a copy of a release the ledger
+/// has, or named strictly as a copy of one of the app's releases. A
+/// release whose commit is `c` and digits is never taken for one.
+fn retires_as_copy(service: &str, releases: &[Release], name: &str) -> bool {
+    releases
+        .iter()
+        .any(|r| copy_number(&r.container, name).is_some())
+        || is_copy_name(service, name)
+}
+
 /// The host ports in `docker inspect`'s `HostConfig.PortBindings`.
 fn bound_ports(json: &str) -> Vec<u16> {
     serde_json::from_str::<Option<BTreeMap<String, Option<Vec<serde_json::Value>>>>>(json.trim())
@@ -1442,13 +1453,7 @@ impl Deployer {
             if live.iter().any(|l| l == name) {
                 continue;
             }
-            let copy = all
-                .releases
-                .iter()
-                .any(|r| copy_number(&r.container, name).is_some())
-                || name
-                    .rsplit_once("-c")
-                    .is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+            let copy = retires_as_copy(service, &all.releases, name);
             let running = matches!(state, "running" | "restarting" | "paused");
             // Old releases already stopped stay as they are, for a rollback.
             if !running && !copy {
@@ -1837,6 +1842,9 @@ mod tests {
             ("serveros-shop-abcdef123456-c3".to_string(), vec![21002]),
             ("serveros-shop-abcdef123456-c4".to_string(), vec![21003]),
             ("serveros-shop-0123456789ab-c2".to_string(), vec![]),
+            // A release whose commit is c and digits, not a copy.
+            ("serveros-shop-c12345678901".to_string(), vec![]),
+            ("serveros-shop-c12345678901-c2".to_string(), vec![]),
         ];
         assert_eq!(
             orphans(
@@ -1847,9 +1855,49 @@ mod tests {
             ),
             vec![
                 "serveros-shop-abcdef123456-c3".to_string(),
-                "serveros-shop-0123456789ab-c2".to_string()
+                "serveros-shop-0123456789ab-c2".to_string(),
+                "serveros-shop-c12345678901-c2".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn retire_keeps_a_release_whose_commit_looks_like_a_copy_number() {
+        // Commit c and 11 digits: the release is stopped and kept for a
+        // rollback, never removed, whether the ledger still has it or not.
+        let release = |commit: &str| Release {
+            commit: commit.into(),
+            image: "x".into(),
+            container: crate::container::container_name("shop", commit),
+            port: 21000,
+            deployed_at: 0,
+            status: "standby".into(),
+            http: true,
+            compose: false,
+            health: None,
+            container_port: None,
+            network: None,
+            compose_file: None,
+            copies: Vec::new(),
+        };
+        let releases = vec![release("abcdef123456"), release("c12345678901")];
+        for kept in [
+            "serveros-shop-c12345678901",
+            "serveros-shop-c98765432109",
+            "serveros-shop-abcdef123456",
+            "serveros-shop-abcdef123456-b",
+            "serveros-shop-c1234567",
+        ] {
+            assert!(!retires_as_copy("shop", &releases, kept), "{kept}");
+            assert!(!retires_as_copy("shop", &[], kept), "{kept}");
+        }
+        for copy in [
+            "serveros-shop-c12345678901-c2",
+            "serveros-shop-abcdef123456-c3",
+            "serveros-shop-0123456789ab-c2",
+        ] {
+            assert!(retires_as_copy("shop", &releases, copy), "{copy}");
+        }
     }
 
     #[test]
