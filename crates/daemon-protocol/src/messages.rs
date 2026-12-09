@@ -893,6 +893,66 @@ pub enum Job {
         /// was doing before it's stopped. Missing means 10.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         drain_secs: Option<u32>,
+        /// The app's copies here are served by another machine's proxy
+        /// (see `DeploySpec::elsewhere`): nothing here is published, the
+        /// panel has taken copies out of that proxy before it scales down,
+        /// and 0 stops them all.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        elsewhere: bool,
+        /// The operator confirmed the app's read-write volumes are on
+        /// storage every copy shares, so an app that writes to them may be
+        /// scaled. Kept for the app's later scales and rollbacks.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        shared_storage: bool,
+        /// For an app run from a Compose file: the one stateless service in
+        /// it to run as `replicas` copies, which Compose names
+        /// (`serveros-www-web-1`, `-2`, …). A service that looks like a
+        /// database is refused.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        compose_service: Option<String>,
+    },
+    /// Sends the app's site here to its copies on other machines too, as
+    /// `address:port` on a project network, keeping everything else about
+    /// the site. Replaces the list; empty takes them all out.
+    ///
+    /// With `edge`, this machine serves the app's domains itself though
+    /// the app isn't deployed here: as a dedicated edge proxy, or as a
+    /// machine whose copies were started for another machine's proxy and
+    /// now answer visitors directly too. It gets a site of its own for the
+    /// app, sending `domains` to `remote`, where `127.0.0.1:port` is one of
+    /// the app's copies here. Empty `domains` takes that site away. An
+    /// app's own site is never replaced or removed this way. The panel
+    /// sends `edge` only to daemons that have it: an older one ignores it.
+    Upstreams {
+        service: String,
+        remote: Vec<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        edge: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        domains: Vec<String>,
+        /// The edge site's switches, as on `SiteOptions`. None keeps them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        options: Option<SiteOptions>,
+        /// How the edge site gets HTTPS. Missing means `auto`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tls_mode: Option<EdgeTls>,
+        /// Secrets for `tls_mode`, set only as the job is sent:
+        /// `SERVEROS_ORIGIN_CERT` and `SERVEROS_ORIGIN_KEY` for `origin_ca`.
+        #[serde(default, skip_serializing_if = "JobSecrets::is_empty")]
+        env: JobSecrets,
+    },
+    /// Stops the app's containers that aren't its live release's: the
+    /// release a `keep_previous` deploy left running, and copies of it.
+    ///
+    /// With `rollback`, the other way round, for a rollout called off before
+    /// another machine's proxy moved over: the release the `keep_previous`
+    /// deploy staged is stopped and removed with its copies, and the release
+    /// still running beside it is the live one again, its containers left as
+    /// they are.
+    Retire {
+        service: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        rollback: bool,
     },
     Rollback {
         service: String,
@@ -1448,6 +1508,29 @@ pub struct DeploySpec {
     /// scaled), so a deploy never scales an app down by leaving it out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replicas: Option<u32>,
+    /// The release is copies for another machine's proxy, which reaches
+    /// them over a project network: they run without domains or a proxy
+    /// here.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub elsewhere: bool,
+    /// The release that was live keeps running, with its copies, until a
+    /// `retire` job: another machine's proxy still sends to it until it's
+    /// moved to the new one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_previous: bool,
+    /// The deploy puts copies elsewhere back on the release the app's own
+    /// machine rolled back to: as a rollback, without memory for all its
+    /// copies it runs as many as fit rather than fail.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rollback: bool,
+    /// As on `Job::Scale`: the app's read-write volumes are on storage
+    /// every copy shares, so it may run as `replicas` copies all the same.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared_storage: bool,
+    /// As on `Job::Scale`: the Compose file's service to run as `replicas`
+    /// copies, or as many as run now when `replicas` is missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compose_service: Option<String>,
 }
 
 /// How an app's image is made.
@@ -1524,6 +1607,10 @@ pub struct VolumeMount {
     pub name: String,
     /// An absolute path in the container.
     pub path: String,
+    /// Mounted read-only (`:ro`): copies of the app can share it, so an app
+    /// whose volumes are all read-only can be scaled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
 }
 
 /// Limits on what an app's container may use.
@@ -1653,6 +1740,46 @@ fn default_step_timeout() -> u64 {
 
 fn default_reload_action() -> ServiceAction {
     ServiceAction::Reload
+}
+
+/// How an edge site (`Job::Upstreams` with `edge`) gets HTTPS.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeTls {
+    /// The proxy gets a certificate the usual way, over the HTTP challenge.
+    Auto,
+    /// Over a DNS challenge with the DNS provider's token. No proxy here
+    /// does that yet: the site gets one the usual way instead.
+    Dns01,
+    /// With the certificate and key the job carries (a Cloudflare Origin
+    /// CA certificate), for a site only reached through Cloudflare.
+    OriginCa,
+    /// Plain HTTP: a tunnel in front of the machine does HTTPS.
+    Tunnel,
+}
+
+/// Secret settings a job carries, by name. Its Debug names them but
+/// never says their values, so a logged job doesn't leak them.
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct JobSecrets(pub BTreeMap<String, String>);
+
+impl JobSecrets {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn get(&self, name: &str) -> Option<&str> {
+        self.0.get(name).map(String::as_str)
+    }
+}
+
+impl std::fmt::Debug for JobSecrets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list()
+            .entries(self.0.keys().map(|k| format!("{k}=[redacted]")))
+            .finish()
+    }
 }
 
 /// A repository token. Its Debug says nothing, so a logged spec doesn't
@@ -2014,6 +2141,168 @@ mod tests {
             panic!("not a resolve_ref");
         };
         assert_eq!(repo_token, Some(RepoToken("ghs_abc".into())));
+    }
+
+    #[test]
+    fn an_edge_upstreams_job_reads_as_the_panel_sends_it_and_its_secrets_never_print() {
+        // As panel#203 sends it: health and dns_provider aren't used.
+        let raw = serde_json::json!({
+            "type": "upstreams", "service": "shop", "edge": true,
+            "domains": ["shop.example.com"],
+            "remote": ["10.64.3.3:23104", "127.0.0.1:21000"],
+            "health": {"path": "/up", "expected_status": 200},
+            "options": {"maintenance": true},
+            "tls_mode": "origin_ca", "dns_provider": "cloudflare",
+            "env": {"SERVEROS_ORIGIN_CERT": "cert-pem", "SERVEROS_ORIGIN_KEY": "key-pem"},
+        });
+        let job: Job = serde_json::from_value(raw).unwrap();
+        let Job::Upstreams {
+            service,
+            remote,
+            edge,
+            domains,
+            options,
+            tls_mode,
+            env,
+        } = job.clone()
+        else {
+            panic!("not upstreams");
+        };
+        assert_eq!(service, "shop");
+        assert!(edge);
+        assert_eq!(domains, vec!["shop.example.com".to_string()]);
+        assert_eq!(remote.len(), 2);
+        assert!(options.is_some_and(|o| o.maintenance));
+        assert_eq!(tls_mode, Some(EdgeTls::OriginCa));
+        assert_eq!(env.get("SERVEROS_ORIGIN_KEY"), Some("key-pem"));
+        let printed = format!("{job:?}");
+        assert!(
+            !printed.contains("key-pem") && !printed.contains("cert-pem"),
+            "{printed}"
+        );
+        assert!(printed.contains("SERVEROS_ORIGIN_KEY"), "{printed}");
+
+        // A plain upstreams job is written as before.
+        let plain = serde_json::json!({"type": "upstreams", "service": "shop", "remote": ["10.64.3.3:23104"]});
+        let job: Job = serde_json::from_value(plain.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&job).unwrap(), plain);
+    }
+
+    #[test]
+    fn a_volume_can_be_read_only_and_one_without_it_is_written_as_before() {
+        let plain = serde_json::json!({"name": "data", "path": "/data"});
+        let volume: VolumeMount = serde_json::from_value(plain.clone()).unwrap();
+        assert!(!volume.read_only);
+        assert_eq!(serde_json::to_value(&volume).unwrap(), plain);
+
+        let raw = serde_json::json!({
+            "type": "deploy", "service": "web", "commit": "abc",
+            "volumes": [{"name": "assets", "path": "/assets", "read_only": true}, {"name": "data", "path": "/data"}],
+        });
+        let job: Job = serde_json::from_value(raw.clone()).unwrap();
+        let Job::Deploy(spec) = &job else {
+            panic!("not a deploy");
+        };
+        assert!(spec.volumes[0].read_only);
+        assert!(!spec.volumes[1].read_only);
+        assert_eq!(
+            serde_json::to_value(&job).unwrap()["volumes"],
+            raw["volumes"]
+        );
+    }
+
+    #[test]
+    fn scales_and_deploys_can_confirm_shared_storage_and_are_written_as_before_without_it() {
+        let plain = serde_json::json!({"type": "scale", "service": "web", "replicas": 3});
+        let job: Job = serde_json::from_value(plain.clone()).unwrap();
+        assert!(matches!(
+            job,
+            Job::Scale {
+                shared_storage: false,
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_value(&job).unwrap(), plain);
+        let raw = serde_json::json!({"type": "scale", "service": "web", "replicas": 3, "shared_storage": true});
+        let job: Job = serde_json::from_value(raw.clone()).unwrap();
+        assert!(matches!(
+            job,
+            Job::Scale {
+                shared_storage: true,
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_value(&job).unwrap(), raw);
+
+        let plain =
+            serde_json::json!({"type": "deploy", "service": "web", "commit": "abc", "replicas": 2});
+        let job: Job = serde_json::from_value(plain).unwrap();
+        let wire = serde_json::to_value(&job).unwrap();
+        assert!(wire.get("shared_storage").is_none(), "{wire}");
+        let raw = serde_json::json!({"type": "deploy", "service": "web", "commit": "abc", "replicas": 2, "shared_storage": true});
+        let Job::Deploy(spec) = serde_json::from_value::<Job>(raw).unwrap() else {
+            panic!("not a deploy");
+        };
+        assert!(spec.shared_storage);
+    }
+
+    #[test]
+    fn scales_and_deploys_can_name_a_compose_service_and_are_written_as_before_without_it() {
+        let plain = serde_json::json!({"type": "scale", "service": "www", "replicas": 3});
+        let job: Job = serde_json::from_value(plain.clone()).unwrap();
+        assert!(matches!(
+            job,
+            Job::Scale {
+                compose_service: None,
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_value(&job).unwrap(), plain);
+        let raw = serde_json::json!({"type": "scale", "service": "www", "replicas": 3, "compose_service": "web"});
+        let job: Job = serde_json::from_value(raw.clone()).unwrap();
+        let Job::Scale {
+            compose_service, ..
+        } = &job
+        else {
+            panic!("not a scale");
+        };
+        assert_eq!(compose_service.as_deref(), Some("web"));
+        assert_eq!(serde_json::to_value(&job).unwrap(), raw);
+
+        let plain = serde_json::json!({"type": "deploy", "service": "www", "commit": "abc", "compose_file": "compose.yaml"});
+        let job: Job = serde_json::from_value(plain).unwrap();
+        let wire = serde_json::to_value(&job).unwrap();
+        assert!(wire.get("compose_service").is_none(), "{wire}");
+        let raw = serde_json::json!({"type": "deploy", "service": "www", "commit": "abc", "compose_file": "compose.yaml", "replicas": 2, "compose_service": "web"});
+        let Job::Deploy(spec) = serde_json::from_value::<Job>(raw).unwrap() else {
+            panic!("not a deploy");
+        };
+        assert_eq!(spec.compose_service.as_deref(), Some("web"));
+    }
+
+    #[test]
+    fn a_retire_job_can_roll_back_and_a_plain_one_is_written_as_before() {
+        let plain = serde_json::json!({"type": "retire", "service": "web"});
+        let job: Job = serde_json::from_value(plain.clone()).unwrap();
+        assert_eq!(
+            job,
+            Job::Retire {
+                service: "web".into(),
+                rollback: false,
+            }
+        );
+        assert_eq!(serde_json::to_value(&job).unwrap(), plain);
+
+        let raw = serde_json::json!({"type": "retire", "service": "web", "rollback": true});
+        let job: Job = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(
+            job,
+            Job::Retire {
+                service: "web".into(),
+                rollback: true,
+            }
+        );
+        assert_eq!(serde_json::to_value(&job).unwrap(), raw);
     }
 
     #[test]

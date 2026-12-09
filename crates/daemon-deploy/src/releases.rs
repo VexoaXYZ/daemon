@@ -105,6 +105,18 @@ impl<'a> ReleaseLedger<'a> {
             .unwrap_or_default()
     }
 
+    /// Like `load`, but an unreadable record is an error rather than none.
+    pub fn try_load(&self, service: &str) -> Result<ServiceReleases, String> {
+        match self
+            .state
+            .kv_get(&Self::key(service))
+            .map_err(|e| e.to_string())?
+        {
+            Some(json) => serde_json::from_str(&json).map_err(|e| e.to_string()),
+            None => Ok(ServiceReleases::default()),
+        }
+    }
+
     pub fn save(&self, service: &str, releases: &ServiceReleases) -> daemon_state::Result<()> {
         self.state
             .kv_set(&Self::key(service), &serde_json::to_string(releases)?)
@@ -203,6 +215,22 @@ impl<'a> ReleaseLedger<'a> {
         Ok(true)
     }
 
+    /// Nothing is live any more: the release stays on record, stopped, as
+    /// a standby. Nothing changes when `commit` isn't the live release.
+    pub fn retire(&self, service: &str, commit: &str) -> daemon_state::Result<bool> {
+        let mut all = self.load(service);
+        if all.current.as_deref() != Some(commit) {
+            return Ok(false);
+        }
+        all.current = None;
+        for r in all.releases.iter_mut().filter(|r| r.commit == commit) {
+            r.status = "standby".into();
+            r.copies.clear();
+        }
+        self.save(service, &all)?;
+        Ok(true)
+    }
+
     pub fn mark_failed(&self, service: &str, commit: &str) -> daemon_state::Result<()> {
         let mut all = self.load(service);
         if let Some(r) = all.releases.iter_mut().find(|r| r.commit == commit) {
@@ -294,6 +322,18 @@ mod tests {
     }
 
     #[test]
+    fn an_unreadable_record_is_an_error_not_an_empty_one() {
+        let state = State::in_memory().unwrap();
+        let ledger = ReleaseLedger::new(&state);
+        assert_eq!(ledger.try_load("app").unwrap(), ServiceReleases::default());
+        ledger.promote("app", release("a"), 3).unwrap();
+        assert_eq!(ledger.try_load("app").unwrap(), ledger.load("app"));
+        state.kv_set("deploy.app", "{not json").unwrap();
+        assert!(ledger.try_load("app").is_err());
+        assert!(ledger.current("app").is_none());
+    }
+
+    #[test]
     fn copies_are_recorded_on_the_live_release_only() {
         let state = State::in_memory().unwrap();
         let ledger = ReleaseLedger::new(&state);
@@ -331,6 +371,29 @@ mod tests {
             .releases
             .iter()
             .all(|r| r.copies.is_empty()));
+    }
+
+    #[test]
+    fn retiring_leaves_nothing_live_and_the_release_on_record() {
+        let state = State::in_memory().unwrap();
+        let ledger = ReleaseLedger::new(&state);
+        ledger.promote("app", release("a"), 3).unwrap();
+        ledger
+            .set_copies(
+                "app",
+                "a",
+                vec![Copy {
+                    container: "serveros-app-a-c2".into(),
+                    port: 21000,
+                }],
+            )
+            .unwrap();
+        assert!(!ledger.retire("app", "b").unwrap());
+        assert!(ledger.retire("app", "a").unwrap());
+        assert!(ledger.current("app").is_none());
+        let all = ledger.load("app");
+        assert_eq!(all.releases[0].status, "standby");
+        assert!(all.releases[0].copies.is_empty());
     }
 
     #[test]

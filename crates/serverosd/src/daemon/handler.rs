@@ -1197,17 +1197,88 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
             Ok(serde_json::to_value(result?).unwrap_or(Value::Null))
         }
 
+        Job::Upstreams {
+            service,
+            remote,
+            edge,
+            domains,
+            options,
+            tls_mode,
+            env,
+        } => {
+            let grant = authorize(Operation::Deploy(DeployOp::WriteProxyConfig {
+                service: service.clone(),
+            }))?;
+            // Copies on other machines are only reached over a project
+            // network this machine is in.
+            let networks: Vec<String> = app
+                .networks
+                .stored()
+                .into_iter()
+                .filter(|n| n.action == daemon_protocol::NetworkAction::Up)
+                .filter_map(|n| n.address)
+                .collect();
+            if edge {
+                let job = daemon_deploy::deployer::EdgeJob {
+                    domains: &domains,
+                    remote: &remote,
+                    options: options.as_ref(),
+                    tls: tls_mode.unwrap_or(daemon_protocol::EdgeTls::Auto),
+                    secrets: &env,
+                };
+                let result = app.deployer.edge(&ctx, &service, &job, &networks).await;
+                grant.finish(
+                    &result.as_ref().map(|_| ()),
+                    Some(&if domains.is_empty() {
+                        "edge site removed".to_string()
+                    } else {
+                        format!("edge site for {}", domains.join(", "))
+                    }),
+                );
+                return Ok(serde_json::to_value(result?).unwrap_or(Value::Null));
+            }
+            let result = app
+                .deployer
+                .upstreams(&ctx, &service, &remote, &networks)
+                .await;
+            grant.finish(
+                &result.as_ref().map(|_| ()),
+                Some(&format!("{} on other machines", remote.len())),
+            );
+            Ok(serde_json::to_value(result?).unwrap_or(Value::Null))
+        }
+
+        Job::Retire { service, rollback } => {
+            let grant = authorize(Operation::Deploy(DeployOp::Scale {
+                service: service.clone(),
+            }))?;
+            let result = app.deployer.retire(&ctx, &service, rollback).await;
+            grant.finish(&result.as_ref().map(|_| ()), None);
+            Ok(serde_json::to_value(result?).unwrap_or(Value::Null))
+        }
+
         Job::Scale {
             service,
             replicas,
             drain_secs,
+            elsewhere,
+            shared_storage,
+            compose_service,
         } => {
             let grant = authorize(Operation::Deploy(DeployOp::Scale {
                 service: service.clone(),
             }))?;
             let result = app
                 .deployer
-                .scale(&ctx, &service, replicas, drain_secs)
+                .scale(
+                    &ctx,
+                    &service,
+                    replicas,
+                    drain_secs,
+                    elsewhere,
+                    shared_storage,
+                    compose_service.as_deref(),
+                )
                 .await;
             grant.finish(
                 &result.as_ref().map(|_| ()),

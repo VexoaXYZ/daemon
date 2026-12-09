@@ -19,7 +19,7 @@ use crate::releases::{self, Copy, Release, ReleaseLedger};
 use crate::{git, health, RETAINED_RELEASES};
 
 mod scaling;
-pub use scaling::{ScaleResult, MAX_REPLICAS};
+pub use scaling::{EdgeJob, EdgeResult, ScaleResult, MAX_REPLICAS};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DeployResult {
@@ -453,10 +453,29 @@ impl Deployer {
         let commit = spec.commit.clone();
 
         let _lock = lock_app(&service, until, &mut cancel, progress).await?;
+        if spec.shared_storage {
+            self.confirm_shared_storage(&service);
+        }
 
         let ledger = ReleaseLedger::new(&self.state);
         let previous = ledger.current(&service);
         let slot = slot_for(&service, &commit, previous.as_ref());
+        // A release a `keep_previous` deploy left running may still be sent
+        // requests by another machine's proxy until it's retired, so its
+        // container isn't replaced before then.
+        if spec.keep_previous
+            && previous.as_ref().is_none_or(|p| p.container != slot.name)
+            && matches!(container::state(&slot.name).await, Ok((status, _)) if status == "running")
+        {
+            return Err(Failure::new(
+                "deploy",
+                format!(
+                    "{} still runs until it's retired, so it wasn't replaced",
+                    slot.name
+                ),
+            )
+            .with_next_step("Retire the release before, then deploy again."));
+        }
         // The live commit deployed again runs beside it: that release is
         // still serving if this one fails, so it isn't marked failed.
         let live_again =
@@ -792,6 +811,7 @@ impl Deployer {
             &prev.container,
             env_file.as_deref(),
             docker_env,
+            None,
             time,
             &mut cancel,
             progress,
@@ -1139,7 +1159,14 @@ impl Deployer {
         for (volume, path) in &volumes {
             container::ensure_volume(volume, service).await?;
             progress
-                .line(format!("{path} is kept in volume {volume} between deploys"))
+                .line(if container::read_only(path) {
+                    format!(
+                        "{} is volume {volume}, mounted read-only",
+                        container::folder(path)
+                    )
+                } else {
+                    format!("{path} is kept in volume {volume} between deploys")
+                })
                 .await;
         }
 
@@ -1236,8 +1263,9 @@ impl Deployer {
 
         // Copies: as many as asked for, else as many as the live release
         // runs, so a deploy never scales an app down. Only an app the proxy
-        // serves, with a health check and no data on the machine, runs more
-        // than one; the rest run once, as before.
+        // serves, with a health check and no data on the machine it writes
+        // to, runs more than one; the rest run once, as before. Read-only
+        // volumes are mounted in every copy.
         let replicas = spec
             .replicas
             .or_else(|| previous.filter(|p| !p.is_compose()).map(Release::replicas))
@@ -1246,13 +1274,15 @@ impl Deployer {
         let mut copies: Vec<Copy> = Vec::new();
         let mut replicas_note = None;
         if replicas > 1 {
-            let proxied = !spec.domains.is_empty()
-                && self.proxy().backend != daemon_core::config::ProxyBackend::None;
+            // Copies for another machine's proxy need none here.
+            let proxied = spec.elsewhere
+                || (!spec.domains.is_empty()
+                    && self.proxy().backend != daemon_core::config::ProxyBackend::None);
             let why_not = if spec.health.is_none() {
                 Some("it has no health check")
             } else if !proxied {
                 Some("no reverse proxy serves its domains")
-            } else if !volumes.is_empty() {
+            } else if !scaling::copies_may_share(&volumes, self.shared_storage(service)) {
                 Some("it keeps data in volumes, which copies would share")
             } else {
                 None
@@ -1265,19 +1295,29 @@ impl Deployer {
                 }
                 None => {
                     progress.phase("copies", Some(74)).await;
-                    let count = replicas - 1;
+                    let mut count = replicas - 1;
                     // The live release's copies run until the new ones are
                     // serving: room is counted with them still there. A
                     // deploy never runs fewer copies than asked for, so one
                     // without room for all of them fails and the live
-                    // release keeps serving.
+                    // release keeps serving. One that follows a rollback
+                    // runs as many as fit, as the rollback did.
                     let sized_by = previous
                         .filter(|p| !p.is_compose())
                         .map(|p| p.container.clone())
                         .unwrap_or_else(|| name.clone());
                     let admission = scaling::admit(service, &sized_by, limits.as_ref()).await?;
-                    if let Some(room) = admission.room {
-                        scaling::room_for_all(service, count, room)?;
+                    match admission.room {
+                        Some(room) if spec.rollback => {
+                            let (fit, note) = scaling::as_many_as_fit(service, count, room);
+                            if let Some(note) = note {
+                                progress.line(note.clone()).await;
+                                replicas_note = Some(note);
+                            }
+                            count = fit;
+                        }
+                        Some(room) => scaling::room_for_all(service, count, room)?,
+                        None => {}
                     }
                     let _promise = admission.promise(count);
                     let plan = scaling::CopyPlan {
@@ -1439,7 +1479,13 @@ impl Deployer {
             }
         }
 
-        if !detached {
+        if spec.keep_previous {
+            if previous.is_some() {
+                progress
+                    .line("the release before keeps running until it's retired: another machine's proxy still sends to it")
+                    .await;
+            }
+        } else if !detached {
             if let Some(prev) = to_drain(previous, &name) {
                 progress.phase("drain", Some(95)).await;
                 tokio::time::sleep(Duration::from_secs(5)).await;
@@ -1525,6 +1571,38 @@ impl Deployer {
         replace_dir(workspace, &dir)?;
         let env_file = self.write_env(service, commit, &body)?;
 
+        // One service run as copies: as many as asked for, else as many as
+        // run now, so the deploy doesn't scale it down to its file's count.
+        let mut scale = None;
+        if let Some(target) = spec.compose_service.as_deref().map(str::trim) {
+            match scaling::compose_service_problem(target) {
+                Some(why) => {
+                    progress
+                        .line(format!(
+                            "{why}, so the Compose file says how many copies of it run"
+                        ))
+                        .await
+                }
+                None => {
+                    let running = container::compose_service_containers(&project, target)
+                        .await
+                        .map(|names| names.len() as u32)
+                        .unwrap_or(0);
+                    let copies = spec.replicas.unwrap_or(running);
+                    if spec.replicas.is_some() || copies > 1 {
+                        let copies = copies.clamp(1, MAX_REPLICAS);
+                        progress
+                            .line(format!(
+                                "running {target} as {copies} {}",
+                                if copies == 1 { "copy" } else { "copies" }
+                            ))
+                            .await;
+                        scale = Some((target, copies));
+                    }
+                }
+            }
+        }
+
         progress.phase("build", Some(40)).await;
         container::compose_up(
             &dir,
@@ -1532,6 +1610,7 @@ impl Deployer {
             &project,
             env_file.as_deref(),
             docker_env,
+            scale,
             left(until),
             cancel,
             progress,
@@ -1607,7 +1686,7 @@ impl Deployer {
             restart_note: Some("Compose projects are recreated in place, so the service restarted briefly during this deploy.".into()),
             limits: None,
             proxy_note: proxy_route.note(),
-            replicas: None,
+            replicas: scale.map(|(_, copies)| copies),
             copies: Vec::new(),
             replicas_note: None,
             container_port: None,
