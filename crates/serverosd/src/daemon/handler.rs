@@ -1143,7 +1143,15 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
             Ok(serde_json::to_value(result?).unwrap_or(Value::Null))
         }
 
-        Job::Upstreams { service, remote } => {
+        Job::Upstreams {
+            service,
+            remote,
+            edge,
+            domains,
+            options,
+            tls_mode,
+            env,
+        } => {
             let grant = authorize(Operation::Deploy(DeployOp::WriteProxyConfig {
                 service: service.clone(),
             }))?;
@@ -1156,6 +1164,25 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
                 .filter(|n| n.action == daemon_protocol::NetworkAction::Up)
                 .filter_map(|n| n.address)
                 .collect();
+            if edge {
+                let job = daemon_deploy::deployer::EdgeJob {
+                    domains: &domains,
+                    remote: &remote,
+                    options: options.as_ref(),
+                    tls: tls_mode.unwrap_or(daemon_protocol::EdgeTls::Auto),
+                    secrets: &env,
+                };
+                let result = app.deployer.edge(&ctx, &service, &job, &networks).await;
+                grant.finish(
+                    &result.as_ref().map(|_| ()),
+                    Some(&if domains.is_empty() {
+                        "edge site removed".to_string()
+                    } else {
+                        format!("edge site for {}", domains.join(", "))
+                    }),
+                );
+                return Ok(serde_json::to_value(result?).unwrap_or(Value::Null));
+            }
             let result = app
                 .deployer
                 .upstreams(&ctx, &service, &remote, &networks)

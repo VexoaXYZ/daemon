@@ -19,7 +19,7 @@ use crate::releases::{self, Copy, Release, ReleaseLedger};
 use crate::{git, health, RETAINED_RELEASES};
 
 mod scaling;
-pub use scaling::{ScaleResult, MAX_REPLICAS};
+pub use scaling::{EdgeJob, EdgeResult, ScaleResult, MAX_REPLICAS};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DeployResult {

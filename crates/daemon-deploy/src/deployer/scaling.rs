@@ -9,7 +9,7 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use daemon_jobs::{Failure, JobContext, Progress};
-use daemon_protocol::{HealthCheck, ResourceLimits};
+use daemon_protocol::{EdgeTls, HealthCheck, JobSecrets, ResourceLimits, SiteOptions};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
@@ -1399,6 +1399,66 @@ pub struct UpstreamsResult {
     pub remote: Vec<String>,
 }
 
+/// What an edge job (`Job::Upstreams` with `edge`) asks for.
+#[derive(Debug, Clone, Copy)]
+pub struct EdgeJob<'a> {
+    pub domains: &'a [String],
+    /// `address:port` on a project network, or `127.0.0.1:port` for one
+    /// of the app's copies here.
+    pub remote: &'a [String],
+    pub options: Option<&'a SiteOptions>,
+    pub tls: EdgeTls,
+    pub secrets: &'a JobSecrets,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EdgeResult {
+    pub service: String,
+    pub domains: Vec<String>,
+    /// The app's copies here the site sends to.
+    pub local: Vec<u16>,
+    pub remote: Vec<String>,
+    /// True when empty `domains` took an edge site away.
+    pub removed: bool,
+}
+
+/// The first of `ports` that isn't one of the app's containers in its
+/// ledger: a release's own, or one of its copies.
+fn not_the_apps(releases: &[Release], ports: &[u16]) -> Option<u16> {
+    ports.iter().copied().find(|port| {
+        !releases
+            .iter()
+            .any(|r| r.port == *port || r.copies.iter().any(|c| c.port == *port))
+    })
+}
+
+/// Where an edge job's Origin CA certificate and key are, in its secrets.
+pub const ORIGIN_CERT_ENV: &str = "SERVEROS_ORIGIN_CERT";
+pub const ORIGIN_KEY_ENV: &str = "SERVEROS_ORIGIN_KEY";
+
+/// Splits an edge job's upstreams into the app's ports here
+/// (`127.0.0.1:port`) and its copies on other machines.
+fn split_edge_upstreams(remote: &[String]) -> Result<(Vec<u16>, Vec<String>), Failure> {
+    let mut local = Vec::new();
+    let mut elsewhere = Vec::new();
+    for address in remote {
+        match address.strip_prefix("127.0.0.1:") {
+            Some(port) => match port.parse::<u16>() {
+                Ok(p) if p > 0 && p.to_string() == port => local.push(p),
+                _ => {
+                    return Err(Failure::new(
+                        "upstreams",
+                        format!("{address} isn't a port on this machine"),
+                    ))
+                }
+            },
+            None => elsewhere.push(address.clone()),
+        }
+    }
+    local.dedup();
+    Ok((local, elsewhere))
+}
+
 impl Deployer {
     /// Stops what of the app isn't its live release: after a
     /// `keep_previous` deploy, once another machine's proxy has moved to
@@ -1553,6 +1613,151 @@ impl Deployer {
             service: service.to_string(),
             remote: remote.to_vec(),
         })
+    }
+}
+
+impl Deployer {
+    /// Serves the app's domains from this machine though it isn't deployed
+    /// here: a dedicated edge proxy, or a machine whose copies were started
+    /// for another machine's proxy. Copies on other machines must be on a
+    /// project network this machine is in, and copies here must be the
+    /// app's, from its ledger. Empty `domains` takes the edge site away.
+    pub async fn edge(
+        &self,
+        ctx: &JobContext,
+        service: &str,
+        job: &EdgeJob<'_>,
+        networks: &[String],
+    ) -> Result<EdgeResult, Failure> {
+        let progress = &ctx.progress;
+        let mut cancel = ctx.cancel.clone();
+        let until = std::time::Instant::now() + super::deploy_budget(ctx.timeout);
+        let proxy = self.proxy();
+        if proxy.backend == daemon_core::config::ProxyBackend::None {
+            return Err(Failure::new(
+                "upstreams",
+                "this machine uses an external proxy, so ServerOS can't serve other machines' apps from it",
+            ));
+        }
+        let _lock = super::lock_app(service, until, &mut cancel, progress).await?;
+        let mut result = EdgeResult {
+            service: service.to_string(),
+            domains: job.domains.to_vec(),
+            local: Vec::new(),
+            remote: Vec::new(),
+            removed: false,
+        };
+        if job.domains.is_empty() {
+            result.removed = proxy.remove_edge(service, &mut cancel, progress).await?;
+            progress
+                .line(if result.removed {
+                    format!("{service}'s edge site is gone from this machine")
+                } else {
+                    format!("{service} had no edge site on this machine")
+                })
+                .await;
+            return Ok(result);
+        }
+
+        let (local, remote) = split_edge_upstreams(job.remote)?;
+        if let Some(bad) = remote
+            .iter()
+            .find(|a| !crate::proxy::on_network(a, networks))
+        {
+            let on = if networks.is_empty() {
+                "this machine is on no project network".to_string()
+            } else {
+                format!(
+                    "this machine's project networks are {}",
+                    networks.join(", ")
+                )
+            };
+            return Err(Failure::new(
+                "upstreams",
+                format!("{bad} isn't another machine on this machine's project network: {on}"),
+            )
+            .with_next_step(
+                "Put both machines on the project's network, then sync the load balancer again.",
+            ));
+        }
+        if !local.is_empty() {
+            // Only the app's own copies: a port here could be anything.
+            let ledger = ReleaseLedger::new(&self.state)
+                .try_load(service)
+                .map_err(|e| {
+                    Failure::new(
+                        "upstreams",
+                        format!("couldn't read {service}'s releases: {e}"),
+                    )
+                })?;
+            if let Some(bad) = not_the_apps(&ledger.releases, &local) {
+                return Err(Failure::new(
+                    "upstreams",
+                    format!("127.0.0.1:{bad} isn't one of {service}'s copies on this machine"),
+                ));
+            }
+        }
+
+        let (https, origin) = match job.tls {
+            EdgeTls::Auto => (true, None),
+            EdgeTls::Dns01 => {
+                progress
+                    .line(format!(
+                        "{} can't get a certificate over a DNS challenge yet: it gets one the usual way, once the domain points here",
+                        proxy.backend.label()
+                    ))
+                    .await;
+                (true, None)
+            }
+            EdgeTls::Tunnel => (false, None),
+            EdgeTls::OriginCa => {
+                match (job.secrets.get(ORIGIN_CERT_ENV), job.secrets.get(ORIGIN_KEY_ENV)) {
+                    (Some(cert), Some(key)) if !cert.trim().is_empty() && !key.trim().is_empty() => {
+                        (true, Some((cert, key)))
+                    }
+                    _ => {
+                        return Err(Failure::new(
+                            "upstreams",
+                            "the job has no origin certificate and key to serve HTTPS with",
+                        )
+                        .with_next_step("Add the Origin CA certificate and key to the app's load balancer, then sync it again."))
+                    }
+                }
+            }
+        };
+
+        // As a deploy does: a machine that's only an edge may have no
+        // proxy yet, or something else on ports 80 and 443.
+        proxy.ports_available_for(proxy.backend)?;
+        proxy.ensure_installed(&mut cancel, progress).await?;
+        proxy.ensure_import()?;
+        proxy
+            .set_edge(
+                service,
+                &crate::proxy::EdgeRequest {
+                    domains: job.domains,
+                    ports: &local,
+                    remote: &remote,
+                    https,
+                    origin,
+                    options: job.options,
+                },
+                &mut cancel,
+                progress,
+            )
+            .await?;
+        let mut to: Vec<String> = local.iter().map(|p| format!("{p} here")).collect();
+        to.extend(remote.iter().cloned());
+        progress
+            .line(format!(
+                "This machine serves {} for {service}, sending requests to {}",
+                job.domains.join(", "),
+                to.join(", ")
+            ))
+            .await;
+        result.local = local;
+        result.remote = remote;
+        Ok(result)
     }
 }
 
@@ -1880,6 +2085,55 @@ mod tests {
                 "serveros-shop-c12345678901-c2".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn an_edge_tells_the_apps_copies_here_from_those_elsewhere() {
+        let (local, elsewhere) = split_edge_upstreams(&[
+            "127.0.0.1:21000".to_string(),
+            "10.64.3.3:23104".to_string(),
+            "127.0.0.1:21001".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(local, vec![21000, 21001]);
+        assert_eq!(elsewhere, vec!["10.64.3.3:23104".to_string()]);
+        for bad in [
+            "127.0.0.1:0",
+            "127.0.0.1:021000",
+            "127.0.0.1:+1",
+            "127.0.0.1:",
+        ] {
+            assert!(split_edge_upstreams(&[bad.to_string()]).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn an_edge_sends_only_to_ports_the_apps_ledger_has() {
+        let release = Release {
+            commit: "abcdef123456".into(),
+            image: "x".into(),
+            container: crate::container::container_name("shop", "abcdef123456"),
+            port: 21000,
+            deployed_at: 0,
+            status: "live".into(),
+            http: true,
+            compose: false,
+            health: None,
+            container_port: None,
+            network: None,
+            compose_file: None,
+            copies: vec![Copy {
+                container: "serveros-shop-abcdef123456-c2".into(),
+                port: 21001,
+            }],
+        };
+        assert_eq!(
+            not_the_apps(std::slice::from_ref(&release), &[21000, 21001]),
+            None
+        );
+        assert_eq!(not_the_apps(&[release], &[21000, 22, 21001]), Some(22));
+        // A machine with no release of the app has none of its copies.
+        assert_eq!(not_the_apps(&[], &[21000]), Some(21000));
     }
 
     #[test]
