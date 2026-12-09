@@ -73,14 +73,36 @@ impl Handler for DeployHandler {
                     }
                     result.map(|r| value(serde_json::to_value(r)))
                 }
-                Job::Upstreams { service, remote } => {
+                Job::Upstreams {
+                    service,
+                    remote,
+                    edge,
+                    domains,
+                    options,
+                    tls_mode,
+                    env,
+                } => {
                     // As serverosd does, from the networks the
                     // network-harness beside it was told to have.
                     let networks = network_addresses(&network_state);
-                    deployer
-                        .upstreams(&ctx, &service, &remote, &networks)
-                        .await
-                        .map(|r| value(serde_json::to_value(r)))
+                    if edge {
+                        let job = daemon_deploy::deployer::EdgeJob {
+                            domains: &domains,
+                            remote: &remote,
+                            options: options.as_ref(),
+                            tls: tls_mode.unwrap_or(daemon_protocol::EdgeTls::Auto),
+                            secrets: &env,
+                        };
+                        deployer
+                            .edge(&ctx, &service, &job, &networks)
+                            .await
+                            .map(|r| value(serde_json::to_value(r)))
+                    } else {
+                        deployer
+                            .upstreams(&ctx, &service, &remote, &networks)
+                            .await
+                            .map(|r| value(serde_json::to_value(r)))
+                    }
                 }
                 Job::Retire { service } => deployer
                     .retire(&ctx, &service)
