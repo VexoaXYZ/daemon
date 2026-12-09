@@ -9,6 +9,7 @@ use serde::Serialize;
 use tokio::sync::watch;
 
 use super::restarts::{self, Restarts};
+use super::update_restarts::{self, UpcomingRestart};
 
 /// How many lines of a listing (upgradable packages, holds) are read. The
 /// live log keeps 40; a machine a year behind can have a few thousand.
@@ -52,6 +53,10 @@ pub struct PackageUpdate {
     pub candidate: String,
     pub security: bool,
     pub arch: Option<String>,
+    /// Services installing it may restart. Left out (not empty) when the
+    /// machine couldn't be asked, and after an install.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub services: Option<Vec<UpcomingRestart>>,
 }
 
 /// Which distribution and release this is, from /etc/os-release, so machines
@@ -208,6 +213,7 @@ pub async fn package_updates(
                         candidate: u.candidate.clone(),
                         security: secure.contains(&key),
                         arch: Some(u.arch.clone()),
+                        services: None,
                     }
                 })
                 .collect();
@@ -216,6 +222,12 @@ pub async fn package_updates(
             (lines, security_lines, packages)
         }
     };
+
+    let mut packages: Vec<PackageUpdate> = packages;
+    if !apply {
+        progress.phase("services", Some(80)).await;
+        update_restarts::annotate(manager, &mut packages, &mut cancel).await;
+    }
 
     let mut applied = false;
 
@@ -1345,6 +1357,7 @@ fn parse_apt_line(line: &str) -> Option<PackageUpdate> {
         candidate: candidate.to_string(),
         security: suites.split(',').any(|s| s.contains("-security")),
         arch: Some(arch.to_string()),
+        services: None,
     })
 }
 
@@ -1802,6 +1815,7 @@ mod tests {
                 candidate: "3.0.13-0ubuntu3.5".into(),
                 security: true,
                 arch: Some("amd64".into()),
+                services: None,
             }
         );
 

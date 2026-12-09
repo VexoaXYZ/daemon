@@ -19,6 +19,7 @@ mod service_stats;
 mod tls_ask;
 mod traffic;
 mod tunnel;
+mod update_restarts;
 mod workers;
 
 use std::sync::Arc;
