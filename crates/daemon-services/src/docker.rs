@@ -479,6 +479,31 @@ impl DockerAdapter {
         Ok(id)
     }
 
+    /// Creates a container from a create request without starting it, so
+    /// its settings (an agent run's keys) go over the socket rather than
+    /// through a command line. Gives back its id.
+    pub async fn create(&self, name: &str, body: &serde_json::Value) -> Result<String> {
+        if !valid_container_ref(name) {
+            return Err(ServiceError::Docker(format!(
+                "{name:?} is not a valid container name"
+            )));
+        }
+        let created = self
+            .call(
+                "POST",
+                &format!("/containers/create?name={name}"),
+                Some(body),
+                &[201],
+                &format!("create {name}"),
+            )
+            .await?;
+        Ok(serde_json::from_slice::<serde_json::Value>(&created.body)?
+            .get("Id")
+            .and_then(|i| i.as_str())
+            .unwrap_or(name)
+            .to_string())
+    }
+
     pub(crate) async fn call(
         &self,
         method: &str,

@@ -1,5 +1,6 @@
 mod cli;
 mod daemon;
+mod egress;
 mod logging;
 mod settings;
 
@@ -60,6 +61,16 @@ enum Command {
         plan: bool,
     },
     Version,
+    /// The egress proxy an agent run's container goes out through; the
+    /// daemon starts it in a container of its own for each run.
+    #[command(hide = true)]
+    EgressProxy {
+        #[arg(long, default_value = "0.0.0.0:3128")]
+        listen: String,
+        /// A host to let through: `host`, `host:port` or `*.domain`.
+        #[arg(long)]
+        allow: Vec<String>,
+    },
     /// Tools for checking a build; not part of the everyday CLI.
     #[command(hide = true)]
     Debug {
@@ -76,6 +87,15 @@ enum DebugCommand {
 
 fn main() {
     let cli = Cli::parse();
+    // Runs in a container with nothing of the machine's: no settings to
+    // read and no reports to send.
+    if let Command::EgressProxy { listen, allow } = &cli.command {
+        if let Err(e) = egress::run(listen, allow) {
+            eprintln!("serverosd egress-proxy: {e:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let paths = cli.root.as_deref().map(Paths::under).unwrap_or_default();
 
     let file = error_reports::FileSettings::read(&paths.config_file());
@@ -109,6 +129,7 @@ fn main() {
         Command::Debug {
             command: DebugCommand::SentryTest,
         } => sentry_test(&decision, reports.is_on()),
+        Command::EgressProxy { .. } => unreachable!("handled before anything else"),
     };
 
     if let Err(e) = result {

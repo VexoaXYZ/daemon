@@ -38,6 +38,9 @@ impl Handler for JobHandler {
                 .collect(),
             Job::BackupTo { destination, .. } => super::backup_ops::secrets(destination),
             Job::ServiceExec { .. } => daemon_services::exec::secrets(job),
+            Job::AgentRun { env, checkout, .. } => {
+                super::agent_run::secrets(env, checkout.as_ref())
+            }
             Job::ImageUpdate { registries, .. } => registries
                 .iter()
                 .map(|r| r.password.0.clone())
@@ -632,6 +635,57 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
             let result =
                 super::service_ops::exec(&ctx, &container, &command, timeout_secs, &env).await;
             let summary: String = command.chars().take(80).collect();
+            grant.finish(&result.as_ref().map(|_| ()), Some(&summary));
+            result
+        }
+
+        Job::AgentRun {
+            run,
+            service,
+            tools,
+            command,
+            env,
+            service_env,
+            checkout,
+            timeout_secs,
+            cpus,
+            memory_mb,
+            allow_hosts,
+        } => {
+            let plan = super::agent_run::plan(
+                &run,
+                &ctx.id,
+                tools,
+                command,
+                env,
+                service_env,
+                checkout,
+                timeout_secs,
+                cpus,
+                memory_mb,
+                allow_hosts,
+            )?;
+            let managed = managed(&app, &service).await?;
+            let container = super::service_ops::container_of(&managed)
+                .ok_or_else(|| {
+                    Failure::new(
+                        "agent_run",
+                        format!(
+                            "{} isn't a container, so there's no image to run the agent from",
+                            managed.name
+                        ),
+                    )
+                })?
+                .to_string();
+            let grant = authorize(Operation::Service(ServiceOp::AgentRun {
+                service: managed.key.clone(),
+            }))?;
+            let binary = std::env::current_exe().unwrap_or_else(|_| app.paths.binary.clone());
+            let result =
+                super::agent_run::run(&ctx, &plan, &container, &app.paths.jobs_dir(), &binary)
+                    .await;
+            let summary = format!("{} (allowed: {})", plan.name, plan.allow.join(","));
+            let summary: String = summary.chars().take(300).collect();
             grant.finish(&result.as_ref().map(|_| ()), Some(&summary));
             result
         }

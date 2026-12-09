@@ -1,3 +1,4 @@
+mod agent_run;
 mod app;
 mod backup_ops;
 mod clone;
@@ -130,6 +131,11 @@ pub fn run(paths: Paths) -> anyhow::Result<()> {
         );
         if swept > 0 {
             info!(swept, "removed workspaces left by deploys that never finished");
+        }
+        // Before any job can start, so no run of this daemon's is swept.
+        let removed = agent_run::sweep(&paths.jobs_dir()).await;
+        if removed > 0 {
+            info!(removed, "removed what agent runs left when the daemon last stopped");
         }
         {
             let app = Arc::clone(&app);

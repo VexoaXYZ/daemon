@@ -39,6 +39,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --workspace --no-run
+      # The agent run test starts the serverosd built next to it.
+      - run: cargo build -p serverosd
       - run: sudo -E env "PATH=$PATH" cargo test --workspace -- --include-ignored
 
   # A scaled app's site, in every mode, loaded in real nginx, Apache,

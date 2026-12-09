@@ -344,4 +344,18 @@ mod tests {
         assert!(checks.contains(&Check::ReadOnlyMode));
         assert!(!checks.contains(&Check::CreatedByUs));
     }
+
+    #[test]
+    fn an_agent_run_is_confirmed_and_blocked_in_read_only_mode() {
+        let run = Operation::Service(ServiceOp::AgentRun {
+            service: "docker:abc123def456".into(),
+        });
+        let checks = checks_for(&run);
+
+        assert_eq!(run.verb(), "service.agent_run");
+        assert_eq!(run.target(), "docker:abc123def456");
+        assert!(checks.contains(&Check::Confirmation));
+        assert!(checks.contains(&Check::ReadOnlyMode));
+        assert!(!checks.contains(&Check::CreatedByUs));
+    }
 }

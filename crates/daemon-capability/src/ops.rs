@@ -74,6 +74,7 @@ pub enum ServiceOp {
     Adopt { service: String },
     Unadopt { service: String },
     Exec { service: String },
+    AgentRun { service: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -183,6 +184,7 @@ impl Operation {
                 ServiceOp::Adopt { .. } => "service.adopt",
                 ServiceOp::Unadopt { .. } => "service.unadopt",
                 ServiceOp::Exec { .. } => "service.exec",
+                ServiceOp::AgentRun { .. } => "service.agent_run",
             },
             Operation::Deploy(d) => match d {
                 DeployOp::FetchSource { .. } => "deploy.fetch",
@@ -252,7 +254,8 @@ impl Operation {
                 | ServiceOp::Repair { service }
                 | ServiceOp::Adopt { service }
                 | ServiceOp::Unadopt { service }
-                | ServiceOp::Exec { service } => service.clone(),
+                | ServiceOp::Exec { service }
+                | ServiceOp::AgentRun { service } => service.clone(),
                 ServiceOp::ReadConfig { service, path } => format!("{service} {}", path.display()),
             },
             Operation::Deploy(d) => match d {
@@ -333,6 +336,7 @@ impl Operation {
                 | Operation::Service(ServiceOp::Remove { .. })
                 | Operation::Service(ServiceOp::Repair { .. })
                 | Operation::Service(ServiceOp::Exec { .. })
+                | Operation::Service(ServiceOp::AgentRun { .. })
                 | Operation::Data(DataOp::DeleteFile { .. })
         )
     }

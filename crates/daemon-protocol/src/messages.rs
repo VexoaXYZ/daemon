@@ -1069,6 +1069,42 @@ pub enum Job {
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         env: BTreeMap<String, String>,
     },
+    /// A coding agent's run in a container of its own, removed afterwards
+    /// with its network and files. The container starts from the image of
+    /// `service` (the Coding agent), borrows that container's volumes at
+    /// `tools` read-only, runs `command` with `sh -c` and no privileges, and
+    /// reaches the internet only through an egress proxy that lets through
+    /// the hosts in `allow_hosts`. The repository is cloned by the daemon,
+    /// outside the container, so its token never enters it.
+    AgentRun {
+        /// Names the run's container, network and folder: lowercase
+        /// letters, digits and `-`, up to 40.
+        run: String,
+        service: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tools: Vec<String>,
+        command: String,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        env: BTreeMap<String, String>,
+        /// Settings copied from the Coding agent container's own
+        /// environment when `env` doesn't set them: its PATH, keys set on
+        /// the service. Only these names; nothing else of it is copied.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        service_env: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checkout: Option<AgentCheckout>,
+        #[serde(default)]
+        timeout_secs: Option<u64>,
+        /// Whole CPUs; the machine's count at most.
+        #[serde(default)]
+        cpus: Option<u16>,
+        #[serde(default)]
+        memory_mb: Option<u64>,
+        /// `host`, `host:port` or `*.domain`. A host without a port is
+        /// allowed on 443 and 80.
+        #[serde(default)]
+        allow_hosts: Vec<String>,
+    },
     /// A query against a database the machine runs itself (PostgreSQL,
     /// MySQL or MariaDB as a systemd unit), for the panel's Database tab.
     /// The daemon runs the client with fixed arguments, and the query only
@@ -1787,6 +1823,18 @@ impl std::fmt::Debug for JobSecrets {
             .entries(self.0.keys().map(|k| format!("{k}=[redacted]")))
             .finish()
     }
+}
+
+/// The repository an agent run works in, cloned by the daemon into the
+/// run's `/work/repo` before the container starts: `branch` checked out,
+/// with `origin/<branch>` at the commit it started from.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentCheckout {
+    /// An `https://` address.
+    pub repo: String,
+    pub branch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<RepoToken>,
 }
 
 /// A repository token. Its Debug says nothing, so a logged spec doesn't
@@ -2821,6 +2869,49 @@ mod tests {
         // Left out when not set, so older daemons see nothing new.
         let quiet = serde_json::to_string(&MachineSettings::default()).unwrap();
         assert!(!quiet.contains("error_reports"), "{quiet}");
+    }
+
+    #[test]
+    fn agent_run_reads_as_the_panel_sends_it() {
+        let job: Job = serde_json::from_value(serde_json::json!({
+            "type": "agent_run",
+            "run": "wf-12",
+            "service": "docker:abc123",
+            "tools": ["/opt/agent"],
+            "command": "exec sh -c \"$SERVEROS_AGENT_SCRIPT\"",
+            "env": {"SERVEROS_AGENT_KIND": "claude"},
+            "service_env": ["PATH", "ANTHROPIC_API_KEY"],
+            "checkout": {"repo": "https://github.com/acme/shop.git", "branch": "main", "token": "ghs_x"},
+            "timeout_secs": 1200,
+            "cpus": 2,
+            "memory_mb": 4096,
+            "allow_hosts": ["api.anthropic.com", "*.npmjs.org"],
+        }))
+        .unwrap();
+        let Job::AgentRun {
+            run,
+            checkout: Some(checkout),
+            allow_hosts,
+            ..
+        } = &job
+        else {
+            panic!("{job:?}");
+        };
+        assert_eq!(run, "wf-12");
+        assert_eq!(checkout.token, Some(RepoToken("ghs_x".into())));
+        assert_eq!(allow_hosts.len(), 2);
+        assert!(!format!("{job:?}").contains("ghs_x"));
+        let back: Job = serde_json::from_value(serde_json::to_value(&job).unwrap()).unwrap();
+        assert_eq!(back, job);
+
+        // The least a panel can send.
+        let least: Job = serde_json::from_value(serde_json::json!({
+            "type": "agent_run", "run": "r", "service": "docker:a", "command": "true",
+        }))
+        .unwrap();
+        assert!(
+            matches!(least, Job::AgentRun { checkout: None, ref allow_hosts, .. } if allow_hosts.is_empty())
+        );
     }
 
     #[test]
