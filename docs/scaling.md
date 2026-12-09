@@ -240,6 +240,45 @@ out. The site's first line keeps it (`remote=…`), so a deploy, a scale or a
 switch on this machine rewrites the site with it, and only `upstreams`
 changes it. It waits for a deploy, rollback or scale of the app to finish.
 
+### On an edge machine
+
+```json
+{ "type": "upstreams", "service": "shop", "edge": true,
+  "domains": ["shop.example.com"],
+  "remote": ["10.64.3.3:23104", "127.0.0.1:21000"],
+  "options": { "maintenance": false },
+  "tls_mode": "auto" }
+```
+
+With `edge`, this machine serves the app's domains though the app isn't
+deployed here: as a dedicated edge proxy in front of the copies, or as a
+machine with copies that answers visitors directly too (behind Cloudflare
+or a cloud load balancer, say). It gets a site of its own for the app,
+sending `domains` to `remote`. An address on a project network is checked
+as above; `127.0.0.1:port` must be one of the app's copies here, from its
+ledger. A machine with no copies of its own writes `port=0` on the site's
+first line, which only an edge site may have.
+
+- `options` are the site's switches, as `site_options` sends them; left
+  out, it keeps the ones it has.
+- `tls_mode`: `auto` gets a certificate the usual way. `origin_ca` serves
+  HTTPS with the certificate and key the job carries in `env`
+  (`SERVEROS_ORIGIN_CERT`, `SERVEROS_ORIGIN_KEY`), kept in the proxy's
+  folder as `<app>.origin/`, readable only by root and the proxy's group,
+  and covering the site's wildcards too. `tunnel` serves plain HTTP for a
+  tunnel in front. `dns01` isn't done yet: no proxy here gets a
+  certificate over a DNS challenge, so the site gets one the usual way and
+  the job's log says so.
+- Empty `domains` takes the edge site away, with its switches and
+  certificate. The copies here keep running.
+- It never replaces or removes an app's own site: a machine where the app
+  is deployed refuses, and a deploy of the app here later writes its own
+  site over the edge site.
+- A proxy switch moves edge sites as they are, certificate included.
+
+The panel sends `edge` only to daemons that have it; an older one would
+ignore the field and treat the job as a plain `upstreams`.
+
 ### What isn't checked between machines
 
 Nothing authenticates one machine to another. A copy on another machine
@@ -273,17 +312,20 @@ itself too, or keep its copies on its own machine.
 
 What copies on other machines don't do yet, in the order worth doing:
 
-- **More than one machine serving the domain.** The app's own machine is the
-  only one with its proxy, so if it goes down the app does too, however
-  many copies run elsewhere; copies on other machines add capacity, not
-  uptime. The next step is the proxy on two or more machines, each sending
-  to every copy, with visitors sent to whichever is up by one of:
+- **More than one machine serving the domain.** Edge sites (above) let
+  other machines serve it too, each sending to every copy, but visitors
+  still have to be sent to whichever is up, and that is the panel's part,
+  by one of:
   - Cloudflare load balancing, where the workspace has Cloudflare connected
     (health checks, failover in seconds; a paid Cloudflare add-on);
   - a floating IP that moves between machines (Hetzner, DigitalOcean and
     others; free and fast, one provider at a time);
   - several DNS records, one per machine (simplest, but slow to fail over
     and awkward for certificates).
+
+  Certificates over a DNS challenge would let every edge get its own
+  without the domain pointing at it; until then an edge behind Cloudflare
+  uses `origin_ca`.
 - **All traffic goes through one machine.** Its bandwidth and its proxy set
   the ceiling, and copies elsewhere are one WireGuard hop further away. More
   than one machine serving the domain fixes this too.
