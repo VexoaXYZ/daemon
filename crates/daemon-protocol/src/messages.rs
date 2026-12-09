@@ -1675,11 +1675,13 @@ pub struct SecretWrap {
     /// worth an event of its own; after it, it only ran out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<i64>,
-    /// The API path the panel read to make the token, like
-    /// `secret/data/apps/web`: the `creation_path` from the `wrap_info`
-    /// OpenBao answered it with. When it's given, OpenBao is asked where
-    /// the token was made before it is unwrapped, and anything else is
-    /// refused. Missing, the token is unwrapped without asking, as before.
+    /// The API path the panel asked OpenBao to read to make the token, like
+    /// `secret/data/apps/web`: the path in its own request, never the
+    /// `creation_path` OpenBao answered with, since a tampered answer would
+    /// then bring both the token and the path to check it against. When
+    /// it's given, OpenBao is asked where the token was made before it is
+    /// unwrapped, and anything else is refused. Missing, the token is
+    /// unwrapped without asking, as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     pub env: BTreeMap<String, String>,

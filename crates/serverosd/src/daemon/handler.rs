@@ -891,7 +891,7 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
                 // outlast a token, and that isn't someone else using it.
                 let now = || time::OffsetDateTime::now_utc().unix_timestamp();
                 // Checked before actions.log names anything from it.
-                if let Err(failure) = secrets::check(&refs, &spec.env, now()) {
+                if let Err(failure) = secrets::check(&refs, &spec.env) {
                     grant.finish(&Err(failure.clone()), None);
                     return Err(failure);
                 }
