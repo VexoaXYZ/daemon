@@ -13,7 +13,8 @@
 # on a machine, offer their ports on the network, add them to a's proxy;
 # take them out of a's proxy before scaling down; start a new version
 # beside the old, offer it, swap, retire the old. c also serves the domain
-# itself for a while, as an edge proxy.
+# itself for a while, as an edge proxy, and a new version staged on b is
+# called off before a's proxy moves to it.
 #
 #   make e2e-multi
 #
@@ -473,6 +474,41 @@ check "the edge site is taken away" field_is "$answer" .result.removed true
 check "c has no site for web" sh -c "! docker exec $PREFIX-c test -e /etc/caddy/serveros.d/web.caddy"
 check "c's copy keeps running for a's proxy" running_is c 1
 check "a still serves the domain" sh -c "docker exec $PREFIX-a curl -fsS -H 'Host: $DOMAIN' http://127.0.0.1/ >/dev/null"
+
+scenario 6e "b stages a new version, and the rollout is called off before a's proxy moves"
+# As AppNodes does when another machine didn't stage it: b's new release
+# goes, and the release a still sends to is b's live one again.
+start_load call-off
+names_on() { msh "$1" "docker ps --filter label=com.serveros.app=web --format '{{.Names}}' | sort | tr '\n' ' '"; }
+names_are() { local got; got=$(names_on "$1"); [ "$got" = "$2" ] || { echo "$1 runs $got, wanted $2"; return 1; }; }
+old_names=$(names_on b)
+answer=$(job b "$(node_deploy "$TWO" 2 true)")
+must "b starts version two beside version one" "$answer"
+STAGED=$(printf '%s' "$answer" | jq -r '[.result.container] + [.result.copies[]?.container] | join(" ")')
+check "4 containers of web run on b" running_is b 4
+answer=$(job b '{"type":"retire","service":"web","rollback":true}')
+check "b calls version two off" succeeded "$answer"
+check "version one is live again" field_is "$answer" .result.live "$ONE"
+check "removing version two's 2 containers" field_is "$answer" '.result.removed | length' 2
+check "and stopping nothing else" field_is "$answer" '.result.stopped | length' 0
+for name in $STAGED; do
+    check "$name is gone" sh -c "! docker exec $PREFIX-b docker inspect $name >/dev/null 2>&1"
+done
+check "version one's containers run on b as they did" names_are b "$old_names"
+for port in $B_PORTS; do
+    check "b's copy on $port still answers with version one" sh -c "docker exec $PREFIX-a curl -fsS --max-time 5 http://${ADDR[b]}:$port/ | grep -q '^one '"
+done
+answer=$(job b "$(node_scale 2)")
+check "b's ledger has version one live with its copy" field_is "$answer" .result.commit "$ONE"
+check "on the ports a sends to" field_is "$answer" '[.result.port] + [.result.copies[].port] | map(tostring) | join(" ")' "$B_PORTS"
+answer=$(job b '{"type":"retire","service":"web","rollback":true}')
+check "calling it off again finds nothing to go back to" state_is failed "$answer"
+check "and changes nothing" running_is b 2
+sleep 3
+stop_load call-off
+check "no request failed while b's new version was called off" no_failed_requests call-off
+check "b's copies answered requests" answered_from call-off b
+check "every answer is version one" only_version call-off one
 
 scenario 7 "machine c goes away under load"
 start_load lost-c
