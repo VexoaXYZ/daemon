@@ -1361,6 +1361,8 @@ pub async fn remove_image(tag: &str, progress: &Progress) {
     .await;
 }
 
+/// Brings a Compose stack up from its files. `scale`: one of its services
+/// runs as that many copies, rather than as many as its file says.
 #[allow(clippy::too_many_arguments)]
 pub async fn compose_up(
     dir: &Path,
@@ -1368,6 +1370,7 @@ pub async fn compose_up(
     project: &str,
     env_file: Option<&Path>,
     extra_env: &[(&str, &str)],
+    scale: Option<(&str, u32)>,
     timeout: Duration,
     cancel: &mut watch::Receiver<bool>,
     progress: &Progress,
@@ -1386,6 +1389,10 @@ pub async fn compose_up(
     }
 
     args.extend(["up", "-d", "--build", "--remove-orphans"].map(String::from));
+    if let Some((service, copies)) = scale {
+        args.push("--scale".into());
+        args.push(format!("{service}={copies}"));
+    }
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let env = [builder_env(has_buildx(cancel).await), extra_env].concat();
     let outcome = run_child(
@@ -1405,6 +1412,34 @@ pub async fn compose_up(
     } else {
         Err(failure_from("build", outcome, "docker compose up"))
     }
+}
+
+/// The running containers of one service of a Compose project, as Compose
+/// named them (`serveros-www-web-1`).
+pub async fn compose_service_containers(
+    project: &str,
+    service: &str,
+) -> Result<Vec<String>, String> {
+    let project = format!("label=com.docker.compose.project={project}");
+    let service = format!("label=com.docker.compose.service={service}");
+    let out = docker_output(&[
+        "ps",
+        "--filter",
+        &project,
+        "--filter",
+        &service,
+        "--format",
+        "{{.Names}}",
+    ])
+    .await?;
+    let mut names: Vec<String> = out
+        .lines()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(String::from)
+        .collect();
+    names.sort();
+    Ok(names)
 }
 
 /// Where one of a Compose stack's containers is at.

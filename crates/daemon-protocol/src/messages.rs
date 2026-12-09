@@ -903,6 +903,12 @@ pub enum Job {
         /// scaled. Kept for the app's later scales and rollbacks.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         shared_storage: bool,
+        /// For an app run from a Compose file: the one stateless service in
+        /// it to run as `replicas` copies, which Compose names
+        /// (`serveros-www-web-1`, `-2`, …). A service that looks like a
+        /// database is refused.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        compose_service: Option<String>,
     },
     /// Sends the app's site here to its copies on other machines too, as
     /// `address:port` on a project network, keeping everything else about
@@ -1520,6 +1526,10 @@ pub struct DeploySpec {
     /// every copy shares, so it may run as `replicas` copies all the same.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shared_storage: bool,
+    /// As on `Job::Scale`: the Compose file's service to run as `replicas`
+    /// copies, or as many as run now when `replicas` is missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compose_service: Option<String>,
 }
 
 /// How an app's image is made.
@@ -2232,6 +2242,40 @@ mod tests {
             panic!("not a deploy");
         };
         assert!(spec.shared_storage);
+    }
+
+    #[test]
+    fn scales_and_deploys_can_name_a_compose_service_and_are_written_as_before_without_it() {
+        let plain = serde_json::json!({"type": "scale", "service": "www", "replicas": 3});
+        let job: Job = serde_json::from_value(plain.clone()).unwrap();
+        assert!(matches!(
+            job,
+            Job::Scale {
+                compose_service: None,
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_value(&job).unwrap(), plain);
+        let raw = serde_json::json!({"type": "scale", "service": "www", "replicas": 3, "compose_service": "web"});
+        let job: Job = serde_json::from_value(raw.clone()).unwrap();
+        let Job::Scale {
+            compose_service, ..
+        } = &job
+        else {
+            panic!("not a scale");
+        };
+        assert_eq!(compose_service.as_deref(), Some("web"));
+        assert_eq!(serde_json::to_value(&job).unwrap(), raw);
+
+        let plain = serde_json::json!({"type": "deploy", "service": "www", "commit": "abc", "compose_file": "compose.yaml"});
+        let job: Job = serde_json::from_value(plain).unwrap();
+        let wire = serde_json::to_value(&job).unwrap();
+        assert!(wire.get("compose_service").is_none(), "{wire}");
+        let raw = serde_json::json!({"type": "deploy", "service": "www", "commit": "abc", "compose_file": "compose.yaml", "replicas": 2, "compose_service": "web"});
+        let Job::Deploy(spec) = serde_json::from_value::<Job>(raw).unwrap() else {
+            panic!("not a deploy");
+        };
+        assert_eq!(spec.compose_service.as_deref(), Some("web"));
     }
 
     #[test]

@@ -114,6 +114,7 @@ impl Handler for DeployHandler {
                     drain_secs,
                     elsewhere,
                     shared_storage,
+                    compose_service,
                 } => deployer
                     .scale(
                         &ctx,
@@ -122,6 +123,7 @@ impl Handler for DeployHandler {
                         drain_secs,
                         elsewhere,
                         shared_storage,
+                        compose_service.as_deref(),
                     )
                     .await
                     .map(|r| value(serde_json::to_value(r))),

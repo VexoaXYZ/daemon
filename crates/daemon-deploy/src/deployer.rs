@@ -811,6 +811,7 @@ impl Deployer {
             &prev.container,
             env_file.as_deref(),
             docker_env,
+            None,
             time,
             &mut cancel,
             progress,
@@ -1570,6 +1571,38 @@ impl Deployer {
         replace_dir(workspace, &dir)?;
         let env_file = self.write_env(service, commit, &body)?;
 
+        // One service run as copies: as many as asked for, else as many as
+        // run now, so the deploy doesn't scale it down to its file's count.
+        let mut scale = None;
+        if let Some(target) = spec.compose_service.as_deref().map(str::trim) {
+            match scaling::compose_service_problem(target) {
+                Some(why) => {
+                    progress
+                        .line(format!(
+                            "{why}, so the Compose file says how many copies of it run"
+                        ))
+                        .await
+                }
+                None => {
+                    let running = container::compose_service_containers(&project, target)
+                        .await
+                        .map(|names| names.len() as u32)
+                        .unwrap_or(0);
+                    let copies = spec.replicas.unwrap_or(running);
+                    if spec.replicas.is_some() || copies > 1 {
+                        let copies = copies.clamp(1, MAX_REPLICAS);
+                        progress
+                            .line(format!(
+                                "running {target} as {copies} {}",
+                                if copies == 1 { "copy" } else { "copies" }
+                            ))
+                            .await;
+                        scale = Some((target, copies));
+                    }
+                }
+            }
+        }
+
         progress.phase("build", Some(40)).await;
         container::compose_up(
             &dir,
@@ -1577,6 +1610,7 @@ impl Deployer {
             &project,
             env_file.as_deref(),
             docker_env,
+            scale,
             left(until),
             cancel,
             progress,
@@ -1652,7 +1686,7 @@ impl Deployer {
             restart_note: Some("Compose projects are recreated in place, so the service restarted briefly during this deploy.".into()),
             limits: None,
             proxy_note: proxy_route.note(),
-            replicas: None,
+            replicas: scale.map(|(_, copies)| copies),
             copies: Vec::new(),
             replicas_note: None,
             container_port: None,

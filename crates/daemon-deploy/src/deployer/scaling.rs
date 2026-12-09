@@ -1002,7 +1002,9 @@ impl Deployer {
     /// are served by another machine's proxy, so nothing is published
     /// here, and 0 stops them all. `shared_storage`: the operator confirmed
     /// the app's read-write volumes are on storage every copy shares, which
-    /// is kept for its later scales and rollbacks.
+    /// is kept for its later scales and rollbacks. `compose_service`: for
+    /// an app run from a Compose file, the service in it to scale.
+    #[allow(clippy::too_many_arguments)]
     pub async fn scale(
         &self,
         ctx: &JobContext,
@@ -1011,6 +1013,7 @@ impl Deployer {
         drain: Option<u32>,
         elsewhere: bool,
         shared_storage: bool,
+        compose_service: Option<&str>,
     ) -> Result<ScaleResult, Failure> {
         let progress = &ctx.progress;
         let mut cancel = ctx.cancel.clone();
@@ -1052,10 +1055,31 @@ impl Deployer {
                 .with_next_step("Deploy it first.")
         })?;
         if release.is_compose() {
-            return Err(
-                Failure::new("scale", "apps run from a Compose file can't be scaled here")
-                    .with_next_step("Set replicas in the Compose file instead."),
-            );
+            let Some(target) = compose_service.map(str::trim).filter(|s| !s.is_empty()) else {
+                return Err(Failure::new(
+                    "scale",
+                    "apps run from a Compose file can't be scaled here",
+                )
+                .with_next_step("Set replicas in the Compose file instead."));
+            };
+            if elsewhere {
+                return Err(Failure::new(
+                    "scale",
+                    "an app run from a Compose file doesn't run copies for another machine's proxy",
+                ));
+            }
+            let timeout = super::deploy_budget(ctx.timeout);
+            return self
+                .scale_compose(
+                    service,
+                    &release,
+                    target,
+                    replicas,
+                    timeout,
+                    &mut cancel,
+                    progress,
+                )
+                .await;
         }
         // Stopping them all starts nothing, so needs no health check.
         if !release.http && replicas > 0 {
@@ -1460,6 +1484,191 @@ impl Deployer {
             .line(format!(
                 "{service} runs as {replicas} {} now",
                 copies_word(replicas)
+            ))
+            .await;
+        Ok(result)
+    }
+}
+
+/// Why `name` can't be scaled as a Compose service, if it can't: not a
+/// name Compose takes, or one that looks like a database, whose copies
+/// would each keep data of their own.
+pub(super) fn compose_service_problem(name: &str) -> Option<String> {
+    if !valid_compose_service(name) {
+        return Some(format!("{name:?} isn't the name of a Compose service"));
+    }
+    if is_database_service(name) {
+        return Some(format!(
+            "{name} looks like a database, and copies of one don't share its data"
+        ));
+    }
+    None
+}
+
+/// `[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}`: a name Compose takes for a service,
+/// and nothing a command line could read as more than one argument.
+fn valid_compose_service(name: &str) -> bool {
+    let mut chars = name.chars();
+    name.len() <= 63
+        && chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// Whether a Compose service looks like a database or other data store, by
+/// its name or a word of it (`db`, `app-redis`, `primary_mysql`).
+fn is_database_service(name: &str) -> bool {
+    const STORES: &[&str] = &[
+        "postgres",
+        "postgresql",
+        "pgsql",
+        "pg",
+        "mysql",
+        "mariadb",
+        "redis",
+        "valkey",
+        "mongo",
+        "mongodb",
+        "memcached",
+        "clickhouse",
+        "influxdb",
+        "cockroach",
+        "cassandra",
+        "elasticsearch",
+        "opensearch",
+        "sqlite",
+        "db",
+        "database",
+    ];
+    let name = name.to_ascii_lowercase();
+    STORES.contains(&name.as_str()) || name.split(['-', '_', '.']).any(|w| STORES.contains(&w))
+}
+
+impl Deployer {
+    /// Runs one stateless service of a Compose app as `replicas` copies
+    /// (`docker compose up -d --no-recreate --scale`): what runs already
+    /// is left as it is, and Compose names the copies.
+    #[allow(clippy::too_many_arguments)]
+    async fn scale_compose(
+        &self,
+        service: &str,
+        release: &Release,
+        target: &str,
+        replicas: u32,
+        timeout: Duration,
+        cancel: &mut watch::Receiver<bool>,
+        progress: &Progress,
+    ) -> Result<ScaleResult, Failure> {
+        if let Some(why) = compose_service_problem(target) {
+            return Err(Failure::new("scale", why)
+                .with_next_step("Pick a stateless service of the Compose file, like its web server, and scale that."));
+        }
+        let dir = self.compose_dir(service);
+        if !dir.exists() {
+            return Err(Failure::new(
+                "scale",
+                format!("{service}'s Compose files aren't on this machine"),
+            )
+            .with_next_step("Deploy the app again, then scale it."));
+        }
+        let project = &release.container;
+        let read = |e: String| {
+            Failure::new(
+                "scale",
+                format!("couldn't list the copies of {target}: {e}"),
+            )
+        };
+        let before = container::compose_service_containers(project, target)
+            .await
+            .map_err(read)?;
+        let mut result = ScaleResult {
+            service: service.to_string(),
+            commit: release.commit.clone(),
+            port: release.port,
+            replicas: before.len() as u32,
+            wanted: replicas,
+            copies: Vec::new(),
+            started: Vec::new(),
+            stopped: Vec::new(),
+            note: None,
+            memory: None,
+        };
+        if before.len() as u32 == replicas {
+            progress
+                .line(format!(
+                    "{target} of {service} already runs as {replicas} {}",
+                    copies_word(replicas)
+                ))
+                .await;
+            return Ok(result);
+        }
+
+        let file = release.compose_file.as_deref().unwrap_or("compose.yaml");
+        let env_file = self.env_file(service, &release.commit);
+        let scale = format!("{target}={replicas}");
+        let mut args = vec!["compose", "-p", project.as_str(), "-f", file];
+        let env_path = env_file.to_string_lossy();
+        if env_file.exists() {
+            args.extend(["--env-file", env_path.as_ref()]);
+        }
+        args.extend([
+            "up",
+            "-d",
+            "--no-recreate",
+            "--scale",
+            scale.as_str(),
+            target,
+        ]);
+        progress.phase("scale", Some(40)).await;
+        progress
+            .line(format!(
+                "scaling {target} of {service} from {} to {replicas} {}",
+                before.len(),
+                copies_word(replicas)
+            ))
+            .await;
+        let outcome = daemon_jobs::run_child(
+            "docker",
+            &args,
+            Some(&dir),
+            &[],
+            timeout,
+            cancel,
+            progress,
+            None,
+        )
+        .await;
+        if !outcome.success() {
+            return Err(Failure::new(
+                "scale",
+                format!(
+                    "docker compose couldn't run {target} as {replicas} {}",
+                    copies_word(replicas)
+                ),
+            )
+            .with_output(outcome.tail().to_vec()));
+        }
+        if replicas > before.len() as u32 {
+            container::compose_settled(project, progress).await?;
+        }
+        let after = container::compose_service_containers(project, target)
+            .await
+            .map_err(read)?;
+        result.replicas = after.len() as u32;
+        result.started = after
+            .iter()
+            .filter(|n| !before.contains(n))
+            .cloned()
+            .collect();
+        result.stopped = before
+            .iter()
+            .filter(|n| !after.contains(n))
+            .cloned()
+            .collect();
+        progress
+            .line(format!(
+                "{target} of {service} runs as {} {} now",
+                result.replicas,
+                copies_word(result.replicas)
             ))
             .await;
         Ok(result)
@@ -2767,6 +2976,45 @@ mod tests {
         assert!(!copies_may_share(&rw, false));
         assert!(!copies_may_share(&[ro[0].clone(), rw[0].clone()], false));
         assert!(copies_may_share(&rw, true));
+    }
+
+    #[test]
+    fn a_compose_service_to_scale_is_a_name_compose_takes_and_never_a_database() {
+        for good in ["web", "api-v2", "worker_1.0", "W", &"a".repeat(63)] {
+            assert!(valid_compose_service(good), "{good}");
+        }
+        for bad in [
+            "",
+            "-web",
+            ".web",
+            "_web",
+            "web app",
+            "web;rm",
+            "web=3",
+            "wéb",
+            "web\n",
+            &"a".repeat(64),
+        ] {
+            assert!(!valid_compose_service(bad), "{bad:?}");
+            assert!(compose_service_problem(bad).is_some(), "{bad:?}");
+        }
+        for store in [
+            "db",
+            "postgres",
+            "Postgres",
+            "app-redis",
+            "primary_mysql",
+            "mongo.replica",
+            "database",
+        ] {
+            assert!(is_database_service(store), "{store}");
+            let why = compose_service_problem(store).unwrap();
+            assert!(why.contains("database"), "{why}");
+        }
+        for stateless in ["web", "api", "worker", "dbt-docs", "frontend", "pgadminx"] {
+            assert!(!is_database_service(stateless), "{stateless}");
+            assert_eq!(compose_service_problem(stateless), None, "{stateless}");
+        }
     }
 
     #[test]
