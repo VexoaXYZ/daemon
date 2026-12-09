@@ -37,14 +37,58 @@ rollback or scale of shop is running"), and the app is left as it was.
 
 An app is refused, with the reason, when it:
 
-- has no live release, or runs from a Compose file (set replicas there);
+- has no live release, or runs from a Compose file without
+  `compose_service` (see below; else set replicas in the file);
 - has no health check, so a copy can't be told to be up before it's sent
   requests;
 - isn't served by ServerOS's reverse proxy (no domain, or the external
   proxy), which is what shares requests between copies;
-- keeps data on the machine, in a volume or a bind mount, which copies
-  would share;
+- writes data on the machine, to a volume or a bind mount, which copies
+  would share, unless the job says `shared_storage` (below);
 - isn't running.
+
+### Volumes
+
+A volume in the deploy's `volumes` can be read-only:
+
+```json
+"volumes": [{ "name": "assets", "path": "/assets", "read_only": true }]
+```
+
+It's mounted with `:ro` in the release, its release command and every copy.
+Read-only volumes and bind mounts never stop an app being scaled, so an app
+whose volumes are all read-only can run as copies; each copy mounts the same
+ones, read-only too.
+
+`shared_storage: true` on a `scale` job, or on a deploy, says the operator
+confirmed the app's read-write volumes are on storage every copy can share
+(a volume backed by NFS, say). Copies of such an app are then started, each
+mounting the release's volumes and bind mounts as they are, and the log says
+which it writes to. Once confirmed it's kept for the app, in state.db: its
+later scales and rollbacks, and deploys that run copies, don't need it again.
+The daemon can't tell whether the storage really is shared; without the
+flag, an app that writes to a volume runs once, as before.
+
+### One service of a Compose app
+
+```json
+{ "type": "scale", "service": "www", "replicas": 3, "compose_service": "web" }
+```
+
+For an app run from a Compose file, `compose_service` names the one
+stateless service in it to scale, run as `docker compose up -d
+--no-recreate --scale web=3 web` in the app's Compose folder, within the
+job's time. What already runs is left as it is, and Compose names the
+copies (`serveros-www-web-1`, `-2`, …). The name has to be one Compose
+takes (`[a-zA-Z0-9][a-zA-Z0-9._-]{0,62}`), and one that looks like a
+database (`db`, `postgres`, `app-redis` and the like) is refused, since
+each copy of one would keep data of its own. The result has `replicas` as
+the service's running containers, and `started` and `stopped` by name; there
+are no `copies`, since the proxy sends to the port the Compose file
+publishes, and nothing here starts or stops them one at a time. A deploy
+with `compose_service` runs that service as `replicas` copies, or, when
+`replicas` is missing and more than one runs as it starts, that many, so a
+deploy doesn't scale it back to its file's count.
 
 ## Copies
 
@@ -155,7 +199,8 @@ The copies are started and checked after the release's own container, the
 proxy moves to all of them at once, and the old release's copies are
 stopped and removed after the usual drain; only its own container is kept,
 stopped, for a rollback. An app that can't run copies (no health check, no
-proxy, volumes) runs once, and `replicas_note` says why.
+proxy, a volume it writes to without `shared_storage`) runs once, and
+`replicas_note` says why.
 
 A rollback starts the release, then as many copies as the live release ran,
 from the release's container, before the proxy moves. The result has
@@ -223,6 +268,24 @@ old releases' own containers are stopped and kept for a rollback, copies of
 them are removed. It answers `{"service", "stopped", "removed"}`, and
 fails if an old release's container won't stop. Until then, a
 `keep_previous` deploy that would replace that container is refused.
+
+When the rollout is called off instead (another machine didn't stage the new
+version), the panel sends the machines that did:
+
+```json
+{ "type": "retire", "service": "shop", "rollback": true }
+```
+
+The release still running beside the staged one is the live one again, with
+the copies of it that run, read back from Docker, and the staged release's
+container and copies are stopped and removed, its record and image with
+them. The release put back is the latest other one on record whose own
+container runs; after a deploy of the same commit, it's that commit's other
+container. The ledger is written before anything is stopped, and the
+containers being sent requests are never touched. It answers with `live`,
+the commit put back, and `removed`; with nothing running to go back to, or
+when this machine's own proxy sends the app to the staged release, it fails
+and changes nothing.
 
 ### On the app's own machine
 
@@ -301,7 +364,8 @@ itself too, or keep its copies on its own machine.
   `rollback` after a rollback) at the same commit, `network` up offering old and new ports, `upstreams` here swapped
   to the new ones, then `retire` there, and `network` up without the old
   ones. Until a machine is swapped its copies answer with the version
-  before.
+  before. Called off before `upstreams` moves: `retire` with `rollback` on
+  each machine that staged it.
 - **A machine that stops reporting**: the panel sends `upstreams` without
   it. Until then Caddy, nginx and Apache skip it after two seconds without
   an answer and try another copy, so only requests it was answering when it
