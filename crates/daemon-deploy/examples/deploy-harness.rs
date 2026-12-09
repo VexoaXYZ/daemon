@@ -104,8 +104,8 @@ impl Handler for DeployHandler {
                             .map(|r| value(serde_json::to_value(r)))
                     }
                 }
-                Job::Retire { service } => deployer
-                    .retire(&ctx, &service)
+                Job::Retire { service, rollback } => deployer
+                    .retire(&ctx, &service, rollback)
                     .await
                     .map(|r| value(serde_json::to_value(r))),
                 Job::Scale {

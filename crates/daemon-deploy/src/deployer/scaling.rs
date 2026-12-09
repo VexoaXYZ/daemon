@@ -1389,8 +1389,150 @@ pub struct RetireResult {
     pub service: String,
     /// Old releases' own containers, stopped and kept for a rollback.
     pub stopped: Vec<String>,
-    /// Old releases' copies, removed.
+    /// Old releases' copies, removed. With `rollback`, the staged
+    /// release's container and its copies.
     pub removed: Vec<String>,
+    /// With `rollback`, the commit that's live again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live: Option<String>,
+}
+
+/// What a retire with `rollback` does: the release a `keep_previous` deploy
+/// staged goes, and the release still running beside it is the live one
+/// again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Unstage {
+    staged: Release,
+    /// The staged release's container and its copies.
+    remove: Vec<String>,
+    /// The release that's live again, its copies not read yet.
+    restore: Release,
+    /// The ledger has no record of `restore`'s container (the same commit
+    /// was deployed again over it), so its port is read from Docker.
+    unrecorded: bool,
+    /// `restore`'s copies that are running, in order.
+    copies: Vec<String>,
+}
+
+/// Works out a retire with `rollback` from the ledger and the app's
+/// containers (`names`, and those `running`). The release put back is the
+/// latest other one whose container still runs; a release deployed again
+/// at the same commit replaced the record of the one before it, which is
+/// then its other container. Nothing running to go back to is an error.
+fn unstage(
+    service: &str,
+    all: &releases::ServiceReleases,
+    names: &[String],
+    running: &[String],
+) -> Result<Unstage, String> {
+    let staged = all
+        .current
+        .as_ref()
+        .and_then(|c| all.releases.iter().find(|r| &r.commit == c))
+        .cloned()
+        .ok_or_else(|| format!("{service} has no live release to call off"))?;
+    if staged.is_compose() {
+        return Err(format!(
+            "{service} runs from a Compose file, which is never staged beside its live release"
+        ));
+    }
+    let recorded = all
+        .releases
+        .iter()
+        .rev()
+        .filter(|r| r.commit != staged.commit && !r.is_compose())
+        .find(|r| running.contains(&r.container))
+        .cloned();
+    let (restore, unrecorded) = match recorded {
+        Some(release) => (release, false),
+        None => {
+            let first = container::container_name(service, &staged.commit);
+            let second = container::alternate_container_name(service, &staged.commit);
+            let other = if staged.container == first {
+                second
+            } else if staged.container == second {
+                first
+            } else {
+                String::new()
+            };
+            if other.is_empty() || !running.contains(&other) {
+                return Err(format!(
+                    "no release of {service} from before {} is running here, so there's nothing to go back to",
+                    staged.container
+                ));
+            }
+            let release = Release {
+                container: other,
+                copies: Vec::new(),
+                ..staged.clone()
+            };
+            (release, true)
+        }
+    };
+    let mut remove = vec![staged.container.clone()];
+    for name in names
+        .iter()
+        .filter(|n| copy_number(&staged.container, n).is_some())
+        .chain(staged.copies.iter().map(|c| &c.container))
+    {
+        if !remove.contains(name) {
+            remove.push(name.clone());
+        }
+    }
+    let mut copies: Vec<(u32, String)> = running
+        .iter()
+        .filter_map(|n| Some((copy_number(&restore.container, n)?, n.clone())))
+        .collect();
+    copies.sort();
+    Ok(Unstage {
+        staged,
+        remove,
+        restore,
+        unrecorded,
+        copies: copies.into_iter().map(|(_, n)| n).collect(),
+    })
+}
+
+/// The ledger with `restore` live again in its place, and the staged
+/// release's record gone with its containers.
+fn unstaged_ledger(
+    all: &releases::ServiceReleases,
+    staged: &Release,
+    restore: &Release,
+) -> releases::ServiceReleases {
+    let mut out = releases::ServiceReleases {
+        current: Some(restore.commit.clone()),
+        releases: Vec::new(),
+    };
+    for release in &all.releases {
+        if release.commit == restore.commit {
+            out.releases.push(Release {
+                status: "live".into(),
+                ..restore.clone()
+            });
+        } else if release.commit != staged.commit {
+            out.releases.push(release.clone());
+        }
+    }
+    out
+}
+
+/// The host port a container is published on.
+async fn published_port(name: &str) -> Result<u16, Failure> {
+    docker_text(&[
+        "container",
+        "inspect",
+        "--format",
+        "{{json .HostConfig.PortBindings}}",
+        name,
+    ])
+    .await
+    .ok()
+    .and_then(|json| bound_ports(&json).into_iter().next())
+    .ok_or_else(|| {
+        Failure::new("retire", format!("couldn't read the port {name} is on"))
+            .with_next_step("Check Docker on the machine, then retire again.")
+    })
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1463,8 +1605,14 @@ impl Deployer {
     /// Stops what of the app isn't its live release: after a
     /// `keep_previous` deploy, once another machine's proxy has moved to
     /// the new release. Old releases' own containers are stopped and kept
-    /// for a rollback; copies of them are removed.
-    pub async fn retire(&self, ctx: &JobContext, service: &str) -> Result<RetireResult, Failure> {
+    /// for a rollback; copies of them are removed. With `rollback`, the
+    /// release the deploy staged goes instead (see `retire_staged`).
+    pub async fn retire(
+        &self,
+        ctx: &JobContext,
+        service: &str,
+        rollback: bool,
+    ) -> Result<RetireResult, Failure> {
         let progress = &ctx.progress;
         let mut cancel = ctx.cancel.clone();
         let until = std::time::Instant::now() + super::deploy_budget(ctx.timeout);
@@ -1474,6 +1622,9 @@ impl Deployer {
         let all = ledger.try_load(service).map_err(|e| {
             Failure::new("retire", format!("couldn't read {service}'s releases: {e}"))
         })?;
+        if rollback {
+            return self.retire_staged(service, &all, progress).await;
+        }
         let live: Vec<String> = all
             .current
             .as_ref()
@@ -1506,6 +1657,7 @@ impl Deployer {
             service: service.to_string(),
             stopped: Vec::new(),
             removed: Vec::new(),
+            live: None,
         };
         let mut still_running = Vec::new();
         let (_tx, mut never) = super::never();
@@ -1549,6 +1701,127 @@ impl Deployer {
                 "stopped {} old release(s) of {service} and removed {} old copies",
                 result.stopped.len(),
                 result.removed.len()
+            ))
+            .await;
+        Ok(result)
+    }
+
+    /// Calls off a rollout before another machine's proxy moved to the
+    /// release a `keep_previous` deploy staged: the release still running
+    /// beside it is the live one again, with the copies of it that run, and
+    /// the staged release's container and copies are stopped and removed.
+    /// The ledger is written first, so the release being sent requests is
+    /// never the one taken away. Called within the app's lock.
+    async fn retire_staged(
+        &self,
+        service: &str,
+        all: &releases::ServiceReleases,
+        progress: &Progress,
+    ) -> Result<RetireResult, Failure> {
+        let label = format!("label={}={service}", container::APP_LABEL);
+        let listed = docker_text(&[
+            "ps",
+            "-a",
+            "--filter",
+            &label,
+            "--format",
+            "{{.Names}}\t{{.State}}",
+        ])
+        .await
+        .map_err(|e| {
+            Failure::new(
+                "retire",
+                format!("couldn't list {service}'s containers: {e}"),
+            )
+        })?;
+        let (names, running) = names_and_running(&listed);
+        let plan =
+            unstage(service, all, &names, &running).map_err(|e| Failure::new("retire", e))?;
+        // A site here sending to the staged release would be left with
+        // nothing to send to.
+        let staged_ports = plan.staged.ports();
+        if let Some((_, site)) = self
+            .proxy()
+            .our_sites()
+            .into_iter()
+            .find(|(stem, _)| *stem == crate::git::sanitise(service))
+            .filter(|(_, site)| site.ports().iter().any(|p| staged_ports.contains(p)))
+        {
+            return Err(Failure::new(
+                "retire",
+                format!(
+                    "this machine's proxy sends {service} to the release being called off (ports {:?})",
+                    site.ports()
+                ),
+            )
+            .with_next_step("Deploy the app again here, or roll it back, instead."));
+        }
+
+        let mut restore = plan.restore.clone();
+        if plan.unrecorded {
+            restore.port = published_port(&restore.container).await?;
+        }
+        for name in &plan.copies {
+            restore.copies.push(Copy {
+                container: name.clone(),
+                port: published_port(name).await?,
+            });
+        }
+        let short = |commit: &str| commit[..7.min(commit.len())].to_string();
+        progress
+            .line(format!(
+                "calling off release {} of {service}: release {} is live again, as {} {}",
+                short(&plan.staged.commit),
+                short(&restore.commit),
+                restore.replicas(),
+                copies_word(restore.replicas())
+            ))
+            .await;
+        let ledger = ReleaseLedger::new(&self.state);
+        ledger
+            .save(service, &unstaged_ledger(all, &plan.staged, &restore))
+            .map_err(|e| Failure::new("record", e.to_string()))?;
+
+        let mut result = RetireResult {
+            service: service.to_string(),
+            stopped: Vec::new(),
+            removed: Vec::new(),
+            live: Some(restore.commit.clone()),
+        };
+        let (_tx, mut never) = super::never();
+        for name in &plan.remove {
+            if running.contains(name) {
+                if let Err(e) =
+                    container::stop(name, Duration::from_secs(30), &mut never, progress).await
+                {
+                    progress
+                        .line(format!("{name} did not stop cleanly: {}", e.message))
+                        .await;
+                }
+            }
+            container::remove(name, progress).await;
+            if names.contains(name) {
+                result.removed.push(name.clone());
+            }
+        }
+        if plan.staged.commit != restore.commit {
+            if !all
+                .releases
+                .iter()
+                .any(|r| r.commit != plan.staged.commit && r.image == plan.staged.image)
+            {
+                container::remove_image(&plan.staged.image, progress).await;
+            }
+            let _ = std::fs::remove_file(self.env_file(service, &plan.staged.commit));
+        }
+        progress
+            .line(format!(
+                "removed {} of the release called off",
+                if result.removed.is_empty() {
+                    "nothing".to_string()
+                } else {
+                    result.removed.join(", ")
+                }
             ))
             .await;
         Ok(result)
@@ -2173,6 +2446,148 @@ mod tests {
         ] {
             assert!(retires_as_copy("shop", &releases, copy), "{copy}");
         }
+    }
+
+    fn staged_release(commit: &str, container: &str, port: u16, status: &str) -> Release {
+        Release {
+            commit: commit.into(),
+            image: format!("serveros-shop:{commit}"),
+            container: container.into(),
+            port,
+            deployed_at: 0,
+            status: status.into(),
+            http: true,
+            compose: false,
+            health: None,
+            container_port: Some(8080),
+            network: None,
+            compose_file: None,
+            copies: Vec::new(),
+        }
+    }
+
+    fn names(list: &[&str]) -> Vec<String> {
+        list.iter().map(|n| n.to_string()).collect()
+    }
+
+    #[test]
+    fn a_rollback_retire_removes_the_staged_release_and_puts_the_running_one_back() {
+        let old = "serveros-shop-aaaaaaa11111";
+        let new = "serveros-shop-bbbbbbb22222";
+        let mut staged = staged_release("bbbbbbb22222", new, 21002, "live");
+        staged.copies = vec![Copy {
+            container: format!("{new}-c2"),
+            port: 22002,
+        }];
+        let all = releases::ServiceReleases {
+            current: Some("bbbbbbb22222".into()),
+            releases: vec![
+                staged_release(
+                    "ccccccc33333",
+                    "serveros-shop-ccccccc33333",
+                    21003,
+                    "standby",
+                ),
+                staged_release("aaaaaaa11111", old, 21001, "standby"),
+                staged.clone(),
+            ],
+        };
+        let listed = names(&[
+            "serveros-shop-ccccccc33333",
+            old,
+            &format!("{old}-c2"),
+            &format!("{old}-c3"),
+            new,
+            &format!("{new}-c2"),
+            &format!("{new}-c3"),
+        ]);
+        // The oldest release is stopped; the one before the staged one
+        // runs with two copies, one of them stopped.
+        let running = names(&[old, &format!("{old}-c3"), &format!("{old}-c2"), new]);
+        let plan = unstage("shop", &all, &listed, &running).unwrap();
+        assert_eq!(plan.staged, staged);
+        assert_eq!(plan.restore.container, old);
+        assert!(!plan.unrecorded);
+        assert_eq!(
+            plan.copies,
+            names(&[&format!("{old}-c2"), &format!("{old}-c3")])
+        );
+        // Its copies, whether the ledger had them or not.
+        assert_eq!(
+            plan.remove,
+            names(&[new, &format!("{new}-c2"), &format!("{new}-c3")])
+        );
+        assert!(plan.remove.iter().all(|n| !n.starts_with(old)));
+
+        let restore = Release {
+            copies: vec![Copy {
+                container: format!("{old}-c2"),
+                port: 22001,
+            }],
+            ..plan.restore.clone()
+        };
+        let ledger = unstaged_ledger(&all, &plan.staged, &restore);
+        assert_eq!(ledger.current.as_deref(), Some("aaaaaaa11111"));
+        let commits: Vec<&str> = ledger.releases.iter().map(|r| r.commit.as_str()).collect();
+        assert_eq!(commits, vec!["ccccccc33333", "aaaaaaa11111"]);
+        let live = &ledger.releases[1];
+        assert_eq!(live.status, "live");
+        assert_eq!(live.port, 21001);
+        assert_eq!(live.copies, restore.copies);
+        assert_eq!(ledger.releases[0].status, "standby");
+    }
+
+    #[test]
+    fn a_rollback_retire_after_the_same_commit_goes_back_to_its_other_container() {
+        let first = crate::container::container_name("shop", "aaaaaaa11111");
+        let second = crate::container::alternate_container_name("shop", "aaaaaaa11111");
+        let all = releases::ServiceReleases {
+            current: Some("aaaaaaa11111".into()),
+            releases: vec![staged_release("aaaaaaa11111", &second, 23001, "live")],
+        };
+        let listed = names(&[
+            &first,
+            &format!("{first}-c2"),
+            &second,
+            &format!("{second}-c2"),
+        ]);
+        let plan = unstage("shop", &all, &listed, &listed).unwrap();
+        assert!(plan.unrecorded);
+        assert_eq!(plan.restore.container, first);
+        assert_eq!(plan.copies, names(&[&format!("{first}-c2")]));
+        assert_eq!(plan.remove, names(&[&second, &format!("{second}-c2")]));
+        let restore = Release {
+            port: 21001,
+            ..plan.restore.clone()
+        };
+        let ledger = unstaged_ledger(&all, &plan.staged, &restore);
+        assert_eq!(ledger.current.as_deref(), Some("aaaaaaa11111"));
+        assert_eq!(ledger.releases.len(), 1);
+        assert_eq!(ledger.releases[0].container, first);
+        assert_eq!(ledger.releases[0].port, 21001);
+    }
+
+    #[test]
+    fn a_rollback_retire_with_nothing_running_to_go_back_to_changes_nothing() {
+        let new = "serveros-shop-bbbbbbb22222";
+        let all = releases::ServiceReleases {
+            current: Some("bbbbbbb22222".into()),
+            releases: vec![
+                staged_release(
+                    "aaaaaaa11111",
+                    "serveros-shop-aaaaaaa11111",
+                    21001,
+                    "standby",
+                ),
+                staged_release("bbbbbbb22222", new, 21002, "live"),
+            ],
+        };
+        // The release before is stopped: it was retired already.
+        let listed = names(&["serveros-shop-aaaaaaa11111", new]);
+        let err = unstage("shop", &all, &listed, &names(&[new])).unwrap_err();
+        assert!(err.contains("nothing to go back to"), "{err}");
+        let err = unstage("shop", &releases::ServiceReleases::default(), &[], &[]).unwrap_err();
+        assert!(err.contains("no live release"), "{err}");
     }
 
     #[test]

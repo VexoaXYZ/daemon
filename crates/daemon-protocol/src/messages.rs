@@ -931,8 +931,16 @@ pub enum Job {
     },
     /// Stops the app's containers that aren't its live release's: the
     /// release a `keep_previous` deploy left running, and copies of it.
+    ///
+    /// With `rollback`, the other way round, for a rollout called off before
+    /// another machine's proxy moved over: the release the `keep_previous`
+    /// deploy staged is stopped and removed with its copies, and the release
+    /// still running beside it is the live one again, its containers left as
+    /// they are.
     Retire {
         service: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        rollback: bool,
     },
     Rollback {
         service: String,
@@ -2153,6 +2161,31 @@ mod tests {
         let plain = serde_json::json!({"type": "upstreams", "service": "shop", "remote": ["10.64.3.3:23104"]});
         let job: Job = serde_json::from_value(plain.clone()).unwrap();
         assert_eq!(serde_json::to_value(&job).unwrap(), plain);
+    }
+
+    #[test]
+    fn a_retire_job_can_roll_back_and_a_plain_one_is_written_as_before() {
+        let plain = serde_json::json!({"type": "retire", "service": "web"});
+        let job: Job = serde_json::from_value(plain.clone()).unwrap();
+        assert_eq!(
+            job,
+            Job::Retire {
+                service: "web".into(),
+                rollback: false,
+            }
+        );
+        assert_eq!(serde_json::to_value(&job).unwrap(), plain);
+
+        let raw = serde_json::json!({"type": "retire", "service": "web", "rollback": true});
+        let job: Job = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(
+            job,
+            Job::Retire {
+                service: "web".into(),
+                rollback: true,
+            }
+        );
+        assert_eq!(serde_json::to_value(&job).unwrap(), raw);
     }
 
     #[test]

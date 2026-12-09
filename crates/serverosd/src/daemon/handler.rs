@@ -1248,11 +1248,11 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
             Ok(serde_json::to_value(result?).unwrap_or(Value::Null))
         }
 
-        Job::Retire { service } => {
+        Job::Retire { service, rollback } => {
             let grant = authorize(Operation::Deploy(DeployOp::Scale {
                 service: service.clone(),
             }))?;
-            let result = app.deployer.retire(&ctx, &service).await;
+            let result = app.deployer.retire(&ctx, &service, rollback).await;
             grant.finish(&result.as_ref().map(|_| ()), None);
             Ok(serde_json::to_value(result?).unwrap_or(Value::Null))
         }
