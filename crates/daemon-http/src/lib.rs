@@ -46,6 +46,9 @@ pub struct Response {
     pub status: u16,
     pub body: Vec<u8>,
     pub content_type: Option<String>,
+    /// The `Date` header as the server sent it: the server's clock when it
+    /// answered.
+    pub date: Option<String>,
 }
 
 impl Response {
@@ -455,6 +458,7 @@ fn parse_response(raw: &[u8], host: &str) -> Result<Response, HttpError> {
     let status = parsed.code.ok_or_else(malformed)?;
     let mut chunked = false;
     let mut content_type = None;
+    let mut date = None;
 
     for header in parsed.headers.iter() {
         let name = header.name.to_ascii_lowercase();
@@ -463,6 +467,7 @@ fn parse_response(raw: &[u8], host: &str) -> Result<Response, HttpError> {
         match name.as_str() {
             "transfer-encoding" if value.to_ascii_lowercase().contains("chunked") => chunked = true,
             "content-type" => content_type = Some(value),
+            "date" => date = Some(value),
             _ => {}
         }
     }
@@ -478,6 +483,7 @@ fn parse_response(raw: &[u8], host: &str) -> Result<Response, HttpError> {
         status,
         body,
         content_type,
+        date,
     })
 }
 
@@ -566,6 +572,18 @@ mod tests {
         assert_eq!(response.status, 200);
         assert_eq!(response.body, b"{}");
         assert_eq!(response.content_type.as_deref(), Some("application/json"));
+        assert_eq!(response.date, None);
+    }
+
+    #[test]
+    fn keeps_the_date_the_server_sent() {
+        let raw = b"HTTP/1.1 400 Bad Request\r\ndate:  Tue, 08 Dec 2026 10:00:00 GMT \r\nContent-Length: 2\r\n\r\n{}";
+        let response = parse_response(raw, "example").unwrap();
+
+        assert_eq!(
+            response.date.as_deref(),
+            Some("Tue, 08 Dec 2026 10:00:00 GMT")
+        );
     }
 
     #[test]

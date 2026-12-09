@@ -119,17 +119,25 @@ async fn take_in_secrets(
 
 /// The event for a one-time token OpenBao turned down before it ran out:
 /// someone else unwrapped it first, so the panel can show it apart from
-/// a failed deploy. It names the settings, never a value or a token.
-fn secret_token_used(service: &str, host: &str, settings: &[String]) -> daemon_protocol::Event {
+/// a failed deploy. The detail and the action are the deploy's own, so
+/// they say when this machine's clock may be the cause instead. It names
+/// the settings, never a value or a token.
+fn secret_token_used(
+    service: &str,
+    host: &str,
+    settings: &[String],
+    failure: &Failure,
+) -> daemon_protocol::Event {
     daemon_protocol::Event {
         kind: daemon_protocol::EventKind::SecretTokenUsed,
         severity: daemon_protocol::Severity::Warning,
         summary: format!(
-            "A one-time OpenBao token for {} was already used before this machine could unwrap it",
+            "A one-time OpenBao token for {} was turned down before it ran out",
             settings.join(", ")
         ),
         detail: Some(format!(
-            "OpenBao at {host} turned the token down before it ran out, so something else unwrapped it first. The deploy of {service} stopped before anything was built."
+            "{}. The deploy of {service} stopped before anything was built.",
+            failure.message
         )),
         service: Some(service.to_string()),
         data: [
@@ -138,9 +146,7 @@ fn secret_token_used(service: &str, host: &str, settings: &[String]) -> daemon_p
         ]
         .into_iter()
         .collect(),
-        suggested_action: Some(
-            "Look in OpenBao's audit log for who unwrapped it, then deploy again.".into(),
-        ),
+        suggested_action: failure.next_step.clone(),
     }
 }
 
@@ -279,6 +285,17 @@ async fn lifecycle(
     }
 }
 
+/// The id the panel gave this machine, which a number of backups to keep is
+/// remembered for.
+fn machine_id(app: &App) -> String {
+    app.config
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .machine
+        .id
+        .clone()
+}
+
 /// For the actions log: how many backups of the service the machine keeps,
 /// when the panel said.
 fn kept_note(app: &App, keep: Option<usize>) -> String {
@@ -292,9 +309,10 @@ fn kept_note(app: &App, keep: Option<usize>) -> String {
 }
 
 /// Put a snapshot back, stopping and starting the service the way its
-/// manager does where the strategy needs it. With no `keep` (a rollback, or
-/// a panel that predates it) its pre-restore snapshot prunes only backups
-/// beyond the most a panel can ask for.
+/// manager does where the strategy needs it. `keep` is from
+/// [`super::backup_ops::keep_for`]: with none, its pre-restore snapshot
+/// prunes to the default. That snapshot counts toward the backups kept only
+/// once the caller counts it.
 async fn restore_one(
     app: &App,
     ctx: &JobContext,
@@ -302,13 +320,13 @@ async fn restore_one(
     strategy: &daemon_backup::Strategy,
     snapshot: &str,
     keep: Option<usize>,
-) -> Result<(String, daemon_backup::Manifest), Failure> {
+) -> Result<(daemon_backup::PreRestore, daemon_backup::Manifest), Failure> {
     let mut cancel = ctx.cancel.clone();
     let snapshotter = app.snapshotter.keeping(keep);
     match &managed.run_by {
         RunBy::Systemd { .. } => {
             snapshotter
-                .restore(
+                .restore_uncounted(
                     managed,
                     strategy,
                     snapshot,
@@ -320,7 +338,7 @@ async fn restore_one(
         }
         _ => {
             snapshotter
-                .restore(
+                .restore_uncounted(
                     managed,
                     strategy,
                     snapshot,
@@ -899,7 +917,7 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
                 // outlast a token, and that isn't someone else using it.
                 let now = || time::OffsetDateTime::now_utc().unix_timestamp();
                 // Checked before actions.log names anything from it.
-                if let Err(failure) = secrets::check(&refs, &spec.env, now()) {
+                if let Err(failure) = secrets::check(&refs, &spec.env) {
                     grant.finish(&Err(failure.clone()), None);
                     return Err(failure);
                 }
@@ -915,8 +933,13 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
                     Ok(values) => take_in_secrets(&ctx.progress, &mut spec, values).await,
                     Err(unresolved) => {
                         if !unresolved.used.is_empty() {
-                            app.raise(secret_token_used(&spec.service, &host, &unresolved.used))
-                                .await;
+                            app.raise(secret_token_used(
+                                &spec.service,
+                                &host,
+                                &unresolved.used,
+                                &unresolved.failure,
+                            ))
+                            .await;
                         }
                         grant.finish(&Err(unresolved.failure.clone()), None);
                         return Err(unresolved.failure);
@@ -1181,6 +1204,7 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
             service,
             release,
             restore,
+            keep,
         } => {
             let grant = authorize(Operation::Deploy(DeployOp::Rollback {
                 service: service.clone(),
@@ -1212,34 +1236,68 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
 
             // Then the data, from before the deploy that's been undone. Each
             // restore snapshots what's there first, so it can be undone too.
+            // The panel records those snapshots only if the whole rollback
+            // works, so until then they don't count toward the backups kept,
+            // like a failed restore's.
             let mut restored = Vec::new();
-            for wanted in &restore {
-                let managed = managed(&app, &wanted.service).await?;
-                let strategy = super::backup_ops::strategy_for(&managed).await?;
-                let grant = authorize(Operation::Data(DataOp::Restore {
-                    service: managed.name.clone(),
-                    snapshot: wanted.snapshot.clone(),
-                }))?;
-                let result =
-                    restore_one(&app, &ctx, &managed, &strategy, &wanted.snapshot, None).await;
-                grant.finish(
-                    &result.as_ref().map(|_| ()),
-                    result
-                        .as_ref()
-                        .ok()
-                        .map(|(safety, _)| format!("pre-restore snapshot {safety}"))
-                        .as_deref(),
-                );
-                let (safety, manifest) = result.map_err(|f| {
-                    f.with_next_step(
-                        "The code is rolled back, but its data isn't. Restore the snapshot from the backups history.",
-                    )
-                })?;
-                restored.push(json!({
-                    "service": managed.key,
-                    "restored": manifest.id,
-                    "pre_restore_snapshot": safety,
-                }));
+            let mut uncounted = Vec::new();
+            let all = async {
+                for wanted in &restore {
+                    let managed = managed(&app, &wanted.service).await?;
+                    let strategy = super::backup_ops::strategy_for(&managed).await?;
+                    // Older panels send no number on a rollback; it keeps
+                    // the one the panel last sent for the service then.
+                    let (grant, keep) = super::backup_ops::keep_once_allowed(
+                        &app.state,
+                        &machine_id(&app),
+                        &managed.name,
+                        keep,
+                        || {
+                            authorize(Operation::Data(DataOp::Restore {
+                                service: managed.name.clone(),
+                                snapshot: wanted.snapshot.clone(),
+                            }))
+                        },
+                    )?;
+                    let result =
+                        restore_one(&app, &ctx, &managed, &strategy, &wanted.snapshot, keep)
+                            .await;
+                    grant.finish(
+                        &result.as_ref().map(|_| ()),
+                        result
+                            .as_ref()
+                            .ok()
+                            .map(|(safety, _)| format!("pre-restore snapshot {}", safety.id()))
+                            .as_deref(),
+                    );
+                    let (safety, manifest) = result.map_err(|f| {
+                        f.with_next_step(
+                            "The code is rolled back, but its data isn't. Restore the snapshot from the backups history.",
+                        )
+                    })?;
+                    restored.push(json!({
+                        "service": managed.key,
+                        "restored": manifest.id,
+                        "pre_restore_snapshot": safety.id(),
+                    }));
+                    uncounted.push((managed.name, safety));
+                }
+                Ok::<(), Failure>(())
+            }
+            .await;
+            if let Err(failure) = all {
+                for (name, safety) in &uncounted {
+                    ctx.progress
+                        .line(format!(
+                            "the data {name} had before its restore is in pre-restore snapshot {}; as the rollback failed, it's kept but not counted toward the backups kept",
+                            safety.id()
+                        ))
+                        .await;
+                }
+                return Err(failure);
+            }
+            for (_, safety) in uncounted {
+                safety.count(&ctx.progress).await;
             }
             if let Value::Object(fields) = &mut value {
                 fields.insert("restored".into(), Value::Array(restored));
@@ -1433,24 +1491,17 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
             let grant = authorize(Operation::Data(DataOp::Snapshot {
                 service: managed.name.clone(),
             }))?;
-            let estimate = app
-                .snapshotter
-                .list(&managed.name)
-                .last()
-                .map(|m| m.total_bytes)
-                .unwrap_or(256 * 1024 * 1024);
             let mut cancel = ctx.cancel.clone();
-            let result = app
-                .snapshotter
-                .take(
-                    &managed,
-                    &strategy,
-                    &reason,
-                    estimate,
-                    &mut cancel,
-                    &ctx.progress,
-                )
-                .await;
+            let result = super::backup_ops::take_local(
+                &app.snapshotter,
+                super::backup_ops::keep_for(&app.state, &machine_id(&app), &managed.name, None),
+                &managed,
+                &strategy,
+                &reason,
+                &mut cancel,
+                &ctx.progress,
+            )
+            .await;
             grant.finish(
                 &result.as_ref().map(|_| ()),
                 result
@@ -1470,9 +1521,17 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
             keep,
         } => {
             let managed = managed(&app, &service).await?;
-            let grant = authorize(Operation::Data(DataOp::Snapshot {
-                service: managed.name.clone(),
-            }))?;
+            let (grant, keep) = super::backup_ops::keep_once_allowed(
+                &app.state,
+                &machine_id(&app),
+                &managed.name,
+                keep,
+                || {
+                    authorize(Operation::Data(DataOp::Snapshot {
+                        service: managed.name.clone(),
+                    }))
+                },
+            )?;
             let result = super::backup_ops::backup_to(
                 &app,
                 &ctx,
@@ -1520,11 +1579,22 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
             // Containers' data is in what they mount, which only inspecting
             // them now tells; the same way the backup found it.
             let strategy = super::backup_ops::strategy_for(&managed).await?;
-            let grant = authorize(Operation::Data(DataOp::Restore {
-                service: managed.name.clone(),
-                snapshot: snapshot.clone(),
-            }))?;
-            let result = restore_one(&app, &ctx, &managed, &strategy, &snapshot, keep).await;
+            let (grant, keep) = super::backup_ops::keep_once_allowed(
+                &app.state,
+                &machine_id(&app),
+                &managed.name,
+                keep,
+                || {
+                    authorize(Operation::Data(DataOp::Restore {
+                        service: managed.name.clone(),
+                        snapshot: snapshot.clone(),
+                    }))
+                },
+            )?;
+            let result = match restore_one(&app, &ctx, &managed, &strategy, &snapshot, keep).await {
+                Ok((safety, restored)) => Ok((safety.count(&ctx.progress).await, restored)),
+                Err(failure) => Err(failure),
+            };
             grant.finish(
                 &result.as_ref().map(|_| ()),
                 result
@@ -2213,16 +2283,30 @@ mod secret_tests {
 
     #[test]
     fn the_used_token_event_names_settings_and_never_a_token() {
+        let failure = daemon_jobs::Failure::new(
+            "env",
+            "OpenBao at bao.example.com:8200 turned down the one-time token for API_KEY, DB_PASSWORD before it ran out by this machine's clock: something else unwrapped it first, or this machine's clock is behind",
+        )
+        .with_next_step("Look in OpenBao's audit log for who unwrapped it.");
         let event = super::secret_token_used(
             "web",
             "bao.example.com:8200",
             &["API_KEY".to_string(), "DB_PASSWORD".to_string()],
+            &failure,
         );
         assert_eq!(event.kind, daemon_protocol::EventKind::SecretTokenUsed);
         assert_eq!(event.service.as_deref(), Some("web"));
         assert_eq!(event.data["settings"], "API_KEY,DB_PASSWORD");
         assert_eq!(event.data["host"], "bao.example.com:8200");
         assert!(event.summary.contains("API_KEY, DB_PASSWORD"));
+        // The deploy's own words, clock and all.
+        assert!(event.detail.as_deref().is_some_and(
+            |d| d.contains("or this machine's clock is behind. The deploy of web stopped")
+        ));
+        assert_eq!(
+            event.suggested_action.as_deref(),
+            Some("Look in OpenBao's audit log for who unwrapped it.")
+        );
         let wire = serde_json::to_value(&event).unwrap();
         assert_eq!(wire["kind"], "secret_token_used");
     }

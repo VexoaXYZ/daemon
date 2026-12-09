@@ -93,6 +93,7 @@ token, and sends the tokens:
     {
       "token": "…",
       "expires_at": 1796547900,
+      "path": "secret/data/apps/web",
       "env": { "DB_PASSWORD": "password", "API_KEY": "stripe_key" }
     }
   ]
@@ -107,19 +108,38 @@ token, and sends the tokens:
   the key in the secret.
 - `expires_at` is in Unix seconds: `creation_time` plus `ttl` from the
   `wrap_info` OpenBao answered the panel with.
+- `path` is optional: the API path the panel asked OpenBao to read to make
+  the token (like `secret/data/apps/web`, without `/v1/`, a leading slash
+  or the namespace). It must come from the panel's own request, never from
+  `creation_path` in OpenBao's answer: a tampered answer would then bring
+  both the token and the path it is checked against. On one line, with no
+  spaces, at most 512 characters, and never `sys/wrapping/wrap`.
 - A setting can be filled once: not by two secrets, and not by a secret and
   `env` both. Setting names are letters, digits and underscores; keys are
   letters, digits, `.`, `_` and `-`.
 
 A daemon that can do this says `"deploy_secrets": true` in its hello. One
 that doesn't would ignore `secrets` and deploy without those settings, so
-the panel only sends them to a daemon that says so.
+the panel only sends them to a daemon that says so. A daemon that checks
+`path` also says `"deploy_secrets_path": true`. One that doesn't ignores
+`path` and unwraps without asking where the token was made, so the panel
+can send it to either, but only one that says so checks it.
 
 Before anything is snapshotted or built, in the `env` phase, the daemon checks
-all of the above, then unwraps each token once
+all of the above. Then, for each token with a `path`, it asks OpenBao where
+the token was made (`POST {address}/v1/sys/wrapping/lookup`, the token in
+the body, with no sign-in; this doesn't use the token up). It stops the
+deploy, with nothing unwrapped, when the `creation_path` OpenBao answers
+with isn't exactly `path` (OpenBao gives it without the namespace, so
+`path` leaves it out too), when it gives none, when the token was made by
+`sys/wrapping/wrap` (which wraps whatever it is given, not a secret OpenBao
+read), or when the lookup fails. Every token is looked up before any is
+unwrapped, so a token made elsewhere leaves the others unused. A token
+without `path` isn't looked up, as before, unless it looks run out
+(below). Then it unwraps each token once
 (`POST {address}/v1/sys/wrapping/unwrap`, the token in `X-Vault-Token`) and
-adds the values to the deploy's settings. That one route on that address is
-all it calls. A redirect is never followed: a standby node of a cluster
+adds the values to the deploy's settings. Those two routes on that address
+are all it calls. A redirect is never followed: a standby node of a cluster
 answers with one (HTTP 307), and the deploy stops there with a message
 saying so, so the token never goes anywhere else. Each call gives up after
 15 seconds, and an answer over 1 MiB is refused. The tokens are unwrapped
@@ -134,17 +154,36 @@ naming the host and the settings, never a value.
 
 A token can be unwrapped once and runs out at `expires_at`. One that ran out
 more than 30 seconds (a margin for the clocks being apart) before the deploy
-started, because it waited in the queue too long, fails it in the `env`
-phase without asking OpenBao, saying to deploy again for fresh ones.
+started, by this machine's clock, is looked up first, with or without a
+`path`: this machine's clock may be ahead, and a lookup doesn't use the
+token up. When OpenBao still has it, it is unwrapped. When OpenBao says it
+doesn't, that is sorted as below, by OpenBao's `Date`. When OpenBao can't be
+reached or answers anything else, the deploy fails in the `env` phase with
+what went wrong, and says the clock may be ahead and to check it with
+`timedatectl status`.
+
 OpenBao answers the same for a token that was used and one that ran out
-(HTTP 400, "wrapping token is not valid or does not exist"), so
-`expires_at` tells them apart, by the clock when that answer came: turned
-down more than 30 seconds before it runs out, the token was used by
-something else, and besides failing the deploy the daemon raises a
-`secret_token_used` event naming the app, the host and the settings, never
-a value or a token. Any other refusal (a 403 or 404, from a proxy say, or a
-revoked token), no `expires_at`, or too close to it to tell, says it was used
-or ran out, with no event. A key the
+(HTTP 400, "wrapping token is not valid or does not exist", to a lookup
+or an unwrap), so
+`expires_at` tells them apart, by the time that answer came. `expires_at`
+is on OpenBao's clock, so that time is the `Date` header OpenBao (or a proxy
+in front of it) answered with, and this machine's clock only when there was
+no `Date` it could read. Turned down more than 30 seconds before it runs
+out, the token was used by something else, and besides failing the deploy
+the daemon raises a `secret_token_used` event naming the app, the host and
+the settings, never a value or a token. When that was decided by this
+machine's clock alone, the message and the event say it may be this
+machine's clock being behind instead, and how to check it: a token used by
+something else still mustn't go unreported. The same words with a 403 or
+404 to an unwrap, no `expires_at`, or too close to it to tell, says it was
+used or ran out, with no event. Any other refusal, like a 400 for something
+else (a token an older OpenBao reads differently, say) or a proxy's 403, is
+never called used or run out: it is named with its HTTP status and
+OpenBao's own words, cut short and with the token taken out. A 403 or
+404 to a lookup is named as it is: looking up needs no sign-in, so it comes
+from something in between, like a proxy that only lets unwrap through. Whenever the `Date` and this
+machine's clock are more than 30 seconds apart, the message says by how
+much, and how to check the clock. A key the
 secret doesn't have, or one that isn't a single value, fails the deploy the
 same way, naming the setting and the key. A restart reuses the last deploy's
 env file: nothing is fetched again until the next deploy.
