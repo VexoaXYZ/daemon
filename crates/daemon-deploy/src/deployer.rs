@@ -861,7 +861,7 @@ impl Deployer {
 
         progress.phase("proxy", Some(80)).await;
         if let Err(failure) = proxy.ports_available_for(proxy.backend) {
-            return self.leave_proxy(service, port, failure, progress).await;
+            return Self::leave_proxy(service, port, failure, progress).await;
         }
         let attached = async {
             proxy.ensure_installed(cancel, progress).await?;
@@ -874,21 +874,23 @@ impl Deployer {
         .await;
         match attached {
             Ok(()) => ProxyRoute::Attached,
-            Err(failure) => self.leave_proxy(service, port, failure, progress).await,
+            Err(failure) => Self::leave_proxy(service, port, failure, progress).await,
         }
     }
 
+    /// The deploy goes on without the proxy. The note is kept in the
+    /// deploy's result, so it is scrubbed as the log is: the proxy's
+    /// message can name another program's command line, or quote config.
     async fn leave_proxy(
-        &self,
         service: &str,
         port: u16,
         failure: Failure,
         progress: &Progress,
     ) -> ProxyRoute {
-        let note = format!(
+        let note = progress.scrub(&format!(
             "{service} is running on port {port}. {message} The reverse proxy was left as it is.",
             message = failure.message
-        );
+        ));
         progress.line(format!("warning: {note}")).await;
         if let Some(step) = &failure.next_step {
             progress.line(step.clone()).await;
@@ -2994,5 +2996,28 @@ mod tests {
         .unwrap_err();
         assert_eq!(failure.phase, "waiting");
         assert!(failure.next_step.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_proxy_note_in_the_result_keeps_no_known_value() {
+        let state = Arc::new(State::in_memory().unwrap());
+        let id = uuid::Uuid::new_v4();
+        state.record_job(id, "test", "deploy", "{}").unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        let progress = Progress::new(id, Arc::clone(&state), tx, vec![]);
+        progress.add_secrets(["example pass phrase".to_string()]);
+        let failure = Failure::new(
+            "proxy",
+            "ports 80 and 443 are held by worker --pw example pass phrase.",
+        );
+
+        let route = Deployer::leave_proxy("shop", 3000, failure, &progress).await;
+
+        assert_eq!(
+            route.note().unwrap(),
+            "shop is running on port 3000. ports 80 and 443 are held by worker --pw [redacted]. \
+             The reverse proxy was left as it is."
+        );
     }
 }

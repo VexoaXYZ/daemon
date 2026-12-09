@@ -147,8 +147,10 @@ one by one, and the deploy gets the values only when all of them are
 fetched: when a later token fails, the values already fetched are dropped,
 not written anywhere. From there the values are
 settings like any other: in the root-only env file, and scrubbed from the
-log, every one of 4 characters or more whatever its name (a value over
-several lines line by line too). The tokens are scrubbed from the job kept
+log, the failure and `actions.log`, every one whatever its name (a value
+over several lines line by line too). A value under 4 bytes is only
+scrubbed where it stands on its own, as described under Redaction in
+[running-apps.md](running-apps.md). The tokens are scrubbed from the job kept
 in state.db and from the log, and `actions.log` gets a `deploy.secrets` line
 naming the host and the settings, never a value.
 

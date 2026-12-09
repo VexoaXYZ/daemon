@@ -86,6 +86,23 @@ fn deploy_secrets(spec: &daemon_protocol::DeploySpec) -> Vec<String> {
         .collect()
 }
 
+/// A pre-deploy snapshot as the deploy's result lists it. The name is
+/// scrubbed as the log is: a Compose container's name can be made from
+/// the app's settings. The key (`docker:<id>`) and snapshot id are kept.
+fn snapshot_entry(
+    key: &str,
+    name: &str,
+    manifest: (&str, u64),
+    progress: &daemon_jobs::Progress,
+) -> Value {
+    json!({
+        "service": key,
+        "name": progress.scrub(name),
+        "snapshot": manifest.0,
+        "bytes": manifest.1,
+    })
+}
+
 /// Every value fetched from OpenBao, to scrub from the log: all of them,
 /// whatever their names, and a value over several lines (a PEM key) line
 /// by line too, since that's how it would turn up.
@@ -415,13 +432,22 @@ fn deploy_targets(app: &App, spec: &daemon_protocol::DeploySpec) -> Vec<ManagedS
 async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
     let actor = actor_of(&ctx);
     let confirmed = ctx.command.confirmed;
+    // What a grant writes to actions.log is scrubbed as the job's log is,
+    // including values the job only learns while running.
+    let scrub: daemon_capability::Scrub = {
+        let progress = ctx.progress.clone();
+        Arc::new(move |text: &str| progress.scrub(text))
+    };
     let authorize = |op: Operation| {
         app.broker
-            .authorize(Request {
-                actor: actor.clone(),
-                operation: op,
-                confirmed,
-            })
+            .authorize_scrubbed(
+                Request {
+                    actor: actor.clone(),
+                    operation: op,
+                    confirmed,
+                },
+                Arc::clone(&scrub),
+            )
             .map_err(denied)
     };
     let job = ctx.command.job.clone();
@@ -1016,12 +1042,12 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
                     ctx.progress
                         .line(format!("snapshot {} of {} taken", manifest.id, target.name))
                         .await;
-                    snapshots.push(json!({
-                        "service": target.key,
-                        "name": target.name,
-                        "snapshot": manifest.id,
-                        "bytes": manifest.total_bytes,
-                    }));
+                    snapshots.push(snapshot_entry(
+                        &target.key,
+                        &target.name,
+                        (&manifest.id, manifest.total_bytes),
+                        &ctx.progress,
+                    ));
                 }
             }
 
@@ -1117,9 +1143,11 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
             };
             let reload_app = Arc::clone(&app);
             let reload_actor = actor.clone();
+            let reload_scrub = Arc::clone(&scrub);
             let reload = move |wanted: daemon_protocol::ReleaseReload| -> daemon_deploy::native::ReloadFuture {
                 let app = Arc::clone(&reload_app);
                 let actor = reload_actor.clone();
+                let scrub = Arc::clone(&reload_scrub);
                 Box::pin(async move {
                     let target = managed(&app, &wanted.service).await?;
                     let service = target.name.clone();
@@ -1131,11 +1159,14 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
                     };
                     let grant = app
                         .broker
-                        .authorize(Request {
-                            actor,
-                            operation: Operation::Service(op),
-                            confirmed,
-                        })
+                        .authorize_scrubbed(
+                            Request {
+                                actor,
+                                operation: Operation::Service(op),
+                                confirmed,
+                            },
+                            scrub,
+                        )
                         .map_err(denied)?;
                     let result = lifecycle(&target, Some(wanted.action), None).await.map(|_| ());
                     grant.finish(&result, None);
@@ -2127,6 +2158,28 @@ fn set_manual(
 #[cfg(test)]
 mod secret_tests {
     use super::deploy_secrets;
+
+    #[test]
+    fn a_snapshot_in_the_result_keeps_no_known_value_in_its_name() {
+        let state = std::sync::Arc::new(daemon_state::State::in_memory().unwrap());
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        let progress = daemon_jobs::Progress::new(uuid::Uuid::new_v4(), state, tx, vec![]);
+        progress.add_secrets(["example pass phrase".to_string()]);
+        assert_eq!(
+            super::snapshot_entry(
+                "docker:0123456789ab",
+                "serveros-shop-example pass phrase-1",
+                ("20261209-120000", 42),
+                &progress
+            ),
+            serde_json::json!({
+                "service": "docker:0123456789ab",
+                "name": "serveros-shop-[redacted]-1",
+                "snapshot": "20261209-120000",
+                "bytes": 42,
+            })
+        );
+    }
 
     #[test]
     fn deploy_secrets_cover_registry_passwords_and_the_repo_token() {

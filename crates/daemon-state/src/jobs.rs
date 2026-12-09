@@ -144,7 +144,11 @@ impl State {
             }
 
             if log.len() > keep {
-                let cut = log.len() - keep;
+                let mut cut = log.len() - keep;
+                // Never inside a character: the next line starts after it.
+                while !log.is_char_boundary(cut) {
+                    cut += 1;
+                }
                 let boundary = if cut == 0 || log.as_bytes()[cut - 1] == b'\n' {
                     cut
                 } else {
@@ -256,5 +260,19 @@ mod tests {
             .unwrap();
 
         assert_eq!(state.job(id).unwrap().unwrap().log, "two\nthree\n");
+    }
+
+    #[test]
+    fn a_cap_inside_a_character_moves_to_the_next_line() {
+        let state = State::in_memory().unwrap();
+        let id = Uuid::new_v4();
+        state.record_job(id, "user", "deploy", "{}").unwrap();
+
+        // 8 bytes; keeping 6 puts the cut in the middle of the first `é`.
+        state
+            .append_job_log(id, &["héé".into(), "x".into()], 6)
+            .unwrap();
+
+        assert_eq!(state.job(id).unwrap().unwrap().log, "x\n");
     }
 }

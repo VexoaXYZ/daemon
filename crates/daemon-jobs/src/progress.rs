@@ -1,4 +1,3 @@
-use daemon_core::redact::redact;
 use daemon_protocol::{JobState, JobUpdate};
 use daemon_state::State;
 use std::sync::{Arc, Mutex, RwLock};
@@ -134,7 +133,7 @@ impl Progress {
     pub fn scrub(&self, line: &str) -> String {
         let known = self.known_secrets.read().unwrap_or_else(|p| p.into_inner());
         let known: Vec<&str> = known.iter().map(String::as_str).collect();
-        daemon_core::redact::redact_known(&redact(line), &known)
+        daemon_core::redact::redact_known(line, &known)
     }
 
     /// More values to take out of every line from here on: ones the job
@@ -145,7 +144,12 @@ impl Progress {
             .known_secrets
             .write()
             .unwrap_or_else(|p| p.into_inner());
-        known.extend(values.into_iter().filter(|v| !v.is_empty()));
+        for value in values {
+            // A value already there is looked for once, however often it's added.
+            if !value.is_empty() && !known.contains(&value) {
+                known.push(value);
+            }
+        }
     }
 
     /// A live update. One with log lines waits a moment for room and is
@@ -182,6 +186,8 @@ mod tests {
             "connecting with fetched-value-1"
         );
         progress.add_secrets(["fetched-value-1".to_string(), String::new()]);
+        progress.add_secrets(["fetched-value-1".to_string()]);
+        assert_eq!(*progress.known_secrets.read().unwrap(), ["fetched-value-1"]);
 
         // Every copy of the job's progress scrubs it, so output tails do too.
         assert_eq!(
