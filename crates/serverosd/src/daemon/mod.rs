@@ -130,6 +130,15 @@ pub fn run(paths: Paths) -> anyhow::Result<()> {
         if swept > 0 {
             info!(swept, "removed workspaces left by deploys that never finished");
         }
+        {
+            let app = Arc::clone(&app);
+            tokio::spawn(async move {
+                let removed = app.deployer.reconcile_copies().await;
+                if !removed.is_empty() {
+                    info!(?removed, "removed copies of apps that neither the ledger nor the proxy knew of");
+                }
+            });
+        }
 
         if recent_starts > 5 {
             app.raise(daemon_protocol::Event {

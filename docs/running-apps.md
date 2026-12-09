@@ -45,6 +45,9 @@ are optional.
 12. **Drain**: stop the old release after 5 seconds. It's kept, stopped,
     for a rollback. The last 5 releases are kept.
 
+An app can run as several copies behind its proxy: see
+[scaling](scaling.md).
+
 ## Port
 
 `port` is the port the app listens on inside its container. When it isn't

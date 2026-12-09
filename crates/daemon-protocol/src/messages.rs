@@ -880,6 +880,19 @@ pub enum Job {
     /// run its steps as the app's user, reload its services and check it's
     /// healthy, putting the last commit back if any of that fails.
     Release(Box<ReleaseSpec>),
+    /// Run an app's live release as `replicas` copies behind its proxy:
+    /// copies are started beside it and health checked before the proxy
+    /// sends them anything, and taken out of the proxy and drained before
+    /// they stop. Waits for nothing: refused while a deploy or rollback of
+    /// the app is running.
+    Scale {
+        service: String,
+        replicas: u32,
+        /// Seconds a copy taken out of the proxy is given to finish what it
+        /// was doing before it's stopped. Missing means 10.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        drain_secs: Option<u32>,
+    },
     Rollback {
         service: String,
         release: Option<String>,
@@ -1429,6 +1442,11 @@ pub struct DeploySpec {
     /// each other by name. Missing keeps Docker's default bridge, as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<String>,
+    /// How many copies of the new release to run behind the proxy. Missing
+    /// keeps as many as the live release runs (one for an app never
+    /// scaled), so a deploy never scales an app down by leaving it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replicas: Option<u32>,
 }
 
 /// How an app's image is made.

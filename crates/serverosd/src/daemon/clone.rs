@@ -295,7 +295,7 @@ pub async fn clone(
             .publish(
                 &name,
                 std::slice::from_ref(domain),
-                host_port,
+                &[host_port],
                 None,
                 &mut cancel,
                 &ctx.progress,

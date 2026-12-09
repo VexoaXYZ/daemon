@@ -41,6 +41,20 @@ jobs:
       - run: cargo test --workspace --no-run
       - run: sudo -E env "PATH=$PATH" cargo test --workspace -- --include-ignored
 
+  # A scaled app's site, in every mode, loaded in real nginx, Apache,
+  # Caddy and Traefik in Docker.
+  proxy-configs:
+    name: proxy configs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: make proxy-configs
+
   musl:
     name: static build (${{ matrix.target }})
     runs-on: ubuntu-24.04

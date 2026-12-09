@@ -36,6 +36,21 @@ pub struct Release {
     /// it fails.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compose_file: Option<String>,
+    /// The release's other copies, beside `container`, that the proxy
+    /// shares requests between. Empty for a release run once, and for every
+    /// release recorded before apps could be scaled. Only the live release
+    /// has any: a release is drained to its one container when it stops
+    /// being live, and only that one is kept for a rollback.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub copies: Vec<Copy>,
+}
+
+/// One more copy of a release: its container and the local port it's
+/// published on.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Copy {
+    pub container: String,
+    pub port: u16,
 }
 
 fn answers_http() -> bool {
@@ -43,6 +58,18 @@ fn answers_http() -> bool {
 }
 
 impl Release {
+    /// How many copies of the release run: its own container and the rest.
+    pub fn replicas(&self) -> u32 {
+        1 + self.copies.len() as u32
+    }
+
+    /// Every local port the release answers on, its own container's first.
+    pub fn ports(&self) -> Vec<u16> {
+        std::iter::once(self.port)
+            .chain(self.copies.iter().map(|c| c.port))
+            .collect()
+    }
+
     /// Whether this release is a Compose project. Compose recreates the
     /// stack in place, so there's no stopped container of it to go back to.
     pub fn is_compose(&self) -> bool {
@@ -83,6 +110,24 @@ impl<'a> ReleaseLedger<'a> {
             .kv_set(&Self::key(service), &serde_json::to_string(releases)?)
     }
 
+    /// Every app's live release, by app. Other keys under `deploy.` (an
+    /// app's saved domains) don't read as a ledger and are skipped.
+    pub fn live_releases(&self) -> Vec<(String, Release)> {
+        self.state
+            .kv_keys("deploy.")
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|key| {
+                let service = key.strip_prefix("deploy.")?.to_string();
+                let json = self.state.kv_get(&key).ok()??;
+                let all: ServiceReleases = serde_json::from_str(&json).ok()?;
+                let current = all.current.as_ref()?;
+                let live = all.releases.into_iter().find(|r| &r.commit == current)?;
+                Some((service, live))
+            })
+            .collect()
+    }
+
     pub fn current(&self, service: &str) -> Option<Release> {
         let all = self.load(service);
         all.current
@@ -111,6 +156,9 @@ impl<'a> ReleaseLedger<'a> {
             if r.status == "live" {
                 r.status = "standby".into();
             }
+            // Its copies are stopped once it isn't live: only its own
+            // container is kept for a rollback.
+            r.copies.clear();
         }
 
         all.releases.retain(|r| r.commit != release.commit);
@@ -135,6 +183,26 @@ impl<'a> ReleaseLedger<'a> {
         Ok(evicted)
     }
 
+    /// Records the copies the live release runs now. Nothing changes when
+    /// `commit` isn't the live release any more.
+    pub fn set_copies(
+        &self,
+        service: &str,
+        commit: &str,
+        copies: Vec<Copy>,
+    ) -> daemon_state::Result<bool> {
+        let mut all = self.load(service);
+        if all.current.as_deref() != Some(commit) {
+            return Ok(false);
+        }
+        let Some(release) = all.releases.iter_mut().find(|r| r.commit == commit) else {
+            return Ok(false);
+        };
+        release.copies = copies;
+        self.save(service, &all)?;
+        Ok(true)
+    }
+
     pub fn mark_failed(&self, service: &str, commit: &str) -> daemon_state::Result<()> {
         let mut all = self.load(service);
         if let Some(r) = all.releases.iter_mut().find(|r| r.commit == commit) {
@@ -155,6 +223,12 @@ pub fn port_for(service: &str, commit: &str) -> u16 {
         .chain(commit.bytes())
         .fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
     20_000 + (hash % 10_000) as u16
+}
+
+/// The usual local port of a release's `nth` copy (2 and up), picked like
+/// a release's own so copies of different apps don't all ask for one port.
+pub fn copy_port(container: &str, nth: u32) -> u16 {
+    port_for(container, &format!("copy\n{nth}"))
 }
 
 /// The port for a commit's other container, used when it's deployed again
@@ -188,7 +262,98 @@ mod tests {
             container_port: None,
             network: None,
             compose_file: None,
+            copies: Vec::new(),
         }
+    }
+
+    #[test]
+    fn every_apps_live_release_is_listed() {
+        let state = State::in_memory().unwrap();
+        let ledger = ReleaseLedger::new(&state);
+        ledger.promote("app", release("a"), 3).unwrap();
+        ledger.promote("app", release("b"), 3).unwrap();
+        ledger.promote("web", release("c"), 3).unwrap();
+        state
+            .kv_set("deploy.app.domains", r#"["a.test","b.test"]"#)
+            .unwrap();
+        state
+            .kv_set("deploy.app.railpack_build", r#""abc""#)
+            .unwrap();
+        let live: Vec<(String, String)> = ledger
+            .live_releases()
+            .into_iter()
+            .map(|(s, r)| (s, r.commit))
+            .collect();
+        assert_eq!(
+            live,
+            vec![
+                ("app".to_string(), "b".to_string()),
+                ("web".to_string(), "c".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn copies_are_recorded_on_the_live_release_only() {
+        let state = State::in_memory().unwrap();
+        let ledger = ReleaseLedger::new(&state);
+        ledger.promote("app", release("a"), 3).unwrap();
+        ledger.promote("app", release("b"), 3).unwrap();
+        let copies = vec![
+            Copy {
+                container: "serveros-app-b-c2".into(),
+                port: 21000,
+            },
+            Copy {
+                container: "serveros-app-b-c3".into(),
+                port: 21001,
+            },
+        ];
+        assert!(ledger.set_copies("app", "b", copies.clone()).unwrap());
+        assert!(!ledger.set_copies("app", "a", copies.clone()).unwrap());
+        let live = ledger.current("app").unwrap();
+        assert_eq!(live.copies, copies);
+        assert_eq!(live.replicas(), 3);
+        assert_eq!(live.ports(), vec![live.port, 21000, 21001]);
+        assert!(ledger
+            .load("app")
+            .releases
+            .iter()
+            .find(|r| r.commit == "a")
+            .unwrap()
+            .copies
+            .is_empty());
+
+        // Once it isn't live, its copies are gone from the record too.
+        ledger.promote("app", release("c"), 3).unwrap();
+        assert!(ledger
+            .load("app")
+            .releases
+            .iter()
+            .all(|r| r.copies.is_empty()));
+    }
+
+    #[test]
+    fn releases_recorded_before_copies_read_as_one_copy() {
+        let old = r#"{"commit":"a","image":"i","container":"c","port":20001,"deployed_at":0,"status":"live"}"#;
+        let release: Release = serde_json::from_str(old).unwrap();
+        assert!(release.copies.is_empty());
+        assert_eq!(release.replicas(), 1);
+        // And one without copies is written as before.
+        assert!(!serde_json::to_string(&release).unwrap().contains("copies"));
+    }
+
+    #[test]
+    fn copy_ports_differ_by_copy_and_release() {
+        assert_ne!(
+            copy_port("serveros-app-a", 2),
+            copy_port("serveros-app-a", 3)
+        );
+        assert_ne!(
+            copy_port("serveros-app-a", 2),
+            copy_port("serveros-app-b", 2)
+        );
+        assert!((20_000..30_000).contains(&copy_port("serveros-app-a", 2)));
     }
 
     #[test]
