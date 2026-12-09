@@ -1676,6 +1676,7 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
             service,
             snapshot,
             keep,
+            received,
         } => {
             let managed = managed(&app, &service).await?;
             // Containers' data is in what they mount, which only inspecting
@@ -1693,17 +1694,44 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
                     }))
                 },
             )?;
-            let result = match restore_one(&app, &ctx, &managed, &strategy, &snapshot, keep).await {
-                Ok((safety, restored)) => Ok((safety.count(&ctx.progress).await, restored)),
-                Err(failure) => Err(failure),
-            };
+            let result = async {
+                let sent_from = match &received {
+                    Some(received) => {
+                        ctx.progress.phase("receive", Some(2)).await;
+                        Some(
+                            super::backup_ops::take_received(
+                                &app, &managed, &strategy, received, &snapshot,
+                            )
+                            .await?,
+                        )
+                    }
+                    None => None,
+                };
+                let (safety, restored) =
+                    restore_one(&app, &ctx, &managed, &strategy, &snapshot, keep).await?;
+                // Restored, and kept with this machine's own snapshots: the
+                // copy sent here isn't needed any more.
+                if let Some(folder) = sent_from {
+                    let _ = std::fs::remove_dir_all(folder);
+                }
+                Ok::<_, Failure>((safety.count(&ctx.progress).await, restored))
+            }
+            .await;
             grant.finish(
                 &result.as_ref().map(|_| ()),
                 result
                     .as_ref()
                     .ok()
                     .map(|(safety, _)| {
-                        format!("pre-restore snapshot {safety}{}", kept_note(&app, keep))
+                        let from = if received.is_some() {
+                            ", sent from another machine"
+                        } else {
+                            ""
+                        };
+                        format!(
+                            "pre-restore snapshot {safety}{from}{}",
+                            kept_note(&app, keep)
+                        )
                     })
                     .as_deref(),
             );
