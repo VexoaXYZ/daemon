@@ -285,6 +285,17 @@ async fn lifecycle(
     }
 }
 
+/// The id the panel gave this machine, which a number of backups to keep is
+/// remembered for.
+fn machine_id(app: &App) -> String {
+    app.config
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .machine
+        .id
+        .clone()
+}
+
 /// For the actions log: how many backups of the service the machine keeps,
 /// when the panel said.
 fn kept_note(app: &App, keep: Option<usize>) -> String {
@@ -1136,6 +1147,7 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
             service,
             release,
             restore,
+            keep,
         } => {
             let grant = authorize(Operation::Deploy(DeployOp::Rollback {
                 service: service.clone(),
@@ -1165,13 +1177,20 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
                 for wanted in &restore {
                     let managed = managed(&app, &wanted.service).await?;
                     let strategy = super::backup_ops::strategy_for(&managed).await?;
-                    let grant = authorize(Operation::Data(DataOp::Restore {
-                        service: managed.name.clone(),
-                        snapshot: wanted.snapshot.clone(),
-                    }))?;
-                    // A rollback sends no number, so it keeps the one the
-                    // panel last sent for the service.
-                    let keep = super::backup_ops::keep_for(&app.state, &managed.name, None);
+                    // Older panels send no number on a rollback; it keeps
+                    // the one the panel last sent for the service then.
+                    let (grant, keep) = super::backup_ops::keep_once_allowed(
+                        &app.state,
+                        &machine_id(&app),
+                        &managed.name,
+                        keep,
+                        || {
+                            authorize(Operation::Data(DataOp::Restore {
+                                service: managed.name.clone(),
+                                snapshot: wanted.snapshot.clone(),
+                            }))
+                        },
+                    )?;
                     let result =
                         restore_one(&app, &ctx, &managed, &strategy, &wanted.snapshot, keep)
                             .await;
@@ -1407,7 +1426,7 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
             let mut cancel = ctx.cancel.clone();
             let result = super::backup_ops::take_local(
                 &app.snapshotter,
-                &app.state,
+                super::backup_ops::keep_for(&app.state, &machine_id(&app), &managed.name, None),
                 &managed,
                 &strategy,
                 &reason,
@@ -1434,10 +1453,17 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
             keep,
         } => {
             let managed = managed(&app, &service).await?;
-            let keep = super::backup_ops::keep_for(&app.state, &managed.name, keep);
-            let grant = authorize(Operation::Data(DataOp::Snapshot {
-                service: managed.name.clone(),
-            }))?;
+            let (grant, keep) = super::backup_ops::keep_once_allowed(
+                &app.state,
+                &machine_id(&app),
+                &managed.name,
+                keep,
+                || {
+                    authorize(Operation::Data(DataOp::Snapshot {
+                        service: managed.name.clone(),
+                    }))
+                },
+            )?;
             let result = super::backup_ops::backup_to(
                 &app,
                 &ctx,
@@ -1482,14 +1508,21 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
             keep,
         } => {
             let managed = managed(&app, &service).await?;
-            let keep = super::backup_ops::keep_for(&app.state, &managed.name, keep);
             // Containers' data is in what they mount, which only inspecting
             // them now tells; the same way the backup found it.
             let strategy = super::backup_ops::strategy_for(&managed).await?;
-            let grant = authorize(Operation::Data(DataOp::Restore {
-                service: managed.name.clone(),
-                snapshot: snapshot.clone(),
-            }))?;
+            let (grant, keep) = super::backup_ops::keep_once_allowed(
+                &app.state,
+                &machine_id(&app),
+                &managed.name,
+                keep,
+                || {
+                    authorize(Operation::Data(DataOp::Restore {
+                        service: managed.name.clone(),
+                        snapshot: snapshot.clone(),
+                    }))
+                },
+            )?;
             let result = match restore_one(&app, &ctx, &managed, &strategy, &snapshot, keep).await {
                 Ok((safety, restored)) => Ok((safety.count(&ctx.progress).await, restored)),
                 Err(failure) => Err(failure),

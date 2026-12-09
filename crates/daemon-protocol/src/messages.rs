@@ -887,6 +887,11 @@ pub enum Job {
         /// before the deploy that came after the release rolled back to.
         #[serde(default)]
         restore: Vec<SnapshotRef>,
+        /// The machine's number of backups kept, as on `Restore`, for the
+        /// snapshot each restore takes just before it. Older panels don't
+        /// send it.
+        #[serde(default)]
+        keep: Option<usize>,
     },
     Backup {
         service: String,
@@ -2285,6 +2290,18 @@ mod tests {
                 keep: Some(14),
             }
         );
+
+        let restore = serde_json::json!([{"service": "x:db", "snapshot": "1-pre-deploy"}]);
+        let raw = serde_json::json!({"type": "rollback", "service": "web", "release": "r1", "restore": restore.clone()});
+        let Job::Rollback { keep, .. } = serde_json::from_value::<Job>(raw).unwrap() else {
+            panic!("not a rollback job");
+        };
+        assert_eq!(keep, None, "older panels send no keep on a rollback");
+        let raw = serde_json::json!({"type": "rollback", "service": "web", "release": "r1", "restore": restore, "keep": 30});
+        let Job::Rollback { keep, .. } = serde_json::from_value::<Job>(raw).unwrap() else {
+            panic!("not a rollback job");
+        };
+        assert_eq!(keep, Some(30));
     }
 
     #[test]

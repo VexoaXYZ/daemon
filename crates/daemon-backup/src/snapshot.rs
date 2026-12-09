@@ -59,6 +59,36 @@ const NOT_UPLOADED: &str = "not-uploaded";
 /// In a pre-restore snapshot's folder while its restore hasn't finished.
 const NOT_RESTORED: &str = "restore-unfinished";
 
+/// Writes a snapshot's manifest to a file beside it, then renames that into
+/// place, so whoever lists the snapshots meanwhile reads the old manifest or
+/// the new one, never a half-written one. The snapshot isn't listed without
+/// it, so a restore would say it's not found.
+pub fn write_manifest(dir: &Path, manifest: &Manifest) -> std::io::Result<()> {
+    use std::io::Write;
+
+    let partial = dir.join("manifest.json.partial");
+    let json = serde_json::to_vec_pretty(manifest).map_err(std::io::Error::other)?;
+    let mut file = std::fs::File::create(&partial)?;
+    file.write_all(&json)?;
+    // On disk before it replaces the old one, so a crash can't leave an
+    // empty manifest, and the snapshot unlisted.
+    file.sync_all()?;
+    std::fs::rename(&partial, dir.join("manifest.json"))
+}
+
+/// Oldest first. `created_at` is in seconds, so snapshots of the same
+/// second are told apart by their ids, `<second started>-<reason>` with
+/// `-2`, `-3` and so on added in the order they were taken. Between two
+/// reasons started in the same second the order isn't known, and the
+/// reason's name decides, so it never changes from one listing to the next.
+fn taken_order(m: &Manifest) -> (i64, i64, &str, u32, &str) {
+    let mut parts = m.id.splitn(3, '-');
+    let started = parts.next().and_then(|t| t.parse().ok()).unwrap_or(0);
+    let reason = parts.next().unwrap_or_default();
+    let n = parts.next().and_then(|n| n.parse().ok()).unwrap_or(1);
+    (m.created_at, started, reason, n, &m.id)
+}
+
 /// A restore's pre-restore snapshot, from [`Snapshotter::restore_uncounted`],
 /// once the restore has worked. Dropped without [`PreRestore::count`], it
 /// stays uncounted, and is kept as a failed restore's snapshot is.
@@ -242,7 +272,7 @@ impl Snapshotter {
             .filter_map(|e| std::fs::read_to_string(e.path().join("manifest.json")).ok())
             .filter_map(|j| serde_json::from_str(&j).ok())
             .collect();
-        manifests.sort_by_key(|m| m.created_at);
+        manifests.sort_by(|a, b| taken_order(a).cmp(&taken_order(b)));
         manifests
     }
 
@@ -384,12 +414,21 @@ impl Snapshotter {
                 format!("could not create {}: {e}", service_dir.display()),
             )
         })?;
-        for n in 1..=100 {
-            let id = if n == 1 {
+        let id = |n: u32| {
+            if n == 1 {
                 base.clone()
             } else {
                 format!("{base}-{n}")
-            };
+            }
+        };
+        // After the highest number there, never one a pruned snapshot left
+        // free: the numbers give the order snapshots of a second were taken.
+        let after = (1..=100)
+            .rev()
+            .find(|n| service_dir.join(id(*n)).exists())
+            .unwrap_or(0);
+        for n in after + 1..=100 {
+            let id = id(n);
             let dir = service_dir.join(&id);
             match std::fs::create_dir(&dir) {
                 Ok(()) => {
@@ -577,11 +616,7 @@ impl Snapshotter {
             total_bytes: total,
             uploaded_to: None,
         };
-        std::fs::write(
-            dir.join("manifest.json"),
-            serde_json::to_vec_pretty(&manifest).unwrap(),
-        )
-        .map_err(|e| Failure::new("record", e.to_string()))?;
+        write_manifest(dir, &manifest).map_err(|e| Failure::new("record", e.to_string()))?;
 
         Ok(manifest)
     }
@@ -594,7 +629,9 @@ impl Snapshotter {
     /// whose upload didn't finish stays only until a newer one is taken,
     /// which holds newer data. A failed restore's pre-restore snapshot holds
     /// the data from before it, maybe the only copy, so it stays as long as
-    /// a backup taken then would: until as many newer ones are kept.
+    /// a backup taken then would: until as many newer ones are kept. And
+    /// never more of those than the number kept, the oldest going first,
+    /// except the first taken since the newest backup kept.
     async fn prune(
         &self,
         service: &str,
@@ -639,9 +676,29 @@ impl Snapshotter {
         let stale_uploads = not_uploaded
             .into_iter()
             .filter(|m| Some(&m.id) != newest.as_ref());
+        // And never more of them than that number: on a machine that takes
+        // no backups, failed restores' snapshots would otherwise pile up
+        // until the disk check refuses. The oldest one taken since the newest
+        // backup kept holds the data from before the first of those failed
+        // restores, which no backup has, so it stays. Of the others, the
+        // newest stay, as many as leave the number kept in all.
+        let newest_counted = counted.last().map(|m| m.created_at);
+        let first_failed = not_restored
+            .iter()
+            .position(|m| newest_counted.is_none_or(|t| m.created_at >= t));
+        let held = usize::from(first_failed.is_some());
+        let mut too_many = (not_restored.len() - held).saturating_sub(keep - held);
         let stale_restores = not_restored
             .into_iter()
-            .filter(|m| oldest_kept.is_some_and(|t| m.created_at < t));
+            .enumerate()
+            .filter(|(i, m)| {
+                let capped = Some(*i) != first_failed && too_many > 0;
+                if capped {
+                    too_many -= 1;
+                }
+                capped || oldest_kept.is_some_and(|t| m.created_at < t)
+            })
+            .map(|(_, m)| m);
         for old in retention::to_prune(&counted, keep)
             .into_iter()
             .chain(stale_uploads)
@@ -1619,6 +1676,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn snapshots_are_listed_in_the_order_they_were_taken() {
+        let (_dir, _app, service, strategy, snapshotter) = setup("one");
+        let (_tx, mut cancel) = watch::channel(false);
+        let progress = progress();
+        let mut take = async || {
+            snapshotter
+                .take(&service, &strategy, "manual", 1024, &mut cancel, &progress)
+                .await
+                .unwrap()
+                .id
+        };
+
+        // Within a second, as numbers 1 to 3, or across two.
+        let taken = vec![take().await, take().await, take().await];
+        assert_eq!(ids(&snapshotter), taken);
+
+        // One pruned from between them leaves its number free, but the next
+        // is still listed last.
+        std::fs::remove_dir_all(snapshotter.service_dir("app").join(&taken[1])).unwrap();
+        let next = take().await;
+        assert_eq!(
+            ids(&snapshotter),
+            vec![taken[0].clone(), taken[2].clone(), next]
+        );
+    }
+
+    #[tokio::test]
     async fn a_failed_snapshot_leaves_no_folder() {
         let (dir, _app, service, _, snapshotter) = setup("one");
         let (_tx, mut cancel) = watch::channel(false);
@@ -2298,5 +2382,158 @@ mod tests {
         kept.sort();
         let expected: Vec<String> = (1..=7).map(|n| format!("newer-{n}")).collect();
         assert_eq!(kept, expected);
+    }
+
+    /// The snapshots of the app, as a set: the order of those taken in the
+    /// same second is no part of what's tested.
+    fn kept(snapshotter: &Snapshotter) -> std::collections::BTreeSet<String> {
+        ids(snapshotter).into_iter().collect()
+    }
+
+    /// Restores `id` with a lifecycle that refuses to stop, so it fails
+    /// after its pre-restore snapshot, and returns that snapshot's id.
+    async fn fail_to_restore(
+        snapshotter: &Snapshotter,
+        service: &ManagedService,
+        strategy: &Strategy,
+        id: &str,
+    ) -> String {
+        let (_tx, mut cancel) = watch::channel(false);
+        let progress = progress();
+        let before = kept(snapshotter);
+        let failure = snapshotter
+            .restore(
+                service,
+                strategy,
+                id,
+                &RefusesToStop,
+                &mut cancel,
+                &progress,
+            )
+            .await
+            .unwrap_err();
+        let safety = snapshotter
+            .list("app")
+            .into_iter()
+            .find(|m| m.reason == "pre-restore" && !before.contains(&m.id))
+            .unwrap()
+            .id;
+        assert!(failure.message.contains(&safety), "{}", failure.message);
+        safety
+    }
+
+    fn set(ids: &[&str]) -> std::collections::BTreeSet<String> {
+        ids.iter().map(|id| id.to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn failed_restores_snapshots_never_pile_up_without_backups() {
+        let (_dir, _app, mut service, strategy, snapshotter) = setup("one");
+        service.run_by = RunBy::Docker {
+            container: "app".into(),
+        };
+        let snapshotter = snapshotter.keeping(Some(2));
+        let (_tx, mut cancel) = watch::channel(false);
+        let progress = progress();
+
+        // One backup the panel lists, and four failed restores' snapshots
+        // from before it: no newer backups will ever push those out.
+        let listed = backup(&snapshotter, &service, &strategy, true).await;
+        let then = snapshotter.list("app")[0].created_at;
+        for n in 1..=4 {
+            let id = format!("failed-{n}");
+            listed_backup(&snapshotter, &id, then - 50 + n);
+            std::fs::write(
+                snapshotter.service_dir("app").join(&id).join(NOT_RESTORED),
+                b"",
+            )
+            .unwrap();
+        }
+
+        // Restoring the oldest of them fails too. Its snapshot, the first
+        // since the backup, stays; of the four older ones only the newest
+        // would, but the one being restored stays as well.
+        let first = fail_to_restore(&snapshotter, &service, &strategy, "failed-1").await;
+        assert_eq!(
+            kept(&snapshotter),
+            set(&["failed-1", "failed-4", &listed, &first])
+        );
+
+        // Another fails during an upload: what's being sent stays, and the
+        // backup the panel lists.
+        let (sending, uploading) = snapshotter
+            .take_for_upload(
+                &service,
+                &strategy,
+                "scheduled",
+                1024,
+                &mut cancel,
+                &progress,
+            )
+            .await
+            .unwrap();
+        let second = fail_to_restore(&snapshotter, &service, &strategy, &listed).await;
+        assert_eq!(
+            kept(&snapshotter),
+            set(&[&listed, &first, &sending.id, &second])
+        );
+        drop(uploading);
+    }
+
+    #[tokio::test]
+    async fn retries_never_remove_the_data_from_before_the_first_failed_restore() {
+        let (_dir, _app, mut service, strategy, snapshotter) = setup("one");
+        service.run_by = RunBy::Docker {
+            container: "app".into(),
+        };
+        let snapshotter = snapshotter.keeping(Some(2));
+        let listed = backup(&snapshotter, &service, &strategy, true).await;
+
+        // A restore fails partway, and is tried again three times: each
+        // retry's snapshot holds what the failed ones left. The first one
+        // holds the data from before, which no backup has.
+        let first = fail_to_restore(&snapshotter, &service, &strategy, &listed).await;
+        let mut last = String::new();
+        for _ in 0..3 {
+            last = fail_to_restore(&snapshotter, &service, &strategy, &listed).await;
+            assert!(kept(&snapshotter).contains(&first));
+            assert_eq!(kept(&snapshotter).len(), 3, "{:?}", kept(&snapshotter));
+        }
+        assert_eq!(kept(&snapshotter), set(&[&listed, &first, &last]));
+    }
+
+    #[test]
+    fn a_manifest_rewritten_is_always_there_to_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let snapshotter = Snapshotter::new(tmp.path().to_path_buf(), 100, crate::DEFAULT_RETENTION);
+        listed_backup(&snapshotter, "sending", 1);
+        let dir = snapshotter.service_dir("app").join("sending");
+        let mut manifest = snapshotter.list("app").remove(0);
+        manifest.uploaded_to = Some("s3://bucket/app/sending".into());
+
+        // Rewritten over and over while it's listed, as an upload does
+        // outside the service's lock: every listing finds it.
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    write_manifest(&dir, &manifest).unwrap();
+                }
+            })
+        };
+        for _ in 0..2000 {
+            assert_eq!(snapshotter.list("app").len(), 1);
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        writer.join().unwrap();
+
+        let read = snapshotter.list("app").remove(0);
+        assert_eq!(read.uploaded_to.as_deref(), Some("s3://bucket/app/sending"));
+        let left: Vec<_> = std::fs::read_dir(snapshotter.service_dir("app").join("sending"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["manifest.json"]);
     }
 }

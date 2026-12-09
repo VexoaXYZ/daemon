@@ -53,13 +53,17 @@ pub fn secrets(destination: &BackupDestination) -> Vec<String> {
 }
 
 /// How many of a service's backups a job keeps. A number the panel sends
-/// is remembered for the service, so a job that sends none (every rollback,
-/// and older panels) prunes to the number the panel last asked for, never
-/// below what it lists. Where no number was ever sent, `None`: the default.
-/// One that can't be read keeps the most a panel can ask for, so it never
-/// prunes what the panel lists.
-pub fn keep_for(state: &State, service: &str, sent: Option<usize>) -> Option<usize> {
-    let key = format!("backup.{service}.keep");
+/// is remembered for the service, so a job that sends none (a local
+/// backup, and older panels' jobs) prunes to the number the panel last
+/// asked for, never below what it lists. Where no number was ever sent,
+/// `None`: the default. One that can't be read keeps the most a panel can
+/// ask for, so it never prunes what the panel lists.
+///
+/// It's remembered for `machine`, the id the panel gave the machine when it
+/// was enrolled. Enrolled with another panel, the machine has a new id, so a
+/// panel that sends no number gets the default, not what the last one sent.
+pub fn keep_for(state: &State, machine: &str, service: &str, sent: Option<usize>) -> Option<usize> {
+    let key = format!("backup.{service}.keep.{machine}");
     match sent {
         Some(keep) => {
             let keep = keep.clamp(daemon_backup::MIN_KEEP, daemon_backup::MAX_KEEP);
@@ -88,11 +92,24 @@ pub fn keep_for(state: &State, service: &str, sent: Option<usize>) -> Option<usi
     }
 }
 
-/// A local snapshot, from a job that sends no number, pruned to the one
-/// the panel last sent for the service.
+/// Authorizes a job that prunes a service's backups, and only once it's
+/// allowed takes in the number it sent: a refused job changes nothing.
+pub fn keep_once_allowed<G>(
+    state: &State,
+    machine: &str,
+    service: &str,
+    sent: Option<usize>,
+    authorize: impl FnOnce() -> Result<G, Failure>,
+) -> Result<(G, Option<usize>), Failure> {
+    let grant = authorize()?;
+    Ok((grant, keep_for(state, machine, service, sent)))
+}
+
+/// A local snapshot, from a job that sends no number, pruned to `keep`:
+/// the one the panel last sent for the service, from [`keep_for`].
 pub async fn take_local(
     snapshotter: &Snapshotter,
-    state: &State,
+    keep: Option<usize>,
     service: &ManagedService,
     strategy: &Strategy,
     reason: &str,
@@ -105,7 +122,7 @@ pub async fn take_local(
         .map(|m| m.total_bytes)
         .unwrap_or(256 * 1024 * 1024);
     snapshotter
-        .keeping(keep_for(state, &service.name, None))
+        .keeping(keep)
         .take(service, strategy, reason, estimate, cancel, progress)
         .await
 }
@@ -190,11 +207,10 @@ async fn send(
     base: &str,
     destination: &BackupDestination,
 ) -> Result<(), Failure> {
-    std::fs::write(
-        dir.join("manifest.json"),
-        serde_json::to_vec_pretty(manifest).unwrap_or_default(),
-    )
-    .map_err(|e| Failure::new("record", e.to_string()))?;
+    // Outside the service's lock: a restore listing its snapshots now must
+    // still find this one.
+    daemon_backup::write_manifest(dir, manifest)
+        .map_err(|e| Failure::new("record", e.to_string()))?;
 
     ctx.progress.phase("upload", Some(96)).await;
     let mut names: Vec<String> = manifest.files.iter().map(|f| f.name.clone()).collect();
@@ -1201,27 +1217,55 @@ mod tests {
         {
             let state = State::open(&path).unwrap();
             // Never sent: the default.
-            assert_eq!(keep_for(&state, "db", None), None);
-            assert_eq!(keep_for(&state, "db", Some(30)), Some(30));
+            assert_eq!(keep_for(&state, "m1", "db", None), None);
+            assert_eq!(keep_for(&state, "m1", "db", Some(30)), Some(30));
         }
 
         let state = State::open(&path).unwrap();
-        assert_eq!(keep_for(&state, "db", None), Some(30));
-        assert_eq!(keep_for(&state, "web", None), None);
+        assert_eq!(keep_for(&state, "m1", "db", None), Some(30));
+        assert_eq!(keep_for(&state, "m1", "web", None), None);
         // The last one sent, between 2 and 90, as kept.
-        assert_eq!(keep_for(&state, "db", Some(3)), Some(3));
-        assert_eq!(keep_for(&state, "db", None), Some(3));
-        assert_eq!(keep_for(&state, "db", Some(500)), Some(90));
-        assert_eq!(keep_for(&state, "db", None), Some(90));
+        assert_eq!(keep_for(&state, "m1", "db", Some(3)), Some(3));
+        assert_eq!(keep_for(&state, "m1", "db", None), Some(3));
+        assert_eq!(keep_for(&state, "m1", "db", Some(500)), Some(90));
+        assert_eq!(keep_for(&state, "m1", "db", None), Some(90));
+    }
+
+    #[test]
+    fn a_machine_enrolled_with_another_panel_forgets_the_number() {
+        let state = State::in_memory().unwrap();
+        assert_eq!(keep_for(&state, "m1", "db", Some(30)), Some(30));
+
+        // Disconnected and enrolled again: a new machine id. A panel that
+        // sends no number gets the default.
+        assert_eq!(keep_for(&state, "m2", "db", None), None);
+        assert_eq!(keep_for(&state, "m2", "db", Some(5)), Some(5));
+        assert_eq!(keep_for(&state, "m2", "db", None), Some(5));
+    }
+
+    #[test]
+    fn a_refused_job_never_changes_the_number_kept() {
+        let state = State::in_memory().unwrap();
+        keep_for(&state, "m1", "db", Some(30));
+
+        let refused = keep_once_allowed(&state, "m1", "db", Some(3), || {
+            Err::<(), _>(Failure::new("denied", "read-only mode"))
+        });
+        assert!(refused.is_err());
+        assert_eq!(keep_for(&state, "m1", "db", None), Some(30));
+
+        let ((), keep) = keep_once_allowed(&state, "m1", "db", Some(3), || Ok(())).unwrap();
+        assert_eq!(keep, Some(3));
+        assert_eq!(keep_for(&state, "m1", "db", None), Some(3));
     }
 
     #[test]
     fn a_number_that_can_t_be_read_keeps_the_most() {
         let state = State::in_memory().unwrap();
         for stored in ["abc", "-1", ""] {
-            state.kv_set("backup.db.keep", stored).unwrap();
+            state.kv_set("backup.db.keep.m1", stored).unwrap();
             assert_eq!(
-                keep_for(&state, "db", None),
+                keep_for(&state, "m1", "db", None),
                 Some(daemon_backup::MAX_KEEP),
                 "{stored:?}"
             );
@@ -1263,7 +1307,7 @@ mod tests {
         let (_cancel_tx, mut cancel) = watch::channel(false);
 
         // The panel keeps 30, and the machine has 30 backups of the app.
-        let keep = keep_for(&State::open(&path).unwrap(), "app", Some(30));
+        let keep = keep_for(&State::open(&path).unwrap(), "m1", "app", Some(30));
         let snapshotter = Snapshotter::new(backups.clone(), 100, daemon_backup::DEFAULT_RETENTION);
         let mut oldest = snapshotter
             .keeping(keep)
@@ -1298,11 +1342,11 @@ mod tests {
             });
         }
 
-        // After a restart, a rollback, which sends no number, restores the
-        // oldest. None of the 30 the panel lists is pruned.
+        // After a restart, a rollback from a panel that sends no number on
+        // one restores the oldest. None of the 30 the panel lists is pruned.
         let state = State::open(&path).unwrap();
         let snapshotter = Snapshotter::new(backups, 100, daemon_backup::DEFAULT_RETENTION);
-        let keep = keep_for(&state, "app", None);
+        let keep = keep_for(&state, "m1", "app", None);
         assert_eq!(keep, Some(30));
         let (safety, _) = snapshotter
             .keeping(keep)
@@ -1325,7 +1369,7 @@ mod tests {
         // pre-restore snapshot and itself make 32, and only 2 go.
         let local = take_local(
             &snapshotter,
-            &state,
+            keep_for(&state, "m1", "app", None),
             &service,
             &strategy,
             "manual",
@@ -1340,7 +1384,7 @@ mod tests {
         assert!((2..30).all(|n| kept.contains(&format!("newer-{n}"))));
 
         // Where no number was ever sent, the default.
-        assert_eq!(keep_for(&state, "web", None), None);
+        assert_eq!(keep_for(&state, "m1", "web", None), None);
         assert_eq!(snapshotter.keeping(None).kept(), 7);
     }
 }
