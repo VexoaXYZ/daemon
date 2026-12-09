@@ -8,7 +8,7 @@ pub mod retention;
 pub mod snapshot;
 pub mod strategy;
 
-pub use snapshot::{Manifest, Snapshotter, Uploading};
+pub use snapshot::{Manifest, PreRestore, Snapshotter, Uploading};
 pub use strategy::Strategy;
 
 pub const DEFAULT_RETENTION: usize = 7;

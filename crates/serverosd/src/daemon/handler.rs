@@ -292,9 +292,10 @@ fn kept_note(app: &App, keep: Option<usize>) -> String {
 }
 
 /// Put a snapshot back, stopping and starting the service the way its
-/// manager does where the strategy needs it. With no `keep` (a rollback, or
-/// a panel that predates it) its pre-restore snapshot prunes only backups
-/// beyond the most a panel can ask for.
+/// manager does where the strategy needs it. `keep` is from
+/// [`super::backup_ops::keep_for`]: with none, its pre-restore snapshot
+/// prunes to the default. That snapshot counts toward the backups kept only
+/// once the caller counts it.
 async fn restore_one(
     app: &App,
     ctx: &JobContext,
@@ -302,13 +303,13 @@ async fn restore_one(
     strategy: &daemon_backup::Strategy,
     snapshot: &str,
     keep: Option<usize>,
-) -> Result<(String, daemon_backup::Manifest), Failure> {
+) -> Result<(daemon_backup::PreRestore, daemon_backup::Manifest), Failure> {
     let mut cancel = ctx.cancel.clone();
     let snapshotter = app.snapshotter.keeping(keep);
     match &managed.run_by {
         RunBy::Systemd { .. } => {
             snapshotter
-                .restore(
+                .restore_uncounted(
                     managed,
                     strategy,
                     snapshot,
@@ -320,7 +321,7 @@ async fn restore_one(
         }
         _ => {
             snapshotter
-                .restore(
+                .restore_uncounted(
                     managed,
                     strategy,
                     snapshot,
@@ -1144,34 +1145,61 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
 
             // Then the data, from before the deploy that's been undone. Each
             // restore snapshots what's there first, so it can be undone too.
+            // The panel records those snapshots only if the whole rollback
+            // works, so until then they don't count toward the backups kept,
+            // like a failed restore's.
             let mut restored = Vec::new();
-            for wanted in &restore {
-                let managed = managed(&app, &wanted.service).await?;
-                let strategy = super::backup_ops::strategy_for(&managed).await?;
-                let grant = authorize(Operation::Data(DataOp::Restore {
-                    service: managed.name.clone(),
-                    snapshot: wanted.snapshot.clone(),
-                }))?;
-                let result =
-                    restore_one(&app, &ctx, &managed, &strategy, &wanted.snapshot, None).await;
-                grant.finish(
-                    &result.as_ref().map(|_| ()),
-                    result
-                        .as_ref()
-                        .ok()
-                        .map(|(safety, _)| format!("pre-restore snapshot {safety}"))
-                        .as_deref(),
-                );
-                let (safety, manifest) = result.map_err(|f| {
-                    f.with_next_step(
-                        "The code is rolled back, but its data isn't. Restore the snapshot from the backups history.",
-                    )
-                })?;
-                restored.push(json!({
-                    "service": managed.key,
-                    "restored": manifest.id,
-                    "pre_restore_snapshot": safety,
-                }));
+            let mut uncounted = Vec::new();
+            let all = async {
+                for wanted in &restore {
+                    let managed = managed(&app, &wanted.service).await?;
+                    let strategy = super::backup_ops::strategy_for(&managed).await?;
+                    let grant = authorize(Operation::Data(DataOp::Restore {
+                        service: managed.name.clone(),
+                        snapshot: wanted.snapshot.clone(),
+                    }))?;
+                    // A rollback sends no number, so it keeps the one the
+                    // panel last sent for the service.
+                    let keep = super::backup_ops::keep_for(&app.state, &managed.name, None);
+                    let result =
+                        restore_one(&app, &ctx, &managed, &strategy, &wanted.snapshot, keep)
+                            .await;
+                    grant.finish(
+                        &result.as_ref().map(|_| ()),
+                        result
+                            .as_ref()
+                            .ok()
+                            .map(|(safety, _)| format!("pre-restore snapshot {}", safety.id()))
+                            .as_deref(),
+                    );
+                    let (safety, manifest) = result.map_err(|f| {
+                        f.with_next_step(
+                            "The code is rolled back, but its data isn't. Restore the snapshot from the backups history.",
+                        )
+                    })?;
+                    restored.push(json!({
+                        "service": managed.key,
+                        "restored": manifest.id,
+                        "pre_restore_snapshot": safety.id(),
+                    }));
+                    uncounted.push((managed.name, safety));
+                }
+                Ok::<(), Failure>(())
+            }
+            .await;
+            if let Err(failure) = all {
+                for (name, safety) in &uncounted {
+                    ctx.progress
+                        .line(format!(
+                            "the data {name} had before its restore is in pre-restore snapshot {}; as the rollback failed, it's kept but not counted toward the backups kept",
+                            safety.id()
+                        ))
+                        .await;
+                }
+                return Err(failure);
+            }
+            for (_, safety) in uncounted {
+                safety.count(&ctx.progress).await;
             }
             if let Value::Object(fields) = &mut value {
                 fields.insert("restored".into(), Value::Array(restored));
@@ -1365,24 +1393,17 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
             let grant = authorize(Operation::Data(DataOp::Snapshot {
                 service: managed.name.clone(),
             }))?;
-            let estimate = app
-                .snapshotter
-                .list(&managed.name)
-                .last()
-                .map(|m| m.total_bytes)
-                .unwrap_or(256 * 1024 * 1024);
             let mut cancel = ctx.cancel.clone();
-            let result = app
-                .snapshotter
-                .take(
-                    &managed,
-                    &strategy,
-                    &reason,
-                    estimate,
-                    &mut cancel,
-                    &ctx.progress,
-                )
-                .await;
+            let result = super::backup_ops::take_local(
+                &app.snapshotter,
+                &app.state,
+                &managed,
+                &strategy,
+                &reason,
+                &mut cancel,
+                &ctx.progress,
+            )
+            .await;
             grant.finish(
                 &result.as_ref().map(|_| ()),
                 result
@@ -1402,6 +1423,7 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
             keep,
         } => {
             let managed = managed(&app, &service).await?;
+            let keep = super::backup_ops::keep_for(&app.state, &managed.name, keep);
             let grant = authorize(Operation::Data(DataOp::Snapshot {
                 service: managed.name.clone(),
             }))?;
@@ -1449,6 +1471,7 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
             keep,
         } => {
             let managed = managed(&app, &service).await?;
+            let keep = super::backup_ops::keep_for(&app.state, &managed.name, keep);
             // Containers' data is in what they mount, which only inspecting
             // them now tells; the same way the backup found it.
             let strategy = super::backup_ops::strategy_for(&managed).await?;
@@ -1456,7 +1479,10 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
                 service: managed.name.clone(),
                 snapshot: snapshot.clone(),
             }))?;
-            let result = restore_one(&app, &ctx, &managed, &strategy, &snapshot, keep).await;
+            let result = match restore_one(&app, &ctx, &managed, &strategy, &snapshot, keep).await {
+                Ok((safety, restored)) => Ok((safety.count(&ctx.progress).await, restored)),
+                Err(failure) => Err(failure),
+            };
             grant.finish(
                 &result.as_ref().map(|_| ()),
                 result
