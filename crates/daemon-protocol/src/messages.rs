@@ -898,6 +898,11 @@ pub enum Job {
         /// and 0 stops them all.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         elsewhere: bool,
+        /// The operator confirmed the app's read-write volumes are on
+        /// storage every copy shares, so an app that writes to them may be
+        /// scaled. Kept for the app's later scales and rollbacks.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        shared_storage: bool,
     },
     /// Sends the app's site here to its copies on other machines too, as
     /// `address:port` on a project network, keeping everything else about
@@ -1511,6 +1516,10 @@ pub struct DeploySpec {
     /// copies it runs as many as fit rather than fail.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rollback: bool,
+    /// As on `Job::Scale`: the app's read-write volumes are on storage
+    /// every copy shares, so it may run as `replicas` copies all the same.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared_storage: bool,
 }
 
 /// How an app's image is made.
@@ -2188,6 +2197,41 @@ mod tests {
             serde_json::to_value(&job).unwrap()["volumes"],
             raw["volumes"]
         );
+    }
+
+    #[test]
+    fn scales_and_deploys_can_confirm_shared_storage_and_are_written_as_before_without_it() {
+        let plain = serde_json::json!({"type": "scale", "service": "web", "replicas": 3});
+        let job: Job = serde_json::from_value(plain.clone()).unwrap();
+        assert!(matches!(
+            job,
+            Job::Scale {
+                shared_storage: false,
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_value(&job).unwrap(), plain);
+        let raw = serde_json::json!({"type": "scale", "service": "web", "replicas": 3, "shared_storage": true});
+        let job: Job = serde_json::from_value(raw.clone()).unwrap();
+        assert!(matches!(
+            job,
+            Job::Scale {
+                shared_storage: true,
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_value(&job).unwrap(), raw);
+
+        let plain =
+            serde_json::json!({"type": "deploy", "service": "web", "commit": "abc", "replicas": 2});
+        let job: Job = serde_json::from_value(plain).unwrap();
+        let wire = serde_json::to_value(&job).unwrap();
+        assert!(wire.get("shared_storage").is_none(), "{wire}");
+        let raw = serde_json::json!({"type": "deploy", "service": "web", "commit": "abc", "replicas": 2, "shared_storage": true});
+        let Job::Deploy(spec) = serde_json::from_value::<Job>(raw).unwrap() else {
+            panic!("not a deploy");
+        };
+        assert!(spec.shared_storage);
     }
 
     #[test]

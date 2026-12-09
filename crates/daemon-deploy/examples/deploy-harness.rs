@@ -113,12 +113,18 @@ impl Handler for DeployHandler {
                     replicas,
                     drain_secs,
                     elsewhere,
-                } => {
-                    deployer
-                        .scale(&ctx, &service, replicas, drain_secs, elsewhere)
-                        .await
-                        .map(|r| value(serde_json::to_value(r)))
-                }
+                    shared_storage,
+                } => deployer
+                    .scale(
+                        &ctx,
+                        &service,
+                        replicas,
+                        drain_secs,
+                        elsewhere,
+                        shared_storage,
+                    )
+                    .await
+                    .map(|r| value(serde_json::to_value(r))),
                 Job::Rollback { service, release, .. } => {
                     let domains: Vec<String> = deployer
                         .state

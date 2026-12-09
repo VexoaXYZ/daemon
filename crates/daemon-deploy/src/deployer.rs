@@ -453,6 +453,9 @@ impl Deployer {
         let commit = spec.commit.clone();
 
         let _lock = lock_app(&service, until, &mut cancel, progress).await?;
+        if spec.shared_storage {
+            self.confirm_shared_storage(&service);
+        }
 
         let ledger = ReleaseLedger::new(&self.state);
         let previous = ledger.current(&service);
@@ -1278,7 +1281,7 @@ impl Deployer {
                 Some("it has no health check")
             } else if !proxied {
                 Some("no reverse proxy serves its domains")
-            } else if volumes.iter().any(|(_, path)| !container::read_only(path)) {
+            } else if !scaling::copies_may_share(&volumes, self.shared_storage(service)) {
                 Some("it keeps data in volumes, which copies would share")
             } else {
                 None

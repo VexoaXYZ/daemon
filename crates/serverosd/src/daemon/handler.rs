@@ -1262,13 +1262,21 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
             replicas,
             drain_secs,
             elsewhere,
+            shared_storage,
         } => {
             let grant = authorize(Operation::Deploy(DeployOp::Scale {
                 service: service.clone(),
             }))?;
             let result = app
                 .deployer
-                .scale(&ctx, &service, replicas, drain_secs, elsewhere)
+                .scale(
+                    &ctx,
+                    &service,
+                    replicas,
+                    drain_secs,
+                    elsewhere,
+                    shared_storage,
+                )
                 .await;
             grant.finish(
                 &result.as_ref().map(|_| ()),

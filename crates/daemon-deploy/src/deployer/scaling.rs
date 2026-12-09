@@ -440,6 +440,31 @@ pub async fn inspect_running(container: &str) -> Result<Running, Failure> {
     parse_running(&json, &image_env).ok_or_else(|| fail("unexpected docker output".into()))
 }
 
+/// Refuses copies of an app that writes to volumes or bind mounts, which
+/// they would share, unless the operator confirmed they're on storage every
+/// copy shares. Read-only ones never stop it.
+fn refuse_writes(service: &str, running: &Running, shared_storage: bool) -> Result<(), Failure> {
+    if running.mounts.is_empty() || shared_storage {
+        return Ok(());
+    }
+    Err(Failure::new(
+        "scale",
+        format!(
+            "{service} keeps data on the machine ({}), and copies of it would share it",
+            running.mounts.join(", ")
+        ),
+    )
+    .with_next_step(
+        "Keep the app's data in a database or object storage instead, or confirm it's on storage every copy shares, then scale it.",
+    ))
+}
+
+/// Whether a deploy may run copies of a release mounting `volumes`: all
+/// read-only, or the rest confirmed to be on storage every copy shares.
+pub(super) fn copies_may_share(volumes: &[(String, String)], shared_storage: bool) -> bool {
+    shared_storage || volumes.iter().all(|(_, path)| container::read_only(path))
+}
+
 /// The app's containers that are copies of one of its releases (by name:
 /// a release's container with `-c2` and on) but aren't copies the ledger
 /// knows of: left by a daemon stopped mid-scale. A release's own container
@@ -774,26 +799,47 @@ impl Deployer {
         stopped
     }
 
+    /// The key in state.db that's set once the operator confirmed the
+    /// app's read-write volumes are on storage every copy shares.
+    fn shared_storage_key(service: &str) -> String {
+        format!("deploy.{}.shared_storage", crate::git::sanitise(service))
+    }
+
+    /// Whether the operator confirmed, with a scale or deploy, that the
+    /// app's read-write volumes are on storage every copy shares. It holds
+    /// for the app's later scales and rollbacks.
+    pub(super) fn shared_storage(&self, service: &str) -> bool {
+        self.state
+            .kv_get(&Self::shared_storage_key(service))
+            .ok()
+            .flatten()
+            .is_some_and(|v| v == "1")
+    }
+
+    pub(super) fn confirm_shared_storage(&self, service: &str) {
+        let _ = self.state.kv_set(&Self::shared_storage_key(service), "1");
+    }
+
     /// A copy plan for `release`, from its running container: refused for
     /// an app that writes data to volumes or bind mounts, since copies would
-    /// share it. Read-only ones are mounted in each copy.
+    /// share it, unless the operator confirmed they're on shared storage.
+    /// Every volume is mounted in each copy as it is in the release.
     async fn plan_from_running(
         &self,
         service: &str,
         release: &Release,
+        progress: &Progress,
     ) -> Result<(Running, container::EnvPlan, Option<std::path::PathBuf>), Failure> {
         let running = inspect_running(&release.container).await?;
+        let shared_storage = self.shared_storage(service);
+        refuse_writes(service, &running, shared_storage)?;
         if !running.mounts.is_empty() {
-            return Err(Failure::new(
-                "scale",
-                format!(
-                    "{service} keeps data on the machine ({}), and copies of it would share it",
+            progress
+                .line(format!(
+                    "{service} writes to {}, which you confirmed is on storage every copy shares",
                     running.mounts.join(", ")
-                ),
-            )
-            .with_next_step(
-                "Keep the app's data in a database or object storage instead, then scale it.",
-            ));
+                ))
+                .await;
         }
         let env = container::plan_env(&running.env)?;
         let env_file =
@@ -820,7 +866,7 @@ impl Deployer {
         if wanted == 0 {
             return Ok((Vec::new(), None));
         }
-        let (running, env, env_file) = self.plan_from_running(service, release).await?;
+        let (running, env, env_file) = self.plan_from_running(service, release, progress).await?;
         let limits = (!running.limits.is_empty()).then_some(&running.limits);
         let admission = admit(service, &release.container, limits).await?;
         let (count, note) = match admission.room {
@@ -954,7 +1000,9 @@ impl Deployer {
 
     /// Runs the app's live release as `replicas` copies. `elsewhere`: they
     /// are served by another machine's proxy, so nothing is published
-    /// here, and 0 stops them all.
+    /// here, and 0 stops them all. `shared_storage`: the operator confirmed
+    /// the app's read-write volumes are on storage every copy shares, which
+    /// is kept for its later scales and rollbacks.
     pub async fn scale(
         &self,
         ctx: &JobContext,
@@ -962,6 +1010,7 @@ impl Deployer {
         replicas: u32,
         drain: Option<u32>,
         elsewhere: bool,
+        shared_storage: bool,
     ) -> Result<ScaleResult, Failure> {
         let progress = &ctx.progress;
         let mut cancel = ctx.cancel.clone();
@@ -993,6 +1042,9 @@ impl Deployer {
             )
             .with_next_step("Scale it again once that's finished."));
         };
+        if shared_storage {
+            self.confirm_shared_storage(service);
+        }
 
         let ledger = ReleaseLedger::new(&self.state);
         let mut release = ledger.current(service).ok_or_else(|| {
@@ -1178,7 +1230,8 @@ impl Deployer {
                     "scaling {service} up from {have} to {replicas} copies of release {short}"
                 ))
                 .await;
-            let (running, env, env_file) = self.plan_from_running(service, &release).await?;
+            let (running, env, env_file) =
+                self.plan_from_running(service, &release, progress).await?;
             let limits = (!running.limits.is_empty()).then_some(&running.limits);
             let mut count = replicas - have;
             let admission = admit(service, &release.container, limits).await?;
@@ -2679,6 +2732,63 @@ mod tests {
                 ("/srv/uploads".to_string(), "/uploads".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn copies_of_an_app_that_writes_to_volumes_need_shared_storage() {
+        let mixed = r#"[{
+            "Config": {"Image": "x", "Env": null},
+            "Mounts": [
+                {"Type": "volume", "Name": "serveros-shop-assets", "Destination": "/assets", "RW": false},
+                {"Type": "volume", "Name": "serveros-shop-data", "Destination": "/data", "RW": true}
+            ],
+            "HostConfig": {},
+            "NetworkSettings": {"Networks": {"bridge": {}}}
+        }]"#;
+        let running = parse_running(mixed, "null").unwrap();
+        let refused = refuse_writes("shop", &running, false).unwrap_err();
+        assert!(
+            refused.message.contains("volume serveros-shop-data:/data"),
+            "{}",
+            refused.message
+        );
+        assert!(refuse_writes("shop", &running, true).is_ok());
+
+        let read_only = Running {
+            mounts: Vec::new(),
+            ..running
+        };
+        assert!(refuse_writes("shop", &read_only, false).is_ok());
+
+        let rw = [("serveros-shop-data".to_string(), "/data".to_string())];
+        let ro = [("serveros-shop-assets".to_string(), "/assets:ro".to_string())];
+        assert!(copies_may_share(&[], false));
+        assert!(copies_may_share(&ro, false));
+        assert!(!copies_may_share(&rw, false));
+        assert!(!copies_may_share(&[ro[0].clone(), rw[0].clone()], false));
+        assert!(copies_may_share(&rw, true));
+    }
+
+    #[test]
+    fn shared_storage_once_confirmed_is_kept_for_the_app_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let deployer = Deployer {
+            paths: daemon_core::Paths::under(dir.path()),
+            state: std::sync::Arc::new(daemon_state::State::in_memory().unwrap()),
+            proxy: std::sync::RwLock::new(crate::proxy::Proxy::default()),
+            build_limits: container::BuildLimits {
+                cpu_percent: 100,
+                memory_mb: 512,
+            },
+        };
+        assert!(!deployer.shared_storage("shop"));
+        deployer.confirm_shared_storage("shop");
+        assert!(deployer.shared_storage("shop"));
+        assert!(!deployer.shared_storage("blog"));
+        // It never reads as one of the app's releases.
+        let ledger = ReleaseLedger::new(&deployer.state);
+        assert!(ledger.live_releases().is_empty());
+        assert!(ledger.try_load("shop").unwrap().releases.is_empty());
     }
 
     #[test]
