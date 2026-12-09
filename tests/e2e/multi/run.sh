@@ -12,7 +12,8 @@
 # Jobs are sent in the order the panel sends them (AppNodes): start copies
 # on a machine, offer their ports on the network, add them to a's proxy;
 # take them out of a's proxy before scaling down; start a new version
-# beside the old, offer it, swap, retire the old.
+# beside the old, offer it, swap, retire the old. c also serves the domain
+# itself for a while, as an edge proxy.
 #
 #   make e2e-multi
 #
@@ -428,6 +429,50 @@ sleep 3
 stop_load restart-b
 check "no request failed while b's daemon restarted" no_failed_requests restart-b
 check "b's copies answered requests" answered_from restart-b b
+
+scenario 6d "c serves the domain itself, as an edge proxy"
+# As AppLoadBalancing and EdgeProxyDriver send it: an edge's site for the
+# app, sending to copies on other machines and, on a machine with copies of
+# its own, to those over 127.0.0.1. "tunnel" keeps it on plain HTTP here.
+edge() { # domain-or-empty upstream...
+    local d=$1; shift
+    jq -cn --arg d "$d" --args \
+        '{type:"upstreams",service:"web",edge:true,domains:(if $d == "" then [] else [$d] end),remote:$ARGS.positional,tls_mode:"tunnel",health:{path:"/up"}}' "$@"
+}
+via_c() { msh c "for i in \$(seq 24); do curl -fsS --max-time 5 -H 'Host: $DOMAIN' http://127.0.0.1/; echo; done"; }
+answers_from() { # output machine
+    local h
+    for h in $(hosts_on "$2"); do printf '%s\n' "$1" | grep -qF "$h" && return 0; done
+    echo "no answer from $2's copies: $(hosts_on "$2" | tr '\n' ' ')"; printf '%s\n' "$1" | sort | uniq -c
+    return 1
+}
+not_from() { # output machine
+    if answers_from "$1" "$2" >/dev/null; then echo "$2's copies answered"; return 1; fi
+}
+answer=$(job a "$(edge $DOMAIN $(addresses b $B_PORTS))")
+check "a won't be an edge over its own site" state_is failed "$answer"
+check "saying so" json_has "$answer" .error.message "site of its own"
+check "a's own site is as it was" site_lacks " edge"
+answer=$(job c "$(edge $DOMAIN 127.0.0.1:22)")
+check "c won't send to a port that isn't one of web's copies" state_is failed "$answer"
+check "saying so" json_has "$answer" .error.message "isn't one of web's copies"
+answer=$(job c "$(edge $DOMAIN $(addresses b $B_PORTS))")
+check "c becomes an edge for b's copies" succeeded "$answer"
+check "its site says it's an edge with no copy of its own" m c grep -F "port=0 remote=${ADDR[b]}:" /etc/caddy/serveros.d/web.caddy
+out=$(via_c)
+check "c's proxy answers the domain from b's copies" answers_from "$out" b
+check "and not from c's own" not_from "$out" c
+C_PORT=${C_PORTS%% *}
+answer=$(job c "$(edge $DOMAIN 127.0.0.1:$C_PORT $(addresses b $B_PORTS))")
+check "c sends to its own copy too" succeeded "$answer"
+out=$(via_c)
+check "c's proxy answers from b's copies" answers_from "$out" b
+check "and c's own" answers_from "$out" c
+answer=$(job c "$(edge "")")
+check "the edge site is taken away" field_is "$answer" .result.removed true
+check "c has no site for web" sh -c "! docker exec $PREFIX-c test -e /etc/caddy/serveros.d/web.caddy"
+check "c's copy keeps running for a's proxy" running_is c 1
+check "a still serves the domain" sh -c "docker exec $PREFIX-a curl -fsS -H 'Host: $DOMAIN' http://127.0.0.1/ >/dev/null"
 
 scenario 7 "machine c goes away under load"
 start_load lost-c
