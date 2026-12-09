@@ -218,14 +218,53 @@ pub struct Site {
     pub copies: Vec<u16>,
     /// Copies on other machines, as `address:port` on a private network
     /// between them. Kept by every rewrite of the site; changed only by
-    /// `set_remote`.
+    /// `set_remote` and `set_edge`.
     pub remote: Vec<String>,
+    /// Set for an edge site (`set_edge`): one this machine serves for an
+    /// app that runs on other machines, or whose copies here were started
+    /// for another machine's proxy. Its `port` is `NO_PORT` when none of
+    /// the app's copies run here. None for an app's own site.
+    pub edge: Option<EdgeSite>,
+}
+
+/// What an edge site is beyond an app's own site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EdgeSite {
+    /// Its certificate is the one the panel sent (a Cloudflare Origin CA
+    /// certificate, say), kept beside its switches, instead of one the
+    /// proxy gets from Let's Encrypt.
+    pub origin_cert: bool,
+}
+
+/// An edge site's `port` when none of the app's copies run on this
+/// machine: every request goes to `remote`. Port 0 is never one a copy
+/// listens on.
+pub const NO_PORT: u16 = 0;
+
+/// What `Proxy::set_edge` writes.
+#[derive(Debug, Clone, Copy)]
+pub struct EdgeRequest<'a> {
+    pub domains: &'a [String],
+    /// The app's copies on this machine.
+    pub ports: &'a [u16],
+    /// Its copies on other machines, as `address:port` on a project
+    /// network.
+    pub remote: &'a [String],
+    /// False serves it over plain HTTP: a tunnel in front does HTTPS.
+    pub https: bool,
+    /// The certificate and key to serve HTTPS with, as PEM, instead of
+    /// one the proxy gets.
+    pub origin: Option<(&'a str, &'a str)>,
+    /// Its switches, replacing what it had; None keeps them.
+    pub options: Option<&'a SiteOptions>,
 }
 
 impl Site {
-    /// Every port the site sends requests to, `port` first.
+    /// Every port on this machine the site sends requests to, `port`
+    /// first. None for an edge site whose copies all run elsewhere.
     pub fn ports(&self) -> Vec<u16> {
         std::iter::once(self.port)
+            .filter(|&p| p != NO_PORT)
             .chain(self.copies.iter().copied())
             .collect()
     }
@@ -253,6 +292,10 @@ struct Switches {
     copies: Vec<u16>,
     remote: Vec<String>,
     upstream: String,
+    /// The site is an edge site; with `origin_cert`, the folder holding the
+    /// certificate the panel sent (fullchain.pem and privkey.pem).
+    edge: Option<EdgeSite>,
+    origin_dir: Option<PathBuf>,
 }
 
 impl Switches {
@@ -276,7 +319,15 @@ impl Switches {
             copies: Vec::new(),
             remote: Vec::new(),
             upstream: String::new(),
+            edge: None,
+            origin_dir: None,
         }
+    }
+
+    fn with_edge(mut self, edge: Option<EdgeSite>, origin_dir: PathBuf) -> Self {
+        self.origin_dir = edge.filter(|e| e.origin_cert).map(|_| origin_dir);
+        self.edge = edge;
+        self
     }
 
     fn with_copies(mut self, stem: &str, copies: &[u16], remote: &[String]) -> Self {
@@ -293,6 +344,7 @@ impl Switches {
             vec![format!("127.0.0.1:{MAINTENANCE_PORT}")]
         } else {
             std::iter::once(upstream_port)
+                .filter(|&p| p != NO_PORT)
                 .chain(self.copies.iter().copied())
                 .map(|p| format!("127.0.0.1:{p}"))
                 .chain(self.remote.iter().cloned())
@@ -303,6 +355,16 @@ impl Switches {
     /// Whether requests are shared between more than one copy.
     fn shared(&self) -> bool {
         !self.options.maintenance && (!self.copies.is_empty() || !self.remote.is_empty())
+    }
+
+    /// The Origin CA certificate and key a site serves HTTPS with, when
+    /// the panel sent one, as paths the proxy reads.
+    fn origin_cert(&self) -> Option<(String, String)> {
+        let dir = self.origin_dir.as_ref()?;
+        Some((
+            dir.join("fullchain.pem").display().to_string(),
+            dir.join("privkey.pem").display().to_string(),
+        ))
     }
 
     fn with_access_log(mut self, access_log: Option<PathBuf>) -> Self {
@@ -361,11 +423,22 @@ fn regex_literal(text: &str) -> String {
 
 fn meta_line(domains: &[String], upstream_port: u16, switches: &Switches) -> String {
     format!(
-        "{SITE_META} port={upstream_port}{}{} domains={}\n",
+        "{SITE_META} port={upstream_port}{}{}{} domains={}\n",
         copies_part(&switches.copies),
         remote_part(&switches.remote),
+        edge_part(switches.edge),
         domains.join(",")
     )
+}
+
+/// ` edge` for an edge site, ` edge=origin` for one with the panel's
+/// certificate, nothing for an app's own site.
+fn edge_part(edge: Option<EdgeSite>) -> &'static str {
+    match edge {
+        Some(EdgeSite { origin_cert: true }) => " edge=origin",
+        Some(EdgeSite { origin_cert: false }) => " edge",
+        None => "",
+    }
 }
 
 /// The site a publish writes: what it's given, with HTTPS as it was when
@@ -381,7 +454,13 @@ fn next_site(
     let Some((&port, copies)) = ports.split_first() else {
         return Err(Failure::new("proxy", "no port to send the site to"));
     };
+    if port == NO_PORT {
+        return Err(Failure::new("proxy", "no port to send the site to"));
+    }
     let https = https.unwrap_or_else(|| existing.as_ref().is_none_or(|site| site.https));
+    // An app's own site written over an edge site (the app now runs
+    // here) starts without the edge's upstreams.
+    let existing = existing.filter(|site| site.edge.is_none());
     let remote = match remote {
         Some(remote) => remote.to_vec(),
         None => existing.map(|site| site.remote).unwrap_or_default(),
@@ -392,6 +471,7 @@ fn next_site(
         https,
         copies: copies.to_vec(),
         remote,
+        edge: None,
     })
 }
 
@@ -479,8 +559,13 @@ fn parse_meta(text: &str) -> Option<Site> {
     let mut https = true;
     let mut copies = Vec::new();
     let mut remote = Vec::new();
+    let mut edge = None;
     for part in rest.split_whitespace() {
-        if let Some(p) = part.strip_prefix("port=") {
+        if part == "edge" {
+            edge = Some(EdgeSite { origin_cert: false });
+        } else if part == "edge=origin" {
+            edge = Some(EdgeSite { origin_cert: true });
+        } else if let Some(p) = part.strip_prefix("port=") {
             port = p.parse().ok();
         } else if let Some(list) = part.strip_prefix("remote=") {
             remote = list
@@ -500,12 +585,19 @@ fn parse_meta(text: &str) -> Option<Site> {
                 .collect();
         }
     }
+    let port = port?;
+    // Only an edge site may have no copy here, and then it has some
+    // elsewhere.
+    if port == NO_PORT && (edge.is_none() || remote.is_empty()) {
+        return None;
+    }
     (!domains.is_empty()).then_some(Site {
         domains,
-        port: port?,
+        port,
         https,
         copies,
         remote,
+        edge,
     })
 }
 
@@ -533,6 +625,7 @@ fn parse_nginx_legacy(text: &str) -> Option<Site> {
         https: true,
         copies: Vec::new(),
         remote: Vec::new(),
+        edge: None,
     })
 }
 
@@ -548,6 +641,7 @@ fn read_site(backend: ProxyBackend, text: &str) -> Option<Site> {
             https: true,
             copies: Vec::new(),
             remote: Vec::new(),
+            edge: None,
         }),
         ProxyBackend::Nginx => parse_nginx_legacy(text),
         _ => None,
@@ -674,6 +768,22 @@ fn render_caddy(
             caddy_body(switches, upstream_port, true)
         ));
         out.push_str(&caddy_alias(switches, "http://", "https"));
+        return Ok(out);
+    }
+
+    // The panel's certificate covers every name, wildcards too: one block,
+    // and Caddy gets none of its own.
+    if let Some((cert, key)) = switches.origin_cert() {
+        out.push_str(&format!(
+            "{} {{\n\ttls {cert} {key}\n{}}}\n",
+            domains.join(", "),
+            caddy_body(switches, upstream_port, false)
+        ));
+        if let Some((alias, canonical)) = switches.www() {
+            out.push_str(&format!(
+                "\n{alias} {{\n\ttls {cert} {key}\n\tredir https://{canonical}{{uri}} permanent\n}}\n"
+            ));
+        }
         return Ok(out);
     }
 
@@ -1188,6 +1298,14 @@ fn render_traefik_with(
             rule = traefik_rule(&switches.with_alias(&all)),
             chain = traefik_middleware_line(&chain),
         ));
+    } else if let Some((cert, key)) = switches.origin_cert() {
+        // The panel's certificate covers every name, wildcards too: Traefik
+        // gets none of its own.
+        out.push_str(&format!(
+            "[http.routers.{id}]\n  rule = '{rule}'\n  entryPoints = [\"websecure\"]\n{chain}  service = \"{id}\"\n  [http.routers.{id}.tls]\n\n[http.routers.{id}-http]\n  rule = '{rule}'\n  entryPoints = [\"web\"]\n  middlewares = [\"{id}-https\"]\n  service = \"{id}\"\n\n[http.middlewares.{id}-https.redirectScheme]\n  scheme = \"https\"\n  permanent = true\n\n[[tls.certificates]]\n  certFile = \"{cert}\"\n  keyFile = \"{key}\"\n",
+            rule = traefik_rule(&switches.with_alias(&all)),
+            chain = traefik_middleware_line(&middlewares),
+        ));
     } else {
         let (wildcards, plain) = split_wildcards(domains);
         if !plain.is_empty() {
@@ -1251,9 +1369,10 @@ fn render_http_only_with(
 
     let mut out = format!("{MANAGED_HEADER} Edits here are overwritten on the next deploy.\n");
     out.push_str(&format!(
-        "{SITE_META} port={upstream_port}{}{} domains={} https=off\n",
+        "{SITE_META} port={upstream_port}{}{}{} domains={} https=off\n",
         copies_part(&switches.copies),
         remote_part(&switches.remote),
+        edge_part(switches.edge),
         domains.join(",")
     ));
     out.push_str("# Plain HTTP by choice: HTTPS is off for this site.\n");
@@ -1721,13 +1840,22 @@ impl Proxy {
     /// The site file for one app, as this proxy writes it now, with the
     /// app's switches.
     fn render_site(&self, stem: &str, site: &Site, plain_http: bool) -> Result<String, Failure> {
-        let switches =
-            self.switches(stem, &site.domains)
-                .with_copies(stem, &site.copies, &site.remote);
+        let switches = self
+            .switches(stem, &site.domains)
+            .with_copies(stem, &site.copies, &site.remote)
+            .with_edge(site.edge, self.origin_dir(stem));
         if !site.https && !plain_http {
             return render_http_only_with(self.backend, stem, &site.domains, site.port, &switches);
         }
-        let tls = (!plain_http && self.has_cert(stem)).then(|| self.cert_dir(stem));
+        // nginx and Apache read a certificate from a folder, whoever made
+        // it: certbot's, or the one the panel sent for an edge site.
+        let tls = if plain_http {
+            None
+        } else if switches.origin_dir.is_some() {
+            switches.origin_dir.clone()
+        } else {
+            self.has_cert(stem).then(|| self.cert_dir(stem))
+        };
         match self.backend {
             ProxyBackend::Caddy => render_caddy(&site.domains, site.port, plain_http, &switches),
             ProxyBackend::Nginx => render_nginx_with(
@@ -2106,6 +2234,12 @@ impl Proxy {
             )
             .with_next_step("Deploy the app on this machine with a domain first."));
         };
+        if site.edge.is_some() {
+            return Err(Failure::new(
+                "upstreams",
+                format!("{service}'s site here is an edge site: its copies are set with the edge's own list"),
+            ));
+        }
         self.publish_with(
             service,
             &site.domains,
@@ -2132,19 +2266,40 @@ impl Proxy {
         if self.backend == ProxyBackend::None {
             return Err(Self::none_configured());
         }
-        let plain_http = self.plain_http();
-        let stem = crate::git::sanitise(service);
         let existing = std::fs::read_to_string(self.site_file(service))
             .ok()
             .and_then(|text| read_site(self.backend, &text));
         let site = next_site(existing, domains, ports, https, remote)?;
+        self.write_site(service, &site, cancel, progress).await
+    }
+
+    /// Writes one site as it is and reloads the proxy, putting the file
+    /// back if the proxy won't take it. nginx and Apache sites then get
+    /// their certificate.
+    async fn write_site(
+        &self,
+        service: &str,
+        site: &Site,
+        cancel: &mut watch::Receiver<bool>,
+        progress: &Progress,
+    ) -> Result<PathBuf, Failure> {
+        if self.backend == ProxyBackend::None {
+            return Err(Self::none_configured());
+        }
+        let plain_http = self.plain_http();
+        let stem = crate::git::sanitise(service);
+        let domains = &site.domains;
         let https = site.https;
+        let origin_cert = site.edge.is_some_and(|e| e.origin_cert);
+        if origin_cert {
+            self.own_origin_cert(&stem)?;
+        }
         // Apache shares requests between copies, here or on other machines,
         // with modules a site that has none never needs.
         if !site.copies.is_empty() || !site.remote.is_empty() {
             self.ensure_balancer(cancel, progress).await?;
         }
-        let rendered = self.render_site(&stem, &site, plain_http)?;
+        let rendered = self.render_site(&stem, site, plain_http)?;
         self.write_auth_file(&stem, &site_options::load(&self.sites_dir, &stem))?;
         if self.traffic_on() {
             self.prepare_traffic_logs(&self.traffic_files(std::slice::from_ref(&stem)))?;
@@ -2158,6 +2313,7 @@ impl Proxy {
         if self.backend == ProxyBackend::Caddy
             && !plain_http
             && https
+            && !origin_cert
             && domains.iter().any(|d| is_wildcard(d))
         {
             let existing = std::fs::read_to_string(&self.main_config).unwrap_or_default();
@@ -2184,6 +2340,7 @@ impl Proxy {
         if self.backend != ProxyBackend::Caddy
             && !plain_http
             && https
+            && !origin_cert
             && domains.iter().any(|d| is_wildcard(d))
         {
             progress
@@ -2229,8 +2386,8 @@ impl Proxy {
                 ))
                 .await;
         }
-        if self.uses_certbot() && !plain_http && https {
-            self.certify(&stem, &site, &path, cancel, progress).await;
+        if self.uses_certbot() && !plain_http && https && !origin_cert {
+            self.certify(&stem, site, &path, cancel, progress).await;
         }
 
         Ok(path)
@@ -2416,7 +2573,8 @@ impl Proxy {
         let mut done = 0;
         for (stem, site) in self.our_sites() {
             let plain = self.cert_names(&stem, &site);
-            if !site.https || plain.is_empty() || self.has_cert(&stem) {
+            let origin_cert = site.edge.is_some_and(|e| e.origin_cert);
+            if !site.https || origin_cert || plain.is_empty() || self.has_cert(&stem) {
                 continue;
             }
             let args = self.certbot_args(&stem, &plain);
@@ -2614,8 +2772,13 @@ impl Proxy {
                 )
                 .map_err(|e| Failure::new("proxy", format!("could not mark {} as behind a tunnel: {e}", next.include_dir.display())))?;
             }
+            // Each site as it is: its copies elsewhere and, for an edge
+            // site, what makes it one.
             for (stem, site) in &sites {
-                next.publish(stem, &site.domains, &site.ports(), Some(site.https), cancel, progress).await?;
+                if site.edge.is_some_and(|e| e.origin_cert) {
+                    copy_origin_cert(&self.origin_dir(stem), &next.origin_dir(stem))?;
+                }
+                next.write_site(stem, site, cancel, progress).await?;
             }
             if sites.is_empty() {
                 next.validate(cancel, progress).await?;
@@ -2716,6 +2879,212 @@ impl Proxy {
         )))
     }
 
+    /// The folder an edge site's certificate from the panel is kept in, in
+    /// the proxy's own folder: the proxy reads it as its own user.
+    fn origin_dir(&self, stem: &str) -> PathBuf {
+        self.include_dir.join(format!("{stem}.origin"))
+    }
+
+    /// Writes an edge site's certificate and key where the proxy reads
+    /// them. Only root and the proxy's group can open the key.
+    fn write_origin_cert(&self, stem: &str, cert: &str, key: &str) -> Result<(), Failure> {
+        if !cert.contains("-----BEGIN CERTIFICATE-----") {
+            return Err(Failure::new(
+                "upstreams",
+                "the origin certificate isn't a PEM certificate",
+            ));
+        }
+        if !(key.contains("-----BEGIN ") && key.contains("PRIVATE KEY-----")) {
+            return Err(Failure::new(
+                "upstreams",
+                "the origin certificate's key isn't a PEM private key",
+            ));
+        }
+        let dir = self.origin_dir(stem);
+        let failed = |path: &Path, e: std::io::Error| {
+            Failure::new("proxy", format!("could not write {}: {e}", path.display()))
+        };
+        std::fs::create_dir_all(&dir).map_err(|e| failed(&dir, e))?;
+        let chain = dir.join("fullchain.pem");
+        std::fs::write(&chain, cert).map_err(|e| failed(&chain, e))?;
+        // The key is made unreadable before it's written.
+        let key_path = dir.join("privkey.pem");
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let _ = std::fs::remove_file(&key_path);
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&key_path)
+                .map_err(|e| failed(&key_path, e))?;
+            file.write_all(key.as_bytes())
+                .map_err(|e| failed(&key_path, e))?;
+        }
+        self.own_origin_cert(stem)
+    }
+
+    /// Gives an edge site's certificate folder and key to the proxy's
+    /// group (Caddy and Traefik read them as their own user; nginx and
+    /// Apache as root), and to nobody else.
+    fn own_origin_cert(&self, stem: &str) -> Result<(), Failure> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = self.origin_dir(stem);
+        let key = dir.join("privkey.pem");
+        if !key.is_file() || !dir.join("fullchain.pem").is_file() {
+            return Err(Failure::new(
+                "proxy",
+                format!(
+                    "the certificate for {stem} is missing from {}",
+                    dir.display()
+                ),
+            )
+            .with_next_step("Save the app's load balancer again, so the panel sends it."));
+        }
+        let failed = |path: &Path, e: std::io::Error| {
+            Failure::new("proxy", format!("could not secure {}: {e}", path.display()))
+        };
+        let group = match self.backend {
+            ProxyBackend::Caddy => system_user("caddy"),
+            ProxyBackend::Traefik => system_user("traefik"),
+            _ => None,
+        }
+        .map(|(_, gid)| gid);
+        for (path, mode) in [(&dir, 0o750), (&key, 0o640)] {
+            if let Some(gid) = group {
+                std::os::unix::fs::chown(path, None, Some(gid)).map_err(|e| failed(path, e))?;
+            }
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+                .map_err(|e| failed(path, e))?;
+        }
+        Ok(())
+    }
+
+    /// Writes an edge site: one this machine serves for an app that runs
+    /// on other machines (`remote`), or whose copies here (`ports`) were
+    /// started for another machine's proxy. It replaces the edge site
+    /// before it but never an app's own site, and with `origin` it serves
+    /// HTTPS with that certificate and key instead of getting one. Its
+    /// switches, certificate and file go back as they were if the proxy
+    /// won't take it.
+    pub async fn set_edge(
+        &self,
+        service: &str,
+        edge: &EdgeRequest<'_>,
+        cancel: &mut watch::Receiver<bool>,
+        progress: &Progress,
+    ) -> Result<PathBuf, Failure> {
+        if self.backend == ProxyBackend::None {
+            return Err(Self::none_configured());
+        }
+        let stem = crate::git::sanitise(service);
+        if let Ok(text) = std::fs::read_to_string(self.site_file(service)) {
+            match read_site(self.backend, &text) {
+                Some(site) if site.edge.is_some() => {}
+                _ => {
+                    return Err(Failure::new(
+                        "upstreams",
+                        format!("{service} has a site of its own on this machine, so it can't be an edge for it"),
+                    ))
+                }
+            }
+        }
+        if let Some(bad) = edge.remote.iter().find(|a| !valid_remote(a)) {
+            return Err(Failure::new(
+                "upstreams",
+                format!("{bad} isn't a private address and port another machine's copy can be on"),
+            ));
+        }
+        let (port, copies) = match edge.ports.split_first() {
+            Some((&port, copies)) => (port, copies.to_vec()),
+            None => (NO_PORT, Vec::new()),
+        };
+        if port == NO_PORT && edge.remote.is_empty() {
+            return Err(Failure::new(
+                "upstreams",
+                format!("{service} has no copies to send its requests to"),
+            ));
+        }
+        if let Some(options) = edge.options {
+            site_options::validate(options)?;
+        }
+
+        let origin_dir = self.origin_dir(&stem);
+        let old_options = site_options::load(&self.sites_dir, &stem);
+        let old_cert = std::fs::read(origin_dir.join("fullchain.pem")).ok();
+        let old_key = std::fs::read(origin_dir.join("privkey.pem")).ok();
+        let put_back = || {
+            let _ = site_options::save(&self.sites_dir, &stem, &old_options);
+            match (&old_cert, &old_key) {
+                (Some(cert), Some(key)) => {
+                    let _ = std::fs::write(origin_dir.join("fullchain.pem"), cert);
+                    let _ = std::fs::write(origin_dir.join("privkey.pem"), key);
+                }
+                _ => {
+                    let _ = std::fs::remove_dir_all(&origin_dir);
+                }
+            }
+        };
+        if let Some(options) = edge.options {
+            site_options::save(&self.sites_dir, &stem, options).map_err(|e| {
+                Failure::new(
+                    "upstreams",
+                    format!("could not save {service}'s site switches: {e}"),
+                )
+            })?;
+        }
+        if let Some((cert, key)) = edge.origin {
+            if let Err(failure) = self.write_origin_cert(&stem, cert, key) {
+                put_back();
+                return Err(failure);
+            }
+        }
+        let site = Site {
+            domains: edge.domains.to_vec(),
+            port,
+            https: edge.https,
+            copies,
+            remote: edge.remote.to_vec(),
+            edge: Some(EdgeSite {
+                origin_cert: edge.origin.is_some(),
+            }),
+        };
+        match self.write_site(service, &site, cancel, progress).await {
+            Ok(path) => {
+                if edge.origin.is_none() {
+                    let _ = std::fs::remove_dir_all(&origin_dir);
+                }
+                Ok(path)
+            }
+            Err(failure) => {
+                put_back();
+                Err(failure)
+            }
+        }
+    }
+
+    /// Takes an edge site away, with its switches and certificate. An
+    /// app's own site is never touched. Whether there was one to take.
+    pub async fn remove_edge(
+        &self,
+        service: &str,
+        cancel: &mut watch::Receiver<bool>,
+        progress: &Progress,
+    ) -> Result<bool, Failure> {
+        let Ok(text) = std::fs::read_to_string(self.site_file(service)) else {
+            return Ok(false);
+        };
+        if !read_site(self.backend, &text).is_some_and(|site| site.edge.is_some()) {
+            return Err(Failure::new(
+                "upstreams",
+                format!("{service} has a site of its own on this machine, so it was left as it is"),
+            ));
+        }
+        self.unpublish(service, cancel, progress).await?;
+        Ok(true)
+    }
+
     pub async fn unpublish(
         &self,
         service: &str,
@@ -2726,6 +3095,7 @@ impl Proxy {
         let stem = crate::git::sanitise(service);
         site_options::remove(&self.sites_dir, &stem);
         let _ = std::fs::remove_file(self.auth_file(&stem));
+        let _ = std::fs::remove_dir_all(self.origin_dir(&stem));
 
         if site.exists() {
             std::fs::remove_file(&site).map_err(|e| {
@@ -3113,6 +3483,22 @@ async fn unit_active(unit: &str) -> bool {
 }
 
 /// A system user's uid and gid, from /etc/passwd.
+/// Copies an edge site's certificate folder to where another proxy reads
+/// it; that proxy's `write_site` gives it to its own group.
+fn copy_origin_cert(from: &Path, to: &Path) -> Result<(), Failure> {
+    let failed = |e: std::io::Error| {
+        Failure::new(
+            "proxy",
+            format!("could not copy {} to {}: {e}", from.display(), to.display()),
+        )
+    };
+    std::fs::create_dir_all(to).map_err(failed)?;
+    for name in ["fullchain.pem", "privkey.pem"] {
+        std::fs::copy(from.join(name), to.join(name)).map_err(failed)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn system_user(name: &str) -> Option<(u32, u32)> {
     let passwd = std::fs::read_to_string("/etc/passwd").ok()?;
     passwd.lines().find_map(|line| {
@@ -3846,6 +4232,7 @@ mod tests {
                     https: true,
                     copies: Vec::new(),
                     remote: Vec::new(),
+                    edge: None,
                 },
                 "{text}"
             );
@@ -3871,6 +4258,7 @@ mod tests {
                 https: true,
                 copies: Vec::new(),
                 remote: Vec::new(),
+                edge: None,
             })
         );
     }
@@ -4025,6 +4413,7 @@ mod tests {
                     https: true,
                     copies: Vec::new(),
                     remote: Vec::new(),
+                    edge: None,
                 }
             )]
         );
@@ -4249,6 +4638,7 @@ mod tests {
             https: false,
             copies: Vec::new(),
             remote: Vec::new(),
+            edge: None,
         };
 
         let text = nginx.render_site("shop", &site, false).unwrap();
@@ -4319,6 +4709,7 @@ mod tests {
             https,
             copies: Vec::new(),
             remote: Vec::new(),
+            edge: None,
         };
         let text = proxy.render_site("shop", &site, plain_http).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
@@ -4358,6 +4749,7 @@ mod tests {
             https,
             copies: vec![4124, 4125],
             remote: Vec::new(),
+            edge: None,
         };
         let text = proxy.render_site("shop", &site, plain_http).unwrap();
         // What's written reads back the same, copies and all.
@@ -4560,6 +4952,7 @@ mod tests {
                     https: *https,
                     copies: vec![4124, 4125],
                     remote: Vec::new(),
+                    edge: None,
                 };
                 let text = proxy.render_site(stem, &site, *plain_http).unwrap();
                 proxy
@@ -4567,7 +4960,274 @@ mod tests {
                     .unwrap();
                 std::fs::write(proxy.site_file(stem), text).unwrap();
             }
+            // Edge sites: one over plain HTTP sending to the three copies
+            // as an edge on their own machine, and one with the panel's
+            // certificate (wildcards too) whose copies are all elsewhere.
+            let edges = [
+                Site {
+                    domains: vec!["edgeplain.acme.test".into()],
+                    port: 4123,
+                    https: false,
+                    copies: vec![4124, 4125],
+                    remote: Vec::new(),
+                    edge: Some(EdgeSite { origin_cert: false }),
+                },
+                Site {
+                    domains: vec![
+                        "edgeorigin.acme.test".into(),
+                        "*.edgeorigin.acme.test".into(),
+                    ],
+                    port: NO_PORT,
+                    https: true,
+                    copies: Vec::new(),
+                    remote: vec!["10.64.3.3:23104".into(), "10.64.3.4:23200".into()],
+                    edge: Some(EdgeSite { origin_cert: true }),
+                },
+            ];
+            for (stem, site) in ["edgeplain", "edgeorigin"].iter().zip(edges) {
+                if site.edge.is_some_and(|e| e.origin_cert) {
+                    // The script puts a real certificate here.
+                    std::fs::create_dir_all(proxy.origin_dir(stem)).unwrap();
+                }
+                let text = proxy.render_site(stem, &site, false).unwrap();
+                assert_eq!(read_site(backend, &text), Some(site), "{stem}");
+                std::fs::write(proxy.site_file(stem), text).unwrap();
+            }
         }
+    }
+
+    fn test_progress() -> Progress {
+        let state = std::sync::Arc::new(daemon_state::State::in_memory().unwrap());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        Progress::new(uuid::Uuid::new_v4(), state, tx, vec![])
+    }
+
+    const TEST_CERT: &str = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
+    const TEST_KEY: &str = "-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----\n";
+
+    #[test]
+    fn edge_sites_read_back_in_every_proxy_with_no_copy_here() {
+        let remote = vec!["10.64.3.3:23104".to_string(), "10.64.3.4:23200".to_string()];
+        for backend in [
+            ProxyBackend::Caddy,
+            ProxyBackend::Nginx,
+            ProxyBackend::Apache,
+            ProxyBackend::Traefik,
+        ] {
+            let label = backend.label();
+            let dir = temp_dir(&format!("edge-{label}"));
+            let proxy = proxy_in(backend, &dir);
+            for origin_cert in [false, true] {
+                let site = Site {
+                    domains: vec!["acme.io".into(), "*.acme.io".into()],
+                    port: NO_PORT,
+                    https: true,
+                    copies: Vec::new(),
+                    remote: remote.clone(),
+                    edge: Some(EdgeSite { origin_cert }),
+                };
+                let text = proxy.render_site("shop", &site, false).unwrap();
+                for address in &remote {
+                    assert!(
+                        text.contains(address.as_str()),
+                        "{label}: no {address}\n{text}"
+                    );
+                }
+                assert!(
+                    !text.contains("127.0.0.1:0"),
+                    "{label}: a copy on port 0\n{text}"
+                );
+                let cert = proxy.origin_dir("shop").join("fullchain.pem");
+                assert_eq!(
+                    text.contains(&cert.display().to_string()),
+                    origin_cert,
+                    "{label} origin_cert={origin_cert}\n{text}"
+                );
+                assert_eq!(read_site(backend, &text), Some(site), "{label}\n{text}");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn only_an_edge_site_with_copies_elsewhere_goes_without_a_port() {
+        let meta = |rest: &str| format!("{MANAGED_HEADER} x\n{SITE_META} {rest}\n");
+        assert_eq!(parse_meta(&meta("port=0 domains=acme.io")), None);
+        assert_eq!(parse_meta(&meta("port=0 edge domains=acme.io")), None);
+        let edge = parse_meta(&meta(
+            "port=0 remote=10.64.3.3:23104 edge=origin domains=acme.io",
+        ))
+        .unwrap();
+        assert_eq!(edge.ports(), Vec::<u16>::new());
+        assert_eq!(edge.edge, Some(EdgeSite { origin_cert: true }));
+        // A normal publish never writes a site without a port.
+        let refused =
+            next_site(None, &["acme.io".into()], &[NO_PORT], Some(true), None).unwrap_err();
+        assert!(refused.message.contains("no port"), "{}", refused.message);
+    }
+
+    #[test]
+    fn an_apps_own_site_written_over_an_edge_site_drops_the_edge_upstreams() {
+        let edge = Site {
+            domains: vec!["acme.io".into()],
+            port: 4123,
+            https: true,
+            copies: Vec::new(),
+            remote: vec!["10.64.3.3:23104".into()],
+            edge: Some(EdgeSite { origin_cert: false }),
+        };
+        let own = next_site(Some(edge), &["acme.io".into()], &[5000], None, None).unwrap();
+        assert_eq!(own.remote, Vec::<String>::new());
+        assert_eq!(own.edge, None);
+        assert_eq!(own.port, 5000);
+    }
+
+    #[tokio::test]
+    async fn an_edge_never_replaces_or_removes_an_apps_own_site() {
+        let dir = temp_dir("edge-own");
+        let proxy = proxy_in(ProxyBackend::Traefik, &dir);
+        std::fs::create_dir_all(&proxy.include_dir).unwrap();
+        let (_tx, mut cancel) = watch::channel(false);
+        let progress = test_progress();
+
+        assert!(!proxy
+            .remove_edge("shop", &mut cancel, &progress)
+            .await
+            .unwrap());
+
+        let own = Site {
+            domains: vec!["acme.io".into()],
+            port: 4123,
+            https: true,
+            copies: Vec::new(),
+            remote: Vec::new(),
+            edge: None,
+        };
+        let text = proxy.render_site("shop", &own, false).unwrap();
+        std::fs::write(proxy.site_file("shop"), &text).unwrap();
+        let request = EdgeRequest {
+            domains: &["acme.io".to_string()],
+            ports: &[],
+            remote: &["10.64.3.3:23104".to_string()],
+            https: true,
+            origin: None,
+            options: None,
+        };
+        let refused = proxy
+            .set_edge("shop", &request, &mut cancel, &progress)
+            .await
+            .unwrap_err();
+        assert!(
+            refused.message.contains("site of its own"),
+            "{}",
+            refused.message
+        );
+        let refused = proxy
+            .remove_edge("shop", &mut cancel, &progress)
+            .await
+            .unwrap_err();
+        assert!(
+            refused.message.contains("site of its own"),
+            "{}",
+            refused.message
+        );
+        assert_eq!(
+            std::fs::read_to_string(proxy.site_file("shop")).unwrap(),
+            text
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn an_edge_site_keeps_the_panels_certificate_to_itself_and_takes_it_away_after() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("edge-origin");
+        let proxy = proxy_in(ProxyBackend::Traefik, &dir);
+        std::fs::create_dir_all(&proxy.include_dir).unwrap();
+        let (_tx, mut cancel) = watch::channel(false);
+        let progress = test_progress();
+        let domains = vec!["acme.io".to_string()];
+        let remote = vec!["10.64.3.3:23104".to_string()];
+        let switches = SiteOptions {
+            maintenance: true,
+            ..Default::default()
+        };
+
+        // A certificate that isn't one: nothing is written, and the
+        // switches go back as they were.
+        let request = EdgeRequest {
+            domains: &domains,
+            ports: &[],
+            remote: &remote,
+            https: true,
+            origin: Some(("not a certificate", TEST_KEY)),
+            options: Some(&switches),
+        };
+        let refused = proxy
+            .set_edge("shop", &request, &mut cancel, &progress)
+            .await
+            .unwrap_err();
+        assert!(
+            refused.message.contains("PEM certificate"),
+            "{}",
+            refused.message
+        );
+        assert!(!proxy.site_file("shop").exists());
+        assert!(!proxy.origin_dir("shop").exists());
+        assert_eq!(
+            site_options::load(&proxy.sites_dir, "shop"),
+            SiteOptions::default()
+        );
+        assert!(proxy
+            .write_origin_cert("shop", TEST_CERT, "not a key")
+            .unwrap_err()
+            .message
+            .contains("private key"));
+
+        // Only root and the proxy's group can read the key.
+        proxy
+            .write_origin_cert("shop", TEST_CERT, TEST_KEY)
+            .unwrap();
+        let origin = proxy.origin_dir("shop");
+        assert_eq!(
+            std::fs::read_to_string(origin.join("privkey.pem")).unwrap(),
+            TEST_KEY
+        );
+        assert_eq!(
+            std::fs::read_to_string(origin.join("fullchain.pem")).unwrap(),
+            TEST_CERT
+        );
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&origin), 0o750);
+        assert_eq!(mode(&origin.join("privkey.pem")), 0o640);
+
+        // A site that uses it reads it from there.
+        let site = Site {
+            domains: domains.clone(),
+            port: NO_PORT,
+            https: true,
+            copies: Vec::new(),
+            remote: remote.clone(),
+            edge: Some(EdgeSite { origin_cert: true }),
+        };
+        let text = proxy.render_site("shop", &site, false).unwrap();
+        assert!(
+            text.contains(&format!(
+                "certFile = \"{}\"",
+                origin.join("fullchain.pem").display()
+            )),
+            "{text}"
+        );
+        assert!(!text.contains("certResolver"), "{text}");
+
+        // Taking the site away takes the certificate with it.
+        proxy
+            .unpublish("shop", &mut cancel, &progress)
+            .await
+            .unwrap();
+        assert!(!origin.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -4588,6 +5248,7 @@ mod tests {
                 https: true,
                 copies: Vec::new(),
                 remote: remote.clone(),
+                edge: None,
             };
             let text = proxy.render_site("shop", &site, false).unwrap();
             let label = backend.label();
@@ -4612,6 +5273,7 @@ mod tests {
             https: false,
             copies: Vec::new(),
             remote: vec!["10.64.3.3:23104".into()],
+            edge: None,
         };
         // A deploy or scale here rewrites the ports and keeps the rest.
         let next = next_site(Some(before.clone()), &domains, &[4200, 4201], None, None).unwrap();
@@ -4709,6 +5371,7 @@ mod tests {
             https: true,
             copies: Vec::new(),
             remote: Vec::new(),
+            edge: None,
         };
         for backend in [
             ProxyBackend::Caddy,
@@ -4966,6 +5629,7 @@ mod tests {
             https,
             copies: Vec::new(),
             remote: Vec::new(),
+            edge: None,
         };
         assert_eq!(proxy.traffic_on(), traffic);
         let text = proxy.render_site("shop", &site, plain_http).unwrap();
