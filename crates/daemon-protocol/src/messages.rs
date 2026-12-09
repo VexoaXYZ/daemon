@@ -60,8 +60,9 @@ pub struct Hello {
     pub deploy_secrets: Option<bool>,
     /// Whether a wrap's `path` is checked before its token is unwrapped:
     /// OpenBao is asked where the token was made (`sys/wrapping/lookup`),
-    /// and a token made anywhere else is refused. Missing from daemons
-    /// that would ignore `path` and unwrap without asking.
+    /// and a token made anywhere else, or sent without a `path`, is refused.
+    /// Missing from daemons that would ignore `path` and unwrap without
+    /// asking.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deploy_secrets_path: Option<bool>,
 }
@@ -1701,10 +1702,11 @@ pub struct SecretWrap {
     /// The API path the panel asked OpenBao to read to make the token, like
     /// `secret/data/apps/web`: the path in its own request, never the
     /// `creation_path` OpenBao answered with, since a tampered answer would
-    /// then bring both the token and the path to check it against. When
-    /// it's given, OpenBao is asked where the token was made before it is
-    /// unwrapped, and anything else is refused. Missing, the token is
-    /// unwrapped without asking, as before.
+    /// then bring both the token and the path to check it against. OpenBao
+    /// is asked where the token was made before it is unwrapped, and
+    /// anything else is refused, as is a token without a path: every
+    /// released daemon with `deploy_secrets` also says
+    /// `deploy_secrets_path`, and the panel always sends one to those.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     pub env: BTreeMap<String, String>,

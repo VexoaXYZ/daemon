@@ -2,16 +2,14 @@
 //!
 //! The panel never reads these values. It asks OpenBao to wrap each secret
 //! it would have read, which gives it a single-use token instead, and sends
-//! the tokens with the deploy. When the panel names the path a token was
-//! made for, OpenBao is asked first where it was made
-//! (`POST /v1/sys/wrapping/lookup`, which doesn't use the token up), and a
-//! token made anywhere else is refused. A token that looks run out by this
-//! machine's clock is looked up too, so OpenBao's clock settles it. Then
-//! each token is unwrapped once (`POST /v1/sys/wrapping/unwrap`), the named
-//! keys are picked out, and the
-//! values join the deploy's settings. Those two routes on the address the
-//! panel named are the only things this calls, and a redirect is never
-//! followed: the token goes nowhere else.
+//! the tokens with the deploy, each with the path it was made for. OpenBao
+//! is asked first where each token was made (`POST /v1/sys/wrapping/lookup`,
+//! which doesn't use the token up), and a token made anywhere else, or one
+//! OpenBao doesn't say that of, is refused. Then each token is unwrapped
+//! once (`POST /v1/sys/wrapping/unwrap`), the named keys are picked out,
+//! and the values join the deploy's settings. Those two routes on the
+//! address the panel named are the only things this calls, and a redirect
+//! is never followed: the token goes nowhere else.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -97,10 +95,11 @@ impl From<Failure> for Unresolved {
 }
 
 /// Checks a deploy's `secrets` before anything is asked or written to
-/// actions.log: a plain https address, a namespace and tokens that can't
-/// carry anything into a request header, setting names a container takes,
-/// and no setting filled twice (by two secrets, or by a secret and `env`).
-/// A token that looks run out isn't refused here: this machine's clock may
+/// actions.log: a plain https address, at least one token and each filling
+/// a setting, a namespace and tokens that can't
+/// carry anything into a request header, the path each token was made for,
+/// setting names a container takes, and no setting filled twice (by two
+/// secrets, or by a secret and `env`). A token that looks run out isn't refused here: this machine's clock may
 /// be ahead, so [`resolve`] asks OpenBao.
 pub fn check(refs: &SecretRefs, env: &BTreeMap<String, String>) -> Result<(), Failure> {
     if host(&refs.address).is_none() {
@@ -124,6 +123,15 @@ pub fn check(refs: &SecretRefs, env: &BTreeMap<String, String>) -> Result<(), Fa
             PHASE,
             "the OpenBao namespace for this deploy's secrets has characters a namespace can't have",
         ));
+    }
+    // The panel leaves `secrets` out when a deploy has none, and gives each
+    // token at least one setting: anything else is a message gone wrong.
+    if refs.wraps.is_empty() || refs.wraps.iter().any(|w| w.env.is_empty()) {
+        return Err(Failure::new(
+            PHASE,
+            "this deploy's OpenBao secrets include no one-time token, or a token that fills no setting",
+        )
+        .with_next_step("Update the panel, then deploy again."));
     }
 
     let mut seen = BTreeSet::new();
@@ -169,25 +177,33 @@ pub fn check(refs: &SecretRefs, env: &BTreeMap<String, String>) -> Result<(), Fa
                 ),
             ));
         }
-        if let Some(path) = &wrap.path {
-            if !valid_path(path) {
-                return Err(Failure::new(
-                    PHASE,
-                    format!(
-                        "the path the one-time token for {} was made for isn't an OpenBao API path",
-                        names(wrap)
-                    ),
-                ));
-            }
-            if wrap_route(path) {
-                return Err(Failure::new(
-                    PHASE,
-                    format!(
-                        "the one-time token for {} is said to be made with {WRAP_ROUTE}, which wraps whatever it is given: only a token made by reading a secret is unwrapped",
-                        names(wrap)
-                    ),
-                ));
-            }
+        let Some(path) = &wrap.path else {
+            return Err(Failure::new(
+                PHASE,
+                format!(
+                    "the panel didn't say which OpenBao path the one-time token for {} was made for, so it isn't unwrapped",
+                    names(wrap)
+                ),
+            )
+            .with_next_step("Update the panel, then deploy again."));
+        };
+        if !valid_path(path) {
+            return Err(Failure::new(
+                PHASE,
+                format!(
+                    "the path the one-time token for {} was made for isn't an OpenBao API path",
+                    names(wrap)
+                ),
+            ));
+        }
+        if wrap_route(path) {
+            return Err(Failure::new(
+                PHASE,
+                format!(
+                    "the one-time token for {} is said to be made with {WRAP_ROUTE}, which wraps whatever it is given: only a token made by reading a secret is unwrapped",
+                    names(wrap)
+                ),
+            ));
         }
     }
     Ok(())
@@ -202,11 +218,10 @@ fn looks_run_out(wrap: &SecretWrap, now: i64) -> bool {
         .is_some_and(|t| now >= t.saturating_add(CLOCK_MARGIN_SECS))
 }
 
-/// Checks where each token with a `path` was made, and asks OpenBao about
-/// each one that looks run out by this machine's clock, then unwraps the
-/// tokens one by one and returns the settings they fill. Every token is
-/// looked up before any is unwrapped, so one made elsewhere or run out
-/// stops the deploy with none of them used up. Nothing is returned unless all of
+/// Checks where each token was made, then unwraps the tokens one by one
+/// and returns the settings they fill. Every token is looked up before any
+/// is unwrapped, so one made elsewhere or run out stops the deploy with
+/// none of them used up. Nothing is returned unless all of
 /// them resolve: values already fetched are dropped when a later token
 /// fails. `now` gives the time in Unix seconds, and is asked again for
 /// each answer, since a few slow calls can outlast a token.
@@ -234,19 +249,17 @@ async fn resolve_with(
     let lookup_url = format!("https://{host}/v1/sys/wrapping/lookup");
     let namespace = refs.namespace.as_deref().filter(|n| !n.is_empty());
 
-    // The token goes in the body: looking it up needs no sign-in, and
-    // doesn't use it up.
-    let lookup_headers: Vec<(&str, &str)> = namespace
-        .map(|namespace| ("X-Vault-Namespace", namespace))
-        .into_iter()
-        .collect();
+    // An OpenBao Proxy with `require_request_header` turns down requests
+    // without `X-Vault-Request`. The token goes in the lookup's body:
+    // looking it up needs no sign-in, and doesn't use it up.
+    let mut lookup_headers = vec![("X-Vault-Request", "true")];
+    if let Some(namespace) = namespace {
+        lookup_headers.push(("X-Vault-Namespace", namespace));
+    }
     for wrap in &refs.wraps {
         // This machine's clock may be ahead, so a token that looks run out
         // by it is asked about rather than refused.
         let late = looks_run_out(wrap, started);
-        if wrap.path.is_none() && !late {
-            continue;
-        }
         let response = match client
             .post_json_with_headers(
                 &lookup_url,
@@ -276,20 +289,15 @@ async fn resolve_with(
             machine: now(),
             openbao: response.date.as_deref().and_then(http_date),
         };
-        looked_up(
-            host,
-            wrap,
-            wrap.path.as_deref(),
-            late,
-            response.status,
-            &response.body,
-            clocks,
-        )?;
+        looked_up(host, wrap, late, response.status, &response.body, clocks)?;
     }
 
     let mut resolved = BTreeMap::new();
     for wrap in &refs.wraps {
-        let mut headers = vec![("X-Vault-Token", wrap.token.0.as_str())];
+        let mut headers = vec![
+            ("X-Vault-Token", wrap.token.0.as_str()),
+            ("X-Vault-Request", "true"),
+        ];
         if let Some(namespace) = namespace {
             headers.push(("X-Vault-Namespace", namespace));
         }
@@ -372,15 +380,14 @@ fn http_date(value: &str) -> Option<i64> {
         .map(|t| t.assume_utc().unix_timestamp())
 }
 
-/// What a lookup answered: nothing when OpenBao says the token was made
-/// for `path` (or, with no `path`, that it still has the token), and the
-/// reason to stop otherwise. A token it doesn't say that of, or one made by
+/// What a lookup answered: nothing when it is a 2xx whose
+/// `data.creation_path` is exactly the token's `path`, and the reason to
+/// stop otherwise. A token OpenBao doesn't say that of, or one made by
 /// `sys/wrapping/wrap`, isn't unwrapped. `late` is a token that looks run
 /// out by this machine's clock: one OpenBao couldn't settle is refused.
 pub fn looked_up(
     host: &str,
     wrap: &SecretWrap,
-    path: Option<&str>,
     late: bool,
     status: u16,
     body: &[u8],
@@ -411,11 +418,6 @@ pub fn looked_up(
         )
         .into());
     }
-    // OpenBao still has it, so it hasn't run out, whatever this machine's
-    // clock says. Without a path, that is all that was asked.
-    let Some(path) = path else {
-        return Ok(());
-    };
     let made_at = serde_json::from_slice::<Value>(body).ok().and_then(|a| {
         a.get("data")?
             .get("creation_path")?
@@ -443,6 +445,8 @@ pub fn looked_up(
             "the one-time token for {names} was made with {WRAP_ROUTE}, which wraps whatever it is given, not by reading a secret, so it wasn't unwrapped"
         )));
     }
+    // `check` refused a token without one before anything was called.
+    let path = wrap.path.as_deref().unwrap_or_default();
     if made_at != path {
         return Err(made_elsewhere(format!(
             "the one-time token for {names} was made for {}, not {path}, so it wasn't unwrapped",
@@ -746,12 +750,13 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     const NOW: i64 = 1_800_000_000;
+    const WEB: &str = "secret/data/apps/web";
 
     fn wrap(pairs: &[(&str, &str)]) -> SecretWrap {
         SecretWrap {
-            token: WrapToken("hvs.wrapping-token".into()),
+            token: WrapToken("fake-wrapping-token".into()),
             expires_at: Some(NOW + 300),
-            path: None,
+            path: Some(WEB.into()),
             env: pairs
                 .iter()
                 .map(|(setting, key)| (setting.to_string(), key.to_string()))
@@ -878,7 +883,7 @@ mod tests {
         let echoed = read_now(
             &wrap(&[("X", "y")]),
             500,
-            br#"{"errors":["bad token hvs.wrapping-token near s3cr3t"]}"#,
+            br#"{"errors":["bad token fake-wrapping-token near s3cr3t"]}"#,
         )
         .unwrap_err()
         .failure;
@@ -892,7 +897,7 @@ mod tests {
                 !said.contains("s3cr3t-value") && !said.contains("inner-value"),
                 "{said}"
             );
-            assert!(!said.contains("hvs.wrapping-token"), "{said}");
+            assert!(!said.contains("fake-wrapping-token"), "{said}");
         }
     }
 
@@ -1027,7 +1032,7 @@ mod tests {
         let refused = |r: &SecretRefs| check(r, &env).unwrap_err().message;
 
         // A token or namespace that would put a line into a header.
-        for token in ["hvs.a\r\nX-Evil: 1", "hvs a", "", "hvs.a\n"] {
+        for token in ["fake.a\r\nX-Evil: 1", "fake a", "", "fake.a\n"] {
             let mut bad = wrap(&[("DB_PASSWORD", "password")]);
             bad.token = WrapToken(token.into());
             assert_eq!(
@@ -1036,6 +1041,31 @@ mod tests {
                 "{token:?}"
             );
         }
+        // No token, or a token that fills no setting: a deploy without
+        // secrets leaves `secrets` out.
+        let mut none = fine.clone();
+        none.wraps.clear();
+        let mut unmapped = fine.clone();
+        unmapped.wraps[0].env.clear();
+        for odd in [none, unmapped] {
+            assert_eq!(
+                refused(&odd),
+                "this deploy's OpenBao secrets include no one-time token, or a token that fills no setting"
+            );
+        }
+        // A token without the path it was made for, from a panel that
+        // doesn't send one yet.
+        let mut no_path = fine.clone();
+        no_path.wraps[0].path = None;
+        let missing = check(&no_path, &env).unwrap_err();
+        assert_eq!(
+            missing.message,
+            "the panel didn't say which OpenBao path the one-time token for DB_PASSWORD was made for, so it isn't unwrapped"
+        );
+        assert_eq!(
+            missing.next_step.as_deref(),
+            Some("Update the panel, then deploy again.")
+        );
         for namespace in ["team-a\r\nX-Evil: 1", "team a", "team-a\n"] {
             let mut bad = fine.clone();
             bad.namespace = Some(namespace.into());
@@ -1110,15 +1140,7 @@ mod tests {
         // OpenBao answered, without a Date: by this machine's clock it ran
         // out, and the message names both causes.
         let late_look = |status, body: &[u8], clocks| {
-            looked_up(
-                "bao.example.com",
-                &r.wraps[1],
-                None,
-                true,
-                status,
-                body,
-                clocks,
-            )
+            looked_up("bao.example.com", &r.wraps[1], true, status, body, clocks)
         };
         let not_valid = br#"{"errors":["wrapping token is not valid or does not exist"]}"#;
         let gone = late_look(400, not_valid, by_machine(NOW + 30)).unwrap_err();
@@ -1276,7 +1298,6 @@ mod tests {
         looked_up(
             "bao.example.com",
             wrap,
-            wrap.path.as_deref(),
             false,
             status,
             body,
@@ -1372,7 +1393,7 @@ mod tests {
         let sealed = look_up(
             &w,
             503,
-            br#"{"errors":["Vault is sealed, token hvs.wrapping-token"]}"#,
+            br#"{"errors":["Vault is sealed, token fake-wrapping-token"]}"#,
         )
         .unwrap_err();
         assert_eq!(
@@ -1389,7 +1410,7 @@ mod tests {
             &w,
             400,
             format!(
-                r#"{{"errors":["error looking up wrapping token hvs.wrapping-token: unsupported token format {}"]}}"#,
+                r#"{{"errors":["error looking up wrapping token fake-wrapping-token: unsupported token format {}"]}}"#,
                 "x".repeat(400)
             )
             .as_bytes(),
@@ -1406,7 +1427,7 @@ mod tests {
         assert!(older.failure.message.ends_with('…'));
         assert!(older.failure.message.len() < 300);
         assert!(!older.failure.message.contains("used already"));
-        assert!(!format!("{older:?}").contains("hvs.wrapping-token"));
+        assert!(!format!("{older:?}").contains("fake-wrapping-token"));
     }
 
     #[test]
@@ -1604,40 +1625,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unwraps_each_token_once_on_the_one_route() {
-        let server = bao(vec![
-            (200, String::new(), secret(&[("password", "s3cr3t-db")])),
-            (200, String::new(), secret(&[("stripe_key", "sk-live-123")])),
-        ])
-        .await;
-        let mut r = refs(
-            &server.address,
-            vec![
-                token(wrap(&[("DB_PASSWORD", "password")]), "hvs.one"),
-                token(wrap(&[("API_KEY", "stripe_key")]), "hvs.two"),
-            ],
-        );
-        r.namespace = Some("team-a".into());
-
-        let got = resolve_with(server.trust.clone(), &r, || NOW)
-            .await
-            .unwrap();
-        assert_eq!(got["DB_PASSWORD"], "s3cr3t-db");
-        assert_eq!(got["API_KEY"], "sk-live-123");
-
-        let requests = server.requests();
-        assert_eq!(requests.len(), 2);
-        for (request, token) in requests.iter().zip(["hvs.one", "hvs.two"]) {
-            assert!(
-                request.starts_with("POST /v1/sys/wrapping/unwrap HTTP/1.1\r\n"),
-                "{request}"
-            );
-            assert!(request.contains(&format!("X-Vault-Token: {token}\r\n")));
-            assert!(request.contains("X-Vault-Namespace: team-a\r\n"));
-        }
-    }
-
-    #[tokio::test]
     async fn a_standby_s_redirect_is_not_followed() {
         let active = bao(vec![(200, String::new(), secret(&[("a", "s3cr3t-a")]))]).await;
         let standby = bao(vec![(
@@ -1725,7 +1712,7 @@ mod tests {
         let requests = server.requests();
         assert_eq!(requests.len(), 2);
         assert!(requests[0].starts_with("POST /v1/sys/wrapping/lookup "));
-        assert!(requests[0].ends_with(r#"{"token":"hvs.wrapping-token"}"#));
+        assert!(requests[0].ends_with(r#"{"token":"fake-wrapping-token"}"#));
         assert!(requests[1].starts_with("POST /v1/sys/wrapping/unwrap "));
 
         // OpenBao says it doesn't have it, and by its Date the token had
@@ -1778,7 +1765,7 @@ mod tests {
             .next_step
             .as_deref()
             .is_some_and(|s| s.contains("clock may be ahead")));
-        assert!(!format!("{unreachable:?}").contains("hvs.wrapping-token"));
+        assert!(!format!("{unreachable:?}").contains("fake-wrapping-token"));
     }
 
     #[tokio::test]
@@ -1817,20 +1804,31 @@ mod tests {
 
     #[tokio::test]
     async fn the_clock_is_read_again_for_each_answer() {
-        // Both tokens run out at NOW + 300. The first answer comes quickly;
-        // by the time the second does, the clock has passed that, so its
+        // Both tokens run out at NOW + 300. The first answers come quickly;
+        // by the time the last does, the clock has passed that, so its
         // refusal means it ran out, not that someone else used it.
         let not_valid = br#"{"errors":["wrapping token is not valid or does not exist"]}"#.to_vec();
         let server = bao(vec![
+            (200, String::new(), lookup_answer(WEB)),
+            (200, String::new(), lookup_answer(WEB)),
             (200, String::new(), secret(&[("a", "s3cr3t-a")])),
             (400, String::new(), not_valid),
         ])
         .await;
         let r = refs(
             &server.address,
-            vec![wrap(&[("A", "a")]), token(wrap(&[("B", "b")]), "hvs.two")],
+            vec![
+                wrap(&[("A", "a")]),
+                token(wrap(&[("B", "b")]), "fake-wrap-two"),
+            ],
         );
-        let times = Mutex::new(std::collections::VecDeque::from([NOW, NOW + 10, NOW + 400]));
+        let times = Mutex::new(std::collections::VecDeque::from([
+            NOW,
+            NOW,
+            NOW,
+            NOW + 10,
+            NOW + 400,
+        ]));
         let clock = || {
             times
                 .lock()
@@ -1855,12 +1853,14 @@ mod tests {
             times.lock().unwrap().is_empty(),
             "the clock was read once per answer"
         );
-        assert_eq!(server.requests().len(), 2);
+        assert_eq!(server.requests().len(), 4);
     }
 
     #[tokio::test]
     async fn nothing_is_returned_when_one_token_fails() {
         let server = bao(vec![
+            (200, String::new(), lookup_answer(WEB)),
+            (200, String::new(), lookup_answer(WEB)),
             (200, String::new(), secret(&[("a", "s3cr3t-first")])),
             (
                 503,
@@ -1871,7 +1871,10 @@ mod tests {
         .await;
         let r = refs(
             &server.address,
-            vec![wrap(&[("A", "a")]), token(wrap(&[("B", "b")]), "hvs.two")],
+            vec![
+                wrap(&[("A", "a")]),
+                token(wrap(&[("B", "b")]), "fake-wrap-two"),
+            ],
         );
         let failure = resolve_with(server.trust.clone(), &r, || NOW)
             .await
@@ -1885,7 +1888,7 @@ mod tests {
             )
         );
         assert!(!format!("{failure:?}").contains("s3cr3t-first"));
-        assert_eq!(server.requests().len(), 2);
+        assert_eq!(server.requests().len(), 4);
     }
 
     /// The `token` in a request's JSON body, if it has one.
@@ -1896,22 +1899,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn every_token_with_a_path_is_looked_up_before_any_is_unwrapped() {
+    async fn every_token_is_looked_up_before_any_is_unwrapped() {
         let server = bao(vec![
-            (200, String::new(), lookup_answer("secret/data/apps/web")),
+            (200, String::new(), lookup_answer(WEB)),
+            (200, String::new(), lookup_answer("secret/data/apps/pay")),
             (200, String::new(), secret(&[("password", "s3cr3t-db")])),
-            (200, String::new(), secret(&[("stripe_key", "sk-live-123")])),
+            (200, String::new(), secret(&[("stripe_key", "sk-fake-123")])),
         ])
         .await;
         let mut r = refs(
             &server.address,
             vec![
+                token(wrap(&[("DB_PASSWORD", "password")]), "fake-wrap-one"),
                 token(
-                    at_path(wrap(&[("DB_PASSWORD", "password")]), "secret/data/apps/web"),
-                    "hvs.one",
+                    at_path(wrap(&[("API_KEY", "stripe_key")]), "secret/data/apps/pay"),
+                    "fake-wrap-two",
                 ),
-                // From an older panel: no path, so no lookup.
-                token(wrap(&[("API_KEY", "stripe_key")]), "hvs.two"),
             ],
         );
         r.namespace = Some("team-a".into());
@@ -1920,25 +1923,31 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(got["DB_PASSWORD"], "s3cr3t-db");
-        assert_eq!(got["API_KEY"], "sk-live-123");
+        assert_eq!(got["API_KEY"], "sk-fake-123");
 
         let requests = server.requests();
-        assert_eq!(requests.len(), 3);
-        let lookup = &requests[0];
-        assert!(
-            lookup.starts_with("POST /v1/sys/wrapping/lookup HTTP/1.1\r\n"),
-            "{lookup}"
-        );
-        // The token is in the body, not signed in with.
-        assert_eq!(body_token(lookup).as_deref(), Some("hvs.one"));
-        assert!(!lookup.contains("X-Vault-Token"), "{lookup}");
-        assert!(lookup.contains("X-Vault-Namespace: team-a\r\n"));
-        for (request, token) in requests[1..].iter().zip(["hvs.one", "hvs.two"]) {
+        assert_eq!(requests.len(), 4);
+        let tokens = ["fake-wrap-one", "fake-wrap-two"];
+        for (lookup, token) in requests[..2].iter().zip(tokens) {
             assert!(
-                request.starts_with("POST /v1/sys/wrapping/unwrap HTTP/1.1\r\n"),
-                "{request}"
+                lookup.starts_with("POST /v1/sys/wrapping/lookup HTTP/1.1\r\n"),
+                "{lookup}"
             );
-            assert!(request.contains(&format!("X-Vault-Token: {token}\r\n")));
+            // The token is in the body, not signed in with.
+            assert_eq!(body_token(lookup).as_deref(), Some(token));
+            assert!(!lookup.contains("X-Vault-Token"), "{lookup}");
+        }
+        for (unwrap, token) in requests[2..].iter().zip(tokens) {
+            assert!(
+                unwrap.starts_with("POST /v1/sys/wrapping/unwrap HTTP/1.1\r\n"),
+                "{unwrap}"
+            );
+            assert!(unwrap.contains(&format!("X-Vault-Token: {token}\r\n")));
+        }
+        // An OpenBao Proxy with `require_request_header` lets both through.
+        for request in &requests {
+            assert!(request.contains("X-Vault-Request: true\r\n"), "{request}");
+            assert!(request.contains("X-Vault-Namespace: team-a\r\n"));
         }
     }
 
@@ -1955,11 +1964,11 @@ mod tests {
             vec![
                 token(
                     at_path(wrap(&[("A", "a")]), "secret/data/apps/web"),
-                    "hvs.one",
+                    "fake-wrap-one",
                 ),
                 token(
                     at_path(wrap(&[("B", "b")]), "secret/data/apps/billing"),
-                    "hvs.two",
+                    "fake-wrap-two",
                 ),
             ],
         );
@@ -2076,7 +2085,7 @@ mod tests {
             failure.message
         );
         assert_eq!(server.requests().len(), 1);
-        assert!(!format!("{failure:?}").contains("hvs.wrapping-token"));
+        assert!(!format!("{failure:?}").contains("fake-wrapping-token"));
     }
 
     #[tokio::test]
@@ -2085,7 +2094,11 @@ mod tests {
             r#"{{"data":{{"data":{{"a":"{}"}}}}}}"#,
             "x".repeat(2 * MAX_BODY)
         );
-        let server = bao(vec![(200, String::new(), huge.into_bytes())]).await;
+        let server = bao(vec![
+            (200, String::new(), lookup_answer(WEB)),
+            (200, String::new(), huge.into_bytes()),
+        ])
+        .await;
         let r = refs(&server.address, vec![wrap(&[("A", "a")])]);
         let failure = resolve_with(server.trust.clone(), &r, || NOW)
             .await

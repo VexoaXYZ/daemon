@@ -108,7 +108,7 @@ token, and sends the tokens:
   the key in the secret.
 - `expires_at` is in Unix seconds: `creation_time` plus `ttl` from the
   `wrap_info` OpenBao answered the panel with.
-- `path` is optional: the API path the panel asked OpenBao to read to make
+- `path` is required: the API path the panel asked OpenBao to read to make
   the token (like `secret/data/apps/web`, without `/v1/`, a leading slash
   or the namespace). It must come from the panel's own request, never from
   `creation_path` in OpenBao's answer: a tampered answer would then bring
@@ -118,28 +118,30 @@ token, and sends the tokens:
   `env` both. Setting names are letters, digits and underscores; keys are
   letters, digits, `.`, `_` and `-`.
 
-A daemon that can do this says `"deploy_secrets": true` in its hello. One
-that doesn't would ignore `secrets` and deploy without those settings, so
-the panel only sends them to a daemon that says so. A daemon that checks
-`path` also says `"deploy_secrets_path": true`. One that doesn't ignores
-`path` and unwraps without asking where the token was made, so the panel
-can send it to either, but only one that says so checks it.
+A daemon that can do this says `"deploy_secrets": true` in its hello, and
+`"deploy_secrets_path": true` for the path check. One that doesn't would
+ignore `secrets` and deploy without those settings, so the panel only sends
+them to a daemon that says so. The daemon needs panel v3.10.0 or later,
+which sends `path` with every wrap to a daemon that says both: a wrap
+without one is refused before anything is called, with a message to update
+the panel, and so is a `secrets` with no wraps or a wrap that fills no
+setting. A deploy with no secret settings leaves `secrets` out.
 
 Before anything is snapshotted or built, in the `env` phase, the daemon checks
-all of the above. Then, for each token with a `path`, it asks OpenBao where
-the token was made (`POST {address}/v1/sys/wrapping/lookup`, the token in
-the body, with no sign-in; this doesn't use the token up). It stops the
-deploy, with nothing unwrapped, when the `creation_path` OpenBao answers
+all of the above. Then, for each token, it asks OpenBao where the token was
+made (`POST {address}/v1/sys/wrapping/lookup`, the token in the body, with
+no sign-in; this doesn't use the token up). Only a 2xx whose
+`data.creation_path` is exactly `path` goes on. It stops the deploy, with
+nothing unwrapped, when the `creation_path` OpenBao answers
 with isn't exactly `path` (OpenBao gives it without the namespace, so
 `path` leaves it out too), when it gives none, when the token was made by
 `sys/wrapping/wrap` (which wraps whatever it is given, not a secret OpenBao
 read), or when the lookup fails. Every token is looked up before any is
-unwrapped, so a token made elsewhere leaves the others unused. A token
-without `path` isn't looked up, as before, unless it looks run out
-(below). Then it unwraps each token once
+unwrapped, so a token made elsewhere leaves the others unused. Then it unwraps each token once
 (`POST {address}/v1/sys/wrapping/unwrap`, the token in `X-Vault-Token`) and
 adds the values to the deploy's settings. Those two routes on that address
-are all it calls. A redirect is never followed: a standby node of a cluster
+are all it calls, both with `X-Vault-Request: true`, so an OpenBao Proxy
+with `require_request_header` lets them through. A redirect is never followed: a standby node of a cluster
 answers with one (HTTP 307), and the deploy stops there with a message
 saying so, so the token never goes anywhere else. Each call gives up after
 15 seconds, and an answer over 1 MiB is refused. The tokens are unwrapped
@@ -156,8 +158,7 @@ naming the host and the settings, never a value.
 
 A token can be unwrapped once and runs out at `expires_at`. One that ran out
 more than 30 seconds (a margin for the clocks being apart) before the deploy
-started, by this machine's clock, is looked up first, with or without a
-`path`: this machine's clock may be ahead, and a lookup doesn't use the
+started, by this machine's clock, is looked up all the same: this machine's clock may be ahead, and a lookup doesn't use the
 token up. When OpenBao still has it, it is unwrapped. When OpenBao says it
 doesn't, that is sorted as below, by OpenBao's `Date`. When OpenBao can't be
 reached or answers anything else, the deploy fails in the `env` phase with
