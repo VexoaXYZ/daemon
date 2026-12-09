@@ -119,17 +119,25 @@ async fn take_in_secrets(
 
 /// The event for a one-time token OpenBao turned down before it ran out:
 /// someone else unwrapped it first, so the panel can show it apart from
-/// a failed deploy. It names the settings, never a value or a token.
-fn secret_token_used(service: &str, host: &str, settings: &[String]) -> daemon_protocol::Event {
+/// a failed deploy. The detail and the action are the deploy's own, so
+/// they say when this machine's clock may be the cause instead. It names
+/// the settings, never a value or a token.
+fn secret_token_used(
+    service: &str,
+    host: &str,
+    settings: &[String],
+    failure: &Failure,
+) -> daemon_protocol::Event {
     daemon_protocol::Event {
         kind: daemon_protocol::EventKind::SecretTokenUsed,
         severity: daemon_protocol::Severity::Warning,
         summary: format!(
-            "A one-time OpenBao token for {} was already used before this machine could unwrap it",
+            "A one-time OpenBao token for {} was turned down before it ran out",
             settings.join(", ")
         ),
         detail: Some(format!(
-            "OpenBao at {host} turned the token down before it ran out, so something else unwrapped it first. The deploy of {service} stopped before anything was built."
+            "{}. The deploy of {service} stopped before anything was built.",
+            failure.message
         )),
         service: Some(service.to_string()),
         data: [
@@ -138,9 +146,7 @@ fn secret_token_used(service: &str, host: &str, settings: &[String]) -> daemon_p
         ]
         .into_iter()
         .collect(),
-        suggested_action: Some(
-            "Look in OpenBao's audit log for who unwrapped it, then deploy again.".into(),
-        ),
+        suggested_action: failure.next_step.clone(),
     }
 }
 
@@ -901,8 +907,13 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
                     Ok(values) => take_in_secrets(&ctx.progress, &mut spec, values).await,
                     Err(unresolved) => {
                         if !unresolved.used.is_empty() {
-                            app.raise(secret_token_used(&spec.service, &host, &unresolved.used))
-                                .await;
+                            app.raise(secret_token_used(
+                                &spec.service,
+                                &host,
+                                &unresolved.used,
+                                &unresolved.failure,
+                            ))
+                            .await;
                         }
                         grant.finish(&Err(unresolved.failure.clone()), None);
                         return Err(unresolved.failure);
@@ -2171,16 +2182,30 @@ mod secret_tests {
 
     #[test]
     fn the_used_token_event_names_settings_and_never_a_token() {
+        let failure = daemon_jobs::Failure::new(
+            "env",
+            "OpenBao at bao.example.com:8200 turned down the one-time token for API_KEY, DB_PASSWORD before it ran out by this machine's clock: something else unwrapped it first, or this machine's clock is behind",
+        )
+        .with_next_step("Look in OpenBao's audit log for who unwrapped it.");
         let event = super::secret_token_used(
             "web",
             "bao.example.com:8200",
             &["API_KEY".to_string(), "DB_PASSWORD".to_string()],
+            &failure,
         );
         assert_eq!(event.kind, daemon_protocol::EventKind::SecretTokenUsed);
         assert_eq!(event.service.as_deref(), Some("web"));
         assert_eq!(event.data["settings"], "API_KEY,DB_PASSWORD");
         assert_eq!(event.data["host"], "bao.example.com:8200");
         assert!(event.summary.contains("API_KEY, DB_PASSWORD"));
+        // The deploy's own words, clock and all.
+        assert!(event.detail.as_deref().is_some_and(
+            |d| d.contains("or this machine's clock is behind. The deploy of web stopped")
+        ));
+        assert_eq!(
+            event.suggested_action.as_deref(),
+            Some("Look in OpenBao's audit log for who unwrapped it.")
+        );
         let wire = serde_json::to_value(&event).unwrap();
         assert_eq!(wire["kind"], "secret_token_used");
     }

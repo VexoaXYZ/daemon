@@ -58,6 +58,12 @@ pub struct Hello {
     /// panel only sends it when this is true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deploy_secrets: Option<bool>,
+    /// Whether a wrap's `path` is checked before its token is unwrapped:
+    /// OpenBao is asked where the token was made (`sys/wrapping/lookup`),
+    /// and a token made anywhere else is refused. Missing from daemons
+    /// that would ignore `path` and unwrap without asking.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deploy_secrets_path: Option<bool>,
 }
 
 /// What the panel decides for a machine: each one present is applied and
@@ -1669,6 +1675,13 @@ pub struct SecretWrap {
     /// worth an event of its own; after it, it only ran out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<i64>,
+    /// The API path the panel read to make the token, like
+    /// `secret/data/apps/web`: the `creation_path` from the `wrap_info`
+    /// OpenBao answered it with. When it's given, OpenBao is asked where
+    /// the token was made before it is unwrapped, and anything else is
+    /// refused. Missing, the token is unwrapped without asking, as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
     pub env: BTreeMap<String, String>,
 }
 
@@ -1996,7 +2009,23 @@ mod tests {
         assert_eq!(secrets.wraps[0].token, WrapToken("hvs.wrap-one".into()));
         assert_eq!(secrets.wraps[0].expires_at, Some(1796547900));
         assert_eq!(secrets.wraps[0].env["DB_PASSWORD"], "password");
+        assert_eq!(secrets.wraps[0].path, None, "no path from older panels");
         assert!(!format!("{spec:?}").contains("hvs.wrap-one"));
+
+        // A wrap can name the path it was made for, and is sent back with it.
+        let with_path: SecretWrap = serde_json::from_value(serde_json::json!({
+            "token": "hvs.wrap-two",
+            "path": "secret/data/apps/web",
+            "env": {"API_KEY": "stripe_key"},
+        }))
+        .unwrap();
+        assert_eq!(with_path.path.as_deref(), Some("secret/data/apps/web"));
+        let sent = serde_json::to_value(&with_path).unwrap();
+        assert_eq!(sent["path"], "secret/data/apps/web");
+        assert!(serde_json::to_value(&secrets.wraps[0])
+            .unwrap()
+            .get("path")
+            .is_none());
 
         // A deploy without any is sent, and read, as before.
         let plain: DeploySpec =
@@ -2006,6 +2035,32 @@ mod tests {
             .unwrap()
             .get("secrets")
             .is_none());
+    }
+
+    #[test]
+    fn a_hello_says_whether_wrap_paths_are_checked() {
+        let facts = serde_json::to_value(MachineFacts::default()).unwrap();
+        let older: Hello = serde_json::from_value(serde_json::json!({
+            "machine_id": "m", "daemon_version": "1.0.0", "daemon_commit": "abc",
+            "channel": "stable", "supported_majors": [1], "facts": facts,
+            "pinned_version": null, "deploy_secrets": true,
+        }))
+        .unwrap();
+        assert_eq!(older.deploy_secrets, Some(true));
+        assert_eq!(older.deploy_secrets_path, None);
+        assert!(serde_json::to_value(&older)
+            .unwrap()
+            .get("deploy_secrets_path")
+            .is_none());
+
+        let newer = Hello {
+            deploy_secrets_path: Some(true),
+            ..older
+        };
+        assert_eq!(
+            serde_json::to_value(&newer).unwrap()["deploy_secrets_path"],
+            true
+        );
     }
 
     #[test]
