@@ -1587,6 +1587,10 @@ pub struct VolumeMount {
     pub name: String,
     /// An absolute path in the container.
     pub path: String,
+    /// Mounted read-only (`:ro`): copies of the app can share it, so an app
+    /// whose volumes are all read-only can be scaled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
 }
 
 /// Limits on what an app's container may use.
@@ -2161,6 +2165,29 @@ mod tests {
         let plain = serde_json::json!({"type": "upstreams", "service": "shop", "remote": ["10.64.3.3:23104"]});
         let job: Job = serde_json::from_value(plain.clone()).unwrap();
         assert_eq!(serde_json::to_value(&job).unwrap(), plain);
+    }
+
+    #[test]
+    fn a_volume_can_be_read_only_and_one_without_it_is_written_as_before() {
+        let plain = serde_json::json!({"name": "data", "path": "/data"});
+        let volume: VolumeMount = serde_json::from_value(plain.clone()).unwrap();
+        assert!(!volume.read_only);
+        assert_eq!(serde_json::to_value(&volume).unwrap(), plain);
+
+        let raw = serde_json::json!({
+            "type": "deploy", "service": "web", "commit": "abc",
+            "volumes": [{"name": "assets", "path": "/assets", "read_only": true}, {"name": "data", "path": "/data"}],
+        });
+        let job: Job = serde_json::from_value(raw.clone()).unwrap();
+        let Job::Deploy(spec) = &job else {
+            panic!("not a deploy");
+        };
+        assert!(spec.volumes[0].read_only);
+        assert!(!spec.volumes[1].read_only);
+        assert_eq!(
+            serde_json::to_value(&job).unwrap()["volumes"],
+            raw["volumes"]
+        );
     }
 
     #[test]

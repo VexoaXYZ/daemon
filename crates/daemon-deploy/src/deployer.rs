@@ -1155,7 +1155,14 @@ impl Deployer {
         for (volume, path) in &volumes {
             container::ensure_volume(volume, service).await?;
             progress
-                .line(format!("{path} is kept in volume {volume} between deploys"))
+                .line(if container::read_only(path) {
+                    format!(
+                        "{} is volume {volume}, mounted read-only",
+                        container::folder(path)
+                    )
+                } else {
+                    format!("{path} is kept in volume {volume} between deploys")
+                })
                 .await;
         }
 
@@ -1252,8 +1259,9 @@ impl Deployer {
 
         // Copies: as many as asked for, else as many as the live release
         // runs, so a deploy never scales an app down. Only an app the proxy
-        // serves, with a health check and no data on the machine, runs more
-        // than one; the rest run once, as before.
+        // serves, with a health check and no data on the machine it writes
+        // to, runs more than one; the rest run once, as before. Read-only
+        // volumes are mounted in every copy.
         let replicas = spec
             .replicas
             .or_else(|| previous.filter(|p| !p.is_compose()).map(Release::replicas))
@@ -1270,7 +1278,7 @@ impl Deployer {
                 Some("it has no health check")
             } else if !proxied {
                 Some("no reverse proxy serves its domains")
-            } else if !volumes.is_empty() {
+            } else if volumes.iter().any(|(_, path)| !container::read_only(path)) {
                 Some("it keeps data in volumes, which copies would share")
             } else {
                 None

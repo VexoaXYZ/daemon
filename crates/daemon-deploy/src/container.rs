@@ -290,6 +290,7 @@ pub fn check_volumes(volumes: &[daemon_protocol::VolumeMount]) -> Result<(), Fai
 
 /// Every volume a release mounts, as (volume, folder): the folders the
 /// image declares, then the app's own, which win where both name a folder.
+/// A read-only one's folder ends in `:ro`, as `docker run -v` takes it.
 pub fn with_app_volumes(
     service: &str,
     declared: Vec<(String, String)>,
@@ -298,9 +299,14 @@ pub fn with_app_volumes(
     let own: Vec<(String, String)> = own
         .iter()
         .map(|v| {
+            let path = v.path.trim_end_matches('/');
             (
                 app_volume_name(service, &v.name),
-                v.path.trim_end_matches('/').to_string(),
+                if v.read_only {
+                    format!("{path}{READ_ONLY}")
+                } else {
+                    path.to_string()
+                },
             )
         })
         .collect();
@@ -308,11 +314,24 @@ pub fn with_app_volumes(
         .into_iter()
         .filter(|(_, path)| {
             let path = path.trim_end_matches('/');
-            !own.iter().any(|(_, p)| p == path)
+            !own.iter().any(|(_, p)| folder(p) == path)
         })
         .collect();
     all.extend(own);
     all
+}
+
+/// What a mount's folder ends in when it's read-only.
+pub const READ_ONLY: &str = ":ro";
+
+/// Whether a (volume, folder) mount is read-only.
+pub fn read_only(folder: &str) -> bool {
+    folder.ends_with(READ_ONLY)
+}
+
+/// A mount's folder without `:ro`.
+pub fn folder(path: &str) -> &str {
+    path.strip_suffix(READ_ONLY).unwrap_or(path)
 }
 
 const BUILD_NEXT_STEP: &str = "Fix the build locally, push, and redeploy.";
@@ -2086,7 +2105,57 @@ mod tests {
         daemon_protocol::VolumeMount {
             name: name.into(),
             path: path.into(),
+            read_only: false,
         }
+    }
+
+    #[test]
+    fn a_read_only_volume_is_mounted_with_ro_and_still_wins_its_folder() {
+        let declared = vec![
+            ("serveros-shop_assets".to_string(), "/assets".to_string()),
+            ("serveros-shop_cache".to_string(), "/cache".to_string()),
+        ];
+        let own = [
+            daemon_protocol::VolumeMount {
+                read_only: true,
+                ..mount("assets", "/assets/")
+            },
+            mount("uploads", "/uploads"),
+        ];
+        let all = with_app_volumes("shop", declared, &own);
+        assert_eq!(
+            all,
+            [
+                ("serveros-shop_cache".to_string(), "/cache".to_string()),
+                ("serveros-shop-assets".to_string(), "/assets:ro".to_string()),
+                ("serveros-shop-uploads".to_string(), "/uploads".to_string()),
+            ]
+        );
+        let read_only: Vec<bool> = all.iter().map(|(_, p)| read_only(p)).collect();
+        assert_eq!(read_only, [false, true, false]);
+        assert_eq!(folder("/assets:ro"), "/assets");
+        assert_eq!(folder("/uploads"), "/uploads");
+
+        let env = EnvPlan::default();
+        let run = RunSpec {
+            name: "serveros-shop-abc",
+            image: "serveros-shop:abc",
+            service: "shop",
+            env: &env,
+            env_file: None,
+            volumes: &all,
+            network: None,
+            log_rotation: false,
+        };
+        let args = run.common_args();
+        assert!(
+            args.contains(&"serveros-shop-assets:/assets:ro".to_string()),
+            "{args:?}"
+        );
+        assert!(
+            args.contains(&"serveros-shop-uploads:/uploads".to_string()),
+            "{args:?}"
+        );
     }
 
     #[test]

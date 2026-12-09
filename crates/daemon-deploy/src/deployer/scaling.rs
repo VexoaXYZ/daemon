@@ -250,8 +250,12 @@ pub struct Running {
     /// The app's own settings: the container's, less what its image sets
     /// to the same value.
     pub env: BTreeMap<String, String>,
-    /// Folders kept in volumes or bind mounts, as `kind source:path`.
+    /// Folders it writes to in volumes or bind mounts, as
+    /// `kind source:path`.
     pub mounts: Vec<String>,
+    /// Every volume and bind mount, as (source, folder) with `:ro` on a
+    /// read-only one, to mount the same in a copy.
+    pub volumes: Vec<(String, String)>,
     /// The shared network it's on, if any.
     pub network: Option<String>,
     pub limits: ResourceLimits,
@@ -290,6 +294,23 @@ struct InspectedMount {
     source: String,
     #[serde(rename = "Destination")]
     destination: String,
+    /// Missing reads as writable.
+    #[serde(rename = "RW", default = "writable")]
+    rw: bool,
+}
+
+fn writable() -> bool {
+    true
+}
+
+impl InspectedMount {
+    fn source(&self) -> &str {
+        if self.name.is_empty() {
+            &self.source
+        } else {
+            &self.name
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -332,13 +353,20 @@ pub fn parse_running(container_json: &str, image_env_json: &str) -> Option<Runni
     let mounts = inspected
         .mounts
         .iter()
+        .filter(|m| m.rw)
+        .map(|m| format!("{} {}:{}", m.kind, m.source(), m.destination))
+        .collect();
+    let volumes = inspected
+        .mounts
+        .iter()
+        .filter(|m| matches!(m.kind.as_str(), "volume" | "bind") && !m.source().is_empty())
         .map(|m| {
-            let source = if m.name.is_empty() {
-                &m.source
+            let folder = if m.rw {
+                m.destination.clone()
             } else {
-                &m.name
+                format!("{}{}", m.destination, container::READ_ONLY)
             };
-            format!("{} {source}:{}", m.kind, m.destination)
+            (m.source().to_string(), folder)
         })
         .collect();
     let network = inspected
@@ -359,6 +387,7 @@ pub fn parse_running(container_json: &str, image_env_json: &str) -> Option<Runni
         },
         env,
         mounts,
+        volumes,
         network,
         limits: ResourceLimits {
             cpu_millis,
@@ -746,8 +775,8 @@ impl Deployer {
     }
 
     /// A copy plan for `release`, from its running container: refused for
-    /// an app that keeps data in volumes or bind mounts, since copies would
-    /// share it.
+    /// an app that writes data to volumes or bind mounts, since copies would
+    /// share it. Read-only ones are mounted in each copy.
     async fn plan_from_running(
         &self,
         service: &str,
@@ -812,7 +841,7 @@ impl Deployer {
             image: &running.image,
             env: &env,
             env_file: env_file.as_deref(),
-            volumes: &[],
+            volumes: &running.volumes,
             network: running.network.as_deref(),
             container_port,
             limits,
@@ -1182,7 +1211,7 @@ impl Deployer {
                 image: &running.image,
                 env: &env,
                 env_file: env_file.as_deref(),
-                volumes: &[],
+                volumes: &running.volumes,
                 network: running.network.as_deref(),
                 container_port,
                 limits,
@@ -2624,6 +2653,7 @@ mod tests {
         assert_eq!(running.limits.cpu_millis, Some(500));
         assert_eq!(running.limits.memory_mb, Some(256));
         assert!(running.mounts.is_empty());
+        assert!(running.volumes.is_empty());
 
         let with_data = r#"[{
             "Config": {"Image": "x", "Env": null},
@@ -2642,6 +2672,48 @@ mod tests {
         );
         assert_eq!(running.network, None);
         assert!(running.limits.is_empty());
+        assert_eq!(
+            running.volumes,
+            vec![
+                ("serveros-shop-data".to_string(), "/data".to_string()),
+                ("/srv/uploads".to_string(), "/uploads".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn read_only_mounts_never_stop_a_copy_and_are_mounted_read_only_in_it() {
+        let read_only = r#"[{
+            "Config": {"Image": "x", "Env": null},
+            "Mounts": [
+                {"Type": "volume", "Name": "serveros-shop-assets", "Source": "/var/lib/docker/volumes/x", "Destination": "/assets", "RW": false},
+                {"Type": "bind", "Source": "/srv/config", "Destination": "/etc/app", "RW": false}
+            ],
+            "HostConfig": {},
+            "NetworkSettings": {"Networks": {"bridge": {}}}
+        }]"#;
+        let running = parse_running(read_only, "null").unwrap();
+        assert!(running.mounts.is_empty());
+        assert_eq!(
+            running.volumes,
+            vec![
+                ("serveros-shop-assets".to_string(), "/assets:ro".to_string()),
+                ("/srv/config".to_string(), "/etc/app:ro".to_string()),
+            ]
+        );
+
+        let mixed = r#"[{
+            "Config": {"Image": "x", "Env": null},
+            "Mounts": [
+                {"Type": "volume", "Name": "serveros-shop-assets", "Destination": "/assets", "RW": false},
+                {"Type": "volume", "Name": "serveros-shop-data", "Destination": "/data", "RW": true}
+            ],
+            "HostConfig": {},
+            "NetworkSettings": {"Networks": {"bridge": {}}}
+        }]"#;
+        let running = parse_running(mixed, "null").unwrap();
+        assert_eq!(running.mounts, vec!["volume serveros-shop-data:/data"]);
+        assert_eq!(running.volumes.len(), 2);
     }
 
     #[test]
