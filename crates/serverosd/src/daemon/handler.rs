@@ -60,6 +60,7 @@ impl Handler for JobHandler {
                 .into_iter()
                 .filter(|t| !t.is_empty())
                 .collect(),
+            Job::Upstreams { env, .. } => job_env_secrets(env),
             _ => Vec::new(),
         }
     }
@@ -70,6 +71,17 @@ impl Handler for JobHandler {
             _ => daemon_core::redact::long_values(self.known_secrets(job)),
         }
     }
+}
+
+/// An edge job's secrets (its Origin CA certificate and key, a DNS
+/// provider's token), as sent and as used (trimmed): never kept in the job
+/// recorded in state.db, nor logged.
+fn job_env_secrets(env: &daemon_protocol::JobSecrets) -> Vec<String> {
+    env.0
+        .values()
+        .flat_map(|v| [v.clone(), v.trim().to_string()])
+        .filter(|v| !v.is_empty())
+        .collect()
 }
 
 /// A deploy's settings (the app's and its build's), repository token and
@@ -2311,6 +2323,40 @@ fn set_manual(
 #[cfg(test)]
 mod secret_tests {
     use super::deploy_secrets;
+
+    #[test]
+    fn an_edge_jobs_certificate_and_key_are_secrets() {
+        let job: daemon_protocol::Job = serde_json::from_value(serde_json::json!({
+            "type": "upstreams", "service": "shop", "edge": true,
+            "domains": ["shop.example.com"], "remote": ["10.64.3.3:23104"],
+            "tls_mode": "origin_ca",
+            "env": {
+                "SERVEROS_ORIGIN_CERT": "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n",
+                "SERVEROS_ORIGIN_KEY": "-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----\n",
+                "EMPTY": "",
+            },
+        }))
+        .unwrap();
+        let daemon_protocol::Job::Upstreams { env, .. } = &job else {
+            panic!("not upstreams");
+        };
+        let secrets = super::job_env_secrets(env);
+        for value in env.0.values().filter(|v| !v.is_empty()) {
+            // As sent, which is how the recorded job holds it, and trimmed.
+            assert!(secrets.contains(value), "{value}");
+            assert!(secrets.contains(&value.trim().to_string()), "{value}");
+        }
+        assert!(!secrets.iter().any(String::is_empty));
+        // A plain upstreams job has none.
+        let plain: daemon_protocol::Job = serde_json::from_value(serde_json::json!({
+            "type": "upstreams", "service": "shop", "remote": ["10.64.3.3:23104"],
+        }))
+        .unwrap();
+        let daemon_protocol::Job::Upstreams { env, .. } = &plain else {
+            panic!("not upstreams");
+        };
+        assert!(super::job_env_secrets(env).is_empty());
+    }
 
     #[test]
     fn a_snapshot_in_the_result_keeps_no_known_value_in_its_name() {
