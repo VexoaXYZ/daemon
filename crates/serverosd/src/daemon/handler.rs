@@ -2324,38 +2324,192 @@ fn set_manual(
 mod secret_tests {
     use super::deploy_secrets;
 
-    #[test]
-    fn an_edge_jobs_certificate_and_key_are_secrets() {
+    const EDGE_TOKEN: &str = "cfut_edgeToken0123456789abcdefXYZ";
+    const EDGE_CERT_BODY: &str = "MIIDedgeCertificateBodyLine0123456789abcdef";
+    const EDGE_KEY_BODY: [&str; 2] = [
+        "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjEdgeKeyLineOne",
+        "EdgeKeyLineTwo0123456789abcdefABCDEF0123456789",
+    ];
+
+    fn edge_cert() -> String {
+        format!("-----BEGIN CERTIFICATE-----\n{EDGE_CERT_BODY}\n-----END CERTIFICATE-----\n")
+    }
+
+    fn edge_key() -> String {
+        let [one, two] = EDGE_KEY_BODY;
+        format!("-----BEGIN PRIVATE KEY-----\n{one}\n{two}\n-----END PRIVATE KEY-----\n")
+    }
+
+    /// The real handler, plus what a proxy that turned them down might
+    /// print: the token and certificate in a line, the token in the error.
+    struct EchoingEdge(super::JobHandler);
+
+    impl daemon_jobs::Handler for EchoingEdge {
+        fn handle(&self, ctx: daemon_jobs::JobContext) -> daemon_jobs::HandlerFuture {
+            let progress = ctx.progress.clone();
+            let real = self.0.handle(ctx);
+            Box::pin(async move {
+                progress
+                    .line(format!("proxy: token {EDGE_TOKEN} refused"))
+                    .await;
+                progress
+                    .line(format!("proxy: bad certificate {}", edge_cert()))
+                    .await;
+                real.await.map_err(|f| {
+                    daemon_jobs::Failure::new(
+                        f.phase,
+                        format!("{} (proxy: token {EDGE_TOKEN} refused)", f.message),
+                    )
+                })
+            })
+        }
+
+        fn known_secrets(&self, job: &daemon_protocol::Job) -> Vec<String> {
+            self.0.known_secrets(job)
+        }
+
+        fn log_secrets(&self, job: &daemon_protocol::Job) -> Vec<String> {
+            self.0.log_secrets(job)
+        }
+    }
+
+    /// An edge job run as the daemon runs it: the real handler on a real
+    /// `App` (in a temporary folder), through the runner. It stops at the
+    /// project network check, before anything on the machine changes.
+    #[tokio::test]
+    async fn an_edge_jobs_certificate_key_and_token_never_reach_state_db_or_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = daemon_core::Paths::under(dir.path());
+        for (owned, _) in paths.owned_directories() {
+            std::fs::create_dir_all(owned).unwrap();
+        }
+        let state = std::sync::Arc::new(daemon_state::State::in_memory().unwrap());
+        let audit =
+            std::sync::Arc::new(daemon_audit::AuditLog::open(&paths.actions_log()).unwrap());
+        let broker = std::sync::Arc::new(daemon_capability::Broker::new(
+            std::sync::Arc::clone(&audit),
+            Default::default(),
+        ));
+        let (outbound, _outbound_rx) = tokio::sync::mpsc::channel(64);
+        let app = std::sync::Arc::new(super::App::new(
+            paths.clone(),
+            daemon_core::Config::new("api.serveros.com", "mch_1"),
+            daemon_core::BuildInfo::current(),
+            std::sync::Arc::clone(&state),
+            audit,
+            broker,
+            daemon_identity::Identity {
+                key_pem: String::new(),
+                cert_pem: String::new(),
+                ca_pem: String::new(),
+            },
+            outbound,
+            daemon_selfupdate::RollbackGuard {
+                binary: paths.binary.clone(),
+                state_dir: paths.state_dir.clone(),
+            },
+            None,
+        ));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+        let runner = daemon_jobs::Runner::new(
+            std::sync::Arc::clone(&state),
+            std::sync::Arc::new(EchoingEdge(super::JobHandler {
+                app: std::sync::Arc::clone(&app),
+            })),
+            tx,
+            std::time::Duration::from_secs(5),
+        );
         let job: daemon_protocol::Job = serde_json::from_value(serde_json::json!({
             "type": "upstreams", "service": "shop", "edge": true,
             "domains": ["shop.example.com"], "remote": ["10.64.3.3:23104"],
             "tls_mode": "origin_ca",
             "env": {
-                "SERVEROS_ORIGIN_CERT": "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n",
-                "SERVEROS_ORIGIN_KEY": "-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----\n",
-                "EMPTY": "",
+                "SERVEROS_ORIGIN_CERT": edge_cert(),
+                "SERVEROS_ORIGIN_KEY": edge_key(),
+                // As pasted, newline and all: scrubbed as sent and trimmed.
+                "CLOUDFLARE_API_TOKEN": format!("{EDGE_TOKEN}\n"),
             },
         }))
         .unwrap();
-        let daemon_protocol::Job::Upstreams { env, .. } = &job else {
-            panic!("not upstreams");
-        };
-        let secrets = super::job_env_secrets(env);
-        for value in env.0.values().filter(|v| !v.is_empty()) {
-            // As sent, which is how the recorded job holds it, and trimmed.
-            assert!(secrets.contains(value), "{value}");
-            assert!(secrets.contains(&value.trim().to_string()), "{value}");
+        let id = uuid::Uuid::new_v4();
+        runner
+            .submit(
+                id,
+                daemon_protocol::Command {
+                    actor: daemon_protocol::Actor {
+                        kind: daemon_protocol::ActorKind::User,
+                        name: "someone".into(),
+                        id: None,
+                        via: None,
+                        client: None,
+                        tool: None,
+                        call: None,
+                    },
+                    confirmed: true,
+                    timeout_secs: None,
+                    job,
+                },
+            )
+            .await;
+        let mut sent = Vec::new();
+        while let Some(update) = rx.recv().await {
+            sent.extend(update.log);
+            if let Some(error) = &update.error {
+                sent.push(serde_json::to_string(error).unwrap());
+            }
+            if update.state.is_terminal() {
+                assert_eq!(update.state, daemon_protocol::JobState::Failed);
+                break;
+            }
         }
-        assert!(!secrets.iter().any(String::is_empty));
-        // A plain upstreams job has none.
-        let plain: daemon_protocol::Job = serde_json::from_value(serde_json::json!({
-            "type": "upstreams", "service": "shop", "remote": ["10.64.3.3:23104"],
-        }))
-        .unwrap();
-        let daemon_protocol::Job::Upstreams { env, .. } = &plain else {
-            panic!("not upstreams");
-        };
-        assert!(super::job_env_secrets(env).is_empty());
+
+        let record = state.job(id).unwrap().unwrap();
+        let error = record.error.clone().unwrap_or_default();
+        // The real handler ran, and stopped where it should.
+        assert!(
+            error.contains("isn't another machine on this machine's project network"),
+            "{error}"
+        );
+        let actions = std::fs::read_to_string(paths.actions_log()).unwrap();
+        let never = [
+            EDGE_TOKEN,
+            EDGE_CERT_BODY,
+            EDGE_KEY_BODY[0],
+            EDGE_KEY_BODY[1],
+        ];
+        for secret in never {
+            assert!(
+                !record.payload.contains(secret),
+                "{secret} in {}",
+                record.payload
+            );
+            assert!(!record.log.contains(secret), "{secret} in {}", record.log);
+            assert!(!error.contains(secret), "{secret} in {error}");
+            assert!(
+                !sent.iter().any(|l| l.contains(secret)),
+                "{secret} in {sent:?}"
+            );
+            assert!(!actions.contains(secret), "{secret} in {actions}");
+        }
+        // What the job was is still there to read.
+        for kept in [
+            "\"service\":\"shop\"",
+            "shop.example.com",
+            "10.64.3.3:23104",
+            "\"tls_mode\":\"origin_ca\"",
+            "SERVEROS_ORIGIN_KEY",
+        ] {
+            assert!(
+                record.payload.contains(kept),
+                "{kept} not in {}",
+                record.payload
+            );
+        }
+        assert!(
+            record.log.contains("proxy: token [redacted] refused"),
+            "{}",
+            record.log
+        );
     }
 
     #[test]
