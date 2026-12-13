@@ -125,6 +125,13 @@ pub enum DeployOp {
         host: String,
         settings: Vec<String>,
     },
+    /// Running the panel's build script for an app that runs somewhere
+    /// else, in a throwaway container from `image`, in `workspace`.
+    ServerlessBuild {
+        run: String,
+        image: String,
+        workspace: PathBuf,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -198,6 +205,7 @@ impl Operation {
                 DeployOp::Scale { .. } => "deploy.scale",
                 DeployOp::Release { .. } => "deploy.release",
                 DeployOp::ReadSecrets { .. } => "deploy.secrets",
+                DeployOp::ServerlessBuild { .. } => "deploy.serverless_build",
             },
             Operation::Data(d) => match d {
                 DataOp::Snapshot { .. } => "backup.create",
@@ -275,6 +283,7 @@ impl Operation {
                     host,
                     settings,
                 } => format!("{service} {} from {host}", settings.join(",")),
+                DeployOp::ServerlessBuild { run, image, .. } => format!("{run} {image}"),
             },
             Operation::Data(d) => match d {
                 DataOp::Snapshot { service } | DataOp::UploadSnapshot { service } => {
@@ -350,6 +359,7 @@ impl Operation {
             Operation::Deploy(DeployOp::Build { workspace, .. }) => Some(workspace),
             Operation::Deploy(DeployOp::WriteEnvFile { path, .. }) => Some(path),
             Operation::Deploy(DeployOp::Release { path, .. }) => Some(path),
+            Operation::Deploy(DeployOp::ServerlessBuild { workspace, .. }) => Some(workspace),
             Operation::Data(DataOp::Browse { path })
             | Operation::Data(DataOp::ReadFile { path })
             | Operation::Data(DataOp::WriteFile { path })

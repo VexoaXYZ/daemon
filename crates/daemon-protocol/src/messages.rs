@@ -1105,6 +1105,14 @@ pub enum Job {
         #[serde(default)]
         allow_hosts: Vec<String>,
     },
+    /// A build of an app that runs somewhere else (Cloudflare Workers, AWS
+    /// Lambda, a static site on Cloudflare or S3): the panel's script runs
+    /// in a throwaway container, in a fresh clone of the repository, and
+    /// builds and uploads the app itself. The daemon only runs it, streams
+    /// its output into the log and hands back what it left in
+    /// `/work/out/result.json`. The clone is the daemon's, so the
+    /// repository's token never enters the container.
+    ServerlessBuild(ServerlessBuildSpec),
     /// A query against a database the machine runs itself (PostgreSQL,
     /// MySQL or MariaDB as a systemd unit), for the panel's Database tab.
     /// The daemon runs the client with fixed arguments, and the query only
@@ -1835,6 +1843,63 @@ pub struct AgentCheckout {
     pub branch: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<RepoToken>,
+}
+
+/// What a `serverless_build` job runs. See [`Job::ServerlessBuild`].
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ServerlessBuildSpec {
+    /// Names the build's container and folder: lowercase letters, digits
+    /// and `-`, up to 40, not starting with `-`.
+    pub run: String,
+    /// The Docker image the build runs in, like `node:22-bookworm`. Pulled
+    /// before the build starts.
+    pub image: String,
+    /// Run with `sh -c` as root, in the checkout (or `base_dir` in it).
+    pub command: String,
+    /// Settings for the script. Every value is treated as a secret: kept
+    /// out of the log and the job ledger.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    /// Cloned by the daemon into `/work/repo`.
+    pub checkout: AgentCheckout,
+    /// The commit to build, 7 to 40 hex characters, instead of the
+    /// branch's newest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    /// The folder in the repository to run in, like `apps/web`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+    /// Whole CPUs; the machine's count at most.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpus: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_mb: Option<u64>,
+    /// Names a Docker volume, `serveros-build-cache-<cache>`, mounted at
+    /// `/cache` and kept between builds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<String>,
+}
+
+/// Names the settings but never their values, so a logged job doesn't
+/// leak them.
+impl std::fmt::Debug for ServerlessBuildSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerlessBuildSpec")
+            .field("run", &self.run)
+            .field("image", &self.image)
+            .field("command", &self.command)
+            .field("env", &self.env.keys().collect::<Vec<_>>())
+            .field("checkout", &self.checkout)
+            .field("commit", &self.commit)
+            .field("base_dir", &self.base_dir)
+            .field("timeout_secs", &self.timeout_secs)
+            .field("cpus", &self.cpus)
+            .field("memory_mb", &self.memory_mb)
+            .field("cache", &self.cache)
+            .finish()
+    }
 }
 
 /// A repository token. Its Debug says nothing, so a logged spec doesn't
@@ -2912,6 +2977,79 @@ mod tests {
         assert!(
             matches!(least, Job::AgentRun { checkout: None, ref allow_hosts, .. } if allow_hosts.is_empty())
         );
+    }
+
+    #[test]
+    fn serverless_build_reads_as_the_panel_sends_it() {
+        let job: Job = serde_json::from_value(serde_json::json!({
+            "type": "serverless_build",
+            "run": "app-12-build-7",
+            "image": "node:22-bookworm",
+            "command": "npm ci && npm run build",
+            "env": {"CLOUDFLARE_API_TOKEN": "cf-secret-token", "NODE_ENV": "production"},
+            "checkout": {"repo": "https://github.com/acme/shop.git", "branch": "main", "token": "ghs_x"},
+            "commit": "0123456789abcdef0123456789abcdef01234567",
+            "base_dir": "apps/web",
+            "timeout_secs": 1800,
+            "cpus": 4,
+            "memory_mb": 8192,
+            "cache": "app-12",
+        }))
+        .unwrap();
+        let Job::ServerlessBuild(spec) = &job else {
+            panic!("{job:?}");
+        };
+        assert_eq!(spec.run, "app-12-build-7");
+        assert_eq!(spec.image, "node:22-bookworm");
+        assert_eq!(spec.checkout.token, Some(RepoToken("ghs_x".into())));
+        assert_eq!(spec.base_dir.as_deref(), Some("apps/web"));
+        assert_eq!(spec.cache.as_deref(), Some("app-12"));
+        assert_eq!(spec.memory_mb, Some(8192));
+        // Neither the token nor a setting's value is in its Debug.
+        let debug = format!("{job:?}");
+        assert!(!debug.contains("ghs_x"), "{debug}");
+        assert!(!debug.contains("cf-secret-token"), "{debug}");
+        assert!(debug.contains("CLOUDFLARE_API_TOKEN"), "{debug}");
+        let json = serde_json::to_value(&job).unwrap();
+        assert_eq!(json["type"], "serverless_build");
+        assert_eq!(serde_json::from_value::<Job>(json).unwrap(), job);
+
+        // The least a panel can send, and nothing it didn't is sent back.
+        let least: Job = serde_json::from_value(serde_json::json!({
+            "type": "serverless_build",
+            "run": "r",
+            "image": "node:22",
+            "command": "true",
+            "checkout": {"repo": "https://github.com/acme/site.git", "branch": "main"},
+        }))
+        .unwrap();
+        let Job::ServerlessBuild(spec) = &least else {
+            panic!("{least:?}");
+        };
+        assert!(spec.env.is_empty() && spec.checkout.token.is_none());
+        assert!(spec.commit.is_none() && spec.base_dir.is_none() && spec.cache.is_none());
+        assert!(spec.timeout_secs.is_none() && spec.cpus.is_none() && spec.memory_mb.is_none());
+        let json = serde_json::to_value(&least).unwrap();
+        assert_eq!(json.as_object().unwrap().len(), 5, "{json}");
+
+        // Fields a newer panel adds are left alone, as for every job.
+        let newer: Job = serde_json::from_value(serde_json::json!({
+            "type": "serverless_build", "run": "r", "image": "node:22", "command": "true",
+            "checkout": {"repo": "https://github.com/acme/site.git", "branch": "main"},
+            "something_new": true,
+        }))
+        .unwrap();
+        assert_eq!(newer, least);
+
+        // There's nothing to build without a repository, an image or a script.
+        for missing in ["checkout", "image", "command", "run"] {
+            let mut json = serde_json::json!({
+                "type": "serverless_build", "run": "r", "image": "node:22", "command": "true",
+                "checkout": {"repo": "https://github.com/acme/site.git", "branch": "main"},
+            });
+            json.as_object_mut().unwrap().remove(missing);
+            assert!(serde_json::from_value::<Job>(json).is_err(), "{missing}");
+        }
     }
 
     #[test]

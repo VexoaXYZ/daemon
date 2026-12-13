@@ -358,4 +358,26 @@ mod tests {
         assert!(checks.contains(&Check::ReadOnlyMode));
         assert!(!checks.contains(&Check::CreatedByUs));
     }
+
+    #[test]
+    fn a_serverless_build_is_blocked_in_read_only_mode_like_a_deploy() {
+        let build = Operation::Deploy(crate::ops::DeployOp::ServerlessBuild {
+            run: "serveros-build-app-12-01234567".into(),
+            image: "node:22-bookworm".into(),
+            workspace: PathBuf::from("/var/lib/serveros/jobs/serverless-build-app-12-01234567"),
+        });
+        let checks = checks_for(&build);
+
+        assert_eq!(build.verb(), "deploy.serverless_build");
+        assert_eq!(
+            build.target(),
+            "serveros-build-app-12-01234567 node:22-bookworm"
+        );
+        assert!(build.mutates());
+        assert!(checks.contains(&Check::ReadOnlyMode));
+        // Its folder must be one ServerOS may work in: the jobs folder.
+        assert!(checks.contains(&Check::PermittedRoots));
+        // Like a deploy, it needs no extra confirmation.
+        assert!(!checks.contains(&Check::Confirmation));
+    }
 }

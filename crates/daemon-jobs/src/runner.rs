@@ -423,6 +423,7 @@ pub fn job_kind(job: &Job) -> &'static str {
         Job::Unadopt { .. } => "unadopt",
         Job::ServiceExec { .. } => "service_exec",
         Job::AgentRun { .. } => "agent_run",
+        Job::ServerlessBuild(_) => "serverless_build",
         Job::DatabaseQuery { .. } => "database_query",
         Job::ServiceRemove { .. } => "service_remove",
         Job::ServiceRepair { .. } => "service_repair",
@@ -732,6 +733,32 @@ mod tests {
         assert_eq!(
             collect_until_terminal(&mut rx).await.last().unwrap().state,
             JobState::Succeeded
+        );
+
+        // A serverless build is refused like a deploy.
+        let build = Job::ServerlessBuild(daemon_protocol::ServerlessBuildSpec {
+            run: "app-1".into(),
+            image: "node:22".into(),
+            command: "npm run build".into(),
+            env: Default::default(),
+            checkout: daemon_protocol::AgentCheckout {
+                repo: "https://github.com/acme/web.git".into(),
+                branch: "main".into(),
+                token: None,
+            },
+            commit: None,
+            base_dir: None,
+            timeout_secs: None,
+            cpus: None,
+            memory_mb: None,
+            cache: None,
+        });
+        assert_eq!(job_kind(&build), "serverless_build");
+        assert!(mutates(&build));
+        runner.submit(Uuid::new_v4(), command(build)).await;
+        assert_eq!(
+            collect_until_terminal(&mut rx).await.last().unwrap().state,
+            JobState::Refused
         );
 
         runner.submit(Uuid::new_v4(), command(Job::Discover)).await;

@@ -41,6 +41,7 @@ impl Handler for JobHandler {
             Job::AgentRun { env, checkout, .. } => {
                 super::agent_run::secrets(env, checkout.as_ref())
             }
+            Job::ServerlessBuild(spec) => super::serverless_build::secrets(spec),
             Job::ImageUpdate { registries, .. } => registries
                 .iter()
                 .map(|r| r.password.0.clone())
@@ -685,6 +686,21 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
                 super::agent_run::run(&ctx, &plan, &container, &app.paths.jobs_dir(), &binary)
                     .await;
             let summary = format!("{} (allowed: {})", plan.name, plan.allow.join(","));
+            let summary: String = summary.chars().take(300).collect();
+            grant.finish(&result.as_ref().map(|_| ()), Some(&summary));
+            result
+        }
+
+        Job::ServerlessBuild(spec) => {
+            let plan = super::serverless_build::plan(&ctx.id, spec)?;
+            let jobs_dir = app.paths.jobs_dir();
+            let grant = authorize(Operation::Deploy(DeployOp::ServerlessBuild {
+                run: plan.name.clone(),
+                image: plan.image.clone(),
+                workspace: super::serverless_build::folder(&jobs_dir, &plan),
+            }))?;
+            let result = super::serverless_build::run(&ctx, &plan, &jobs_dir).await;
+            let summary = format!("{} ({})", plan.name, plan.image);
             let summary: String = summary.chars().take(300).collect();
             grant.finish(&result.as_ref().map(|_| ()), Some(&summary));
             result

@@ -200,6 +200,23 @@ firewall = "ufw"     # ufw | nftables | iptables | none
   Docker on a machine from Docker's own repository, and `repo_inspect`
   reads what's in a repository without building it. Build methods,
   settings and both jobs are in [docs/deploys.md](docs/deploys.md).
+- **Serverless builds**: the `serverless_build` job builds an app that
+  runs somewhere else (Cloudflare Workers, AWS Lambda, a static site on
+  Cloudflare or S3) on the machine. The daemon clones the repository
+  into a folder of the job's own, with the token in git's environment
+  only, and runs the panel's script with `sh -c` in a throwaway
+  container from the image the panel names: as root, all but a few
+  capabilities dropped, no new privileges, CPU, memory and process
+  limits, ordinary internet access, and nothing of the machine's but the
+  folder at `/work` and, if the panel names one, a cache volume
+  (`serveros-build-cache-<name>`) at `/cache` that's kept between
+  builds. The script does the building and uploading itself; the daemon
+  knows nothing of any provider. Its output streams into the job's log
+  with every setting's value scrubbed, and the job's result is the exit
+  code, the commit and whatever JSON object of up to 256 KiB the script
+  wrote to `/work/out/result.json`. The container and the folder are
+  removed however the build ends. Refused in read-only mode, like a
+  deploy.
 - **Links**: the default panel (`SERVEROS_PANEL_URL`) and the docs base
   (`SERVEROS_DOCS_URL`) are build-time environment variables, and the
   release download allowlist is `[updates] allowed_hosts`.
