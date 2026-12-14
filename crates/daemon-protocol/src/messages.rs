@@ -1317,6 +1317,57 @@ pub enum Job {
         /// The image id (`sha256:…`).
         image: String,
     },
+    /// Copying a whole machine to another one, step 1, on the destination:
+    /// lets exactly this key write a copy of another machine into
+    /// /var/lib/serveros/clone/root with rsync, and nothing else. The
+    /// result names the account to connect as (`serveros-clone`), the host
+    /// key to pin, the room there is and the OS. Idempotent. The steps and
+    /// what each copies are in docs/moving-machines.md.
+    CloneReceiver {
+        public_key: String,
+    },
+    /// On the source: copies its whole root to the destination's receiver,
+    /// every real filesystem under it, leaving out what belongs to its own
+    /// hardware and identity. `final` first stops the services that write
+    /// (and starts them again if the copy fails), then marks the copy
+    /// finished.
+    CloneSend {
+        host: String,
+        #[serde(default = "default_ssh_port")]
+        port: u16,
+        /// Accepted for the panel's sake; the receiver's own account is
+        /// always the one used.
+        #[serde(default)]
+        user: Option<String>,
+        private_key: String,
+        host_key: String,
+        #[serde(default, rename = "final")]
+        final_round: bool,
+    },
+    /// On the destination, once a finished copy is there: stops what
+    /// writes, puts the copy in place over everything but what belongs to
+    /// this machine, and with `reboot` restarts it about ten seconds after
+    /// answering.
+    CloneApply {
+        #[serde(default)]
+        reboot: bool,
+    },
+    /// Stops the services that write, as the final copy does; `disable`
+    /// keeps them from starting at the next boot.
+    CloneStop {
+        #[serde(default)]
+        disable: bool,
+    },
+    /// Enables and starts exactly these units again (what a stop or a
+    /// final copy reported stopping).
+    CloneStart {
+        units: Vec<String>,
+    },
+    /// On the destination: takes the key off the receiver, and once none
+    /// is left, the receiver and the copy too. Idempotent.
+    CloneCleanup {
+        public_key: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -2762,6 +2813,68 @@ mod tests {
             panic!("not a rollback job");
         };
         assert_eq!(keep, Some(30));
+    }
+
+    #[test]
+    fn machine_clone_jobs_read_the_panel_s_json() {
+        let raw = serde_json::json!({"type": "clone_receiver", "public_key": "ssh-ed25519 AAAA"});
+        assert_eq!(
+            serde_json::from_value::<Job>(raw).unwrap(),
+            Job::CloneReceiver {
+                public_key: "ssh-ed25519 AAAA".into()
+            }
+        );
+        let raw = serde_json::json!({
+            "type": "clone_send", "host": "104.204.64.198", "port": 22,
+            "user": "serveros-backups", "private_key": "-----BEGIN OPENSSH PRIVATE KEY-----",
+            "host_key": "ssh-ed25519 AAAA", "final": true,
+        });
+        let job = serde_json::from_value::<Job>(raw).unwrap();
+        assert_eq!(
+            job,
+            Job::CloneSend {
+                host: "104.204.64.198".into(),
+                port: 22,
+                user: Some("serveros-backups".into()),
+                private_key: "-----BEGIN OPENSSH PRIVATE KEY-----".into(),
+                host_key: "ssh-ed25519 AAAA".into(),
+                final_round: true,
+            }
+        );
+        // Written back the way the panel writes it.
+        assert_eq!(serde_json::to_value(&job).unwrap()["final"], true);
+        let raw = serde_json::json!({"type": "clone_send", "host": "h", "private_key": "k", "host_key": "ssh-ed25519 AAAA"});
+        let Job::CloneSend {
+            port, final_round, ..
+        } = serde_json::from_value::<Job>(raw).unwrap()
+        else {
+            panic!("not a clone_send job");
+        };
+        assert_eq!((port, final_round), (22, false));
+        for (raw, job) in [
+            (
+                serde_json::json!({"type": "clone_apply", "reboot": true}),
+                Job::CloneApply { reboot: true },
+            ),
+            (
+                serde_json::json!({"type": "clone_stop", "disable": false}),
+                Job::CloneStop { disable: false },
+            ),
+            (
+                serde_json::json!({"type": "clone_start", "units": ["docker.service"]}),
+                Job::CloneStart {
+                    units: vec!["docker.service".into()],
+                },
+            ),
+            (
+                serde_json::json!({"type": "clone_cleanup", "public_key": "ssh-ed25519 AAAA"}),
+                Job::CloneCleanup {
+                    public_key: "ssh-ed25519 AAAA".into(),
+                },
+            ),
+        ] {
+            assert_eq!(serde_json::from_value::<Job>(raw).unwrap(), job);
+        }
     }
 
     #[test]

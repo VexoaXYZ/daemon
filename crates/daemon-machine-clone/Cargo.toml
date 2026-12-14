@@ -1,0 +1,21 @@
+[package]
+name = "daemon-machine-clone"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Copying a whole machine to another one: the receiver, the copy over rsync, the services that write, and putting the copy in place"
+
+[dependencies]
+daemon-core.workspace = true
+daemon-jobs.workspace = true
+daemon-state.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+toml.workspace = true
+time.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+uuid.workspace = true

@@ -9,6 +9,7 @@ use daemon_services::{Lifecycle, ManagedService, RunBy};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{watch, OwnedMutexGuard};
 
+use crate::load;
 use crate::retention;
 use crate::strategy::Strategy;
 
@@ -837,47 +838,19 @@ impl Snapshotter {
     ) -> Result<(), Failure> {
         match strategy {
             Strategy::Postgres { user } => {
-                let file = dir.join("postgres.sql");
-                let outcome = run_child(
-                    "psql",
-                    &[
-                        "-v",
-                        "ON_ERROR_STOP=0",
-                        "-f",
-                        &file.to_string_lossy(),
-                        "postgres",
-                    ],
-                    None,
-                    &[],
-                    Duration::from_secs(3600),
-                    cancel,
-                    progress,
-                    daemon_files::lookup_user(user),
-                )
-                .await;
-                if !outcome.success() {
-                    return Err(failure("restore", outcome, "psql"));
-                }
+                let server = load::Postgres::Native {
+                    run_as: daemon_files::lookup_user(user),
+                };
+                load::load_postgres(server, &dir.join("postgres.sql"), cancel, progress).await?;
             }
             Strategy::Mysql => {
-                let file = dir.join("mysql.sql");
-                let outcome = run_child(
-                    "sh",
-                    &[
-                        "-c",
-                        &format!("mysql < '{}'", file.to_string_lossy().replace('\'', "")),
-                    ],
-                    None,
-                    &[],
-                    Duration::from_secs(3600),
+                load::load_mysql(
+                    load::Mysql::Native,
+                    &dir.join("mysql.sql"),
                     cancel,
                     progress,
-                    None,
                 )
-                .await;
-                if !outcome.success() {
-                    return Err(failure("restore", outcome, "mysql"));
-                }
+                .await?;
             }
             Strategy::Redis { data_dir } => {
                 let target = target_for(service);
@@ -937,47 +910,12 @@ impl Snapshotter {
                 }
             }
             Strategy::PostgresContainer { container, user } => {
-                let file = dir.join("postgres.sql");
-                let command = format!(
-                    "docker exec -i {container} psql -U '{}' -v ON_ERROR_STOP=0 -f - postgres < '{}'",
-                    user.replace('\'', ""),
-                    file.to_string_lossy().replace('\'', "")
-                );
-                let outcome = run_child(
-                    "sh",
-                    &["-c", &command],
-                    None,
-                    &[],
-                    Duration::from_secs(3600),
-                    cancel,
-                    progress,
-                    None,
-                )
-                .await;
-                if !outcome.success() {
-                    return Err(failure("restore", outcome, "psql"));
-                }
+                let server = load::Postgres::Container { container, user };
+                load::load_postgres(server, &dir.join("postgres.sql"), cancel, progress).await?;
             }
             Strategy::MysqlContainer { container } => {
-                let file = dir.join("mysql.sql");
-                let command = format!(
-                    "docker exec -i {container} sh -c '{MYSQL_CLIENT}' < '{}'",
-                    file.to_string_lossy().replace('\'', "")
-                );
-                let outcome = run_child(
-                    "sh",
-                    &["-c", &command],
-                    None,
-                    &[],
-                    Duration::from_secs(3600),
-                    cancel,
-                    progress,
-                    None,
-                )
-                .await;
-                if !outcome.success() {
-                    return Err(failure("restore", outcome, "mysql"));
-                }
+                let server = load::Mysql::Container { container };
+                load::load_mysql(server, &dir.join("mysql.sql"), cancel, progress).await?;
             }
         }
 
@@ -1063,7 +1001,7 @@ async fn shell_to_file(
     }
 }
 
-fn failure(phase: &str, outcome: ChildOutcome, what: &str) -> Failure {
+pub(crate) fn failure(phase: &str, outcome: ChildOutcome, what: &str) -> Failure {
     match outcome {
         ChildOutcome::Exited { code, tail } => {
             Failure::new(phase, format!("{what} exited {code}")).with_output(tail)

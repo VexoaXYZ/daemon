@@ -55,6 +55,24 @@ pub enum MachineOp {
     /// Install Docker Engine and its Compose and Buildx plugins from
     /// Docker's own package repository.
     InstallDocker,
+    /// Let one key write a copy of another machine into this one's
+    /// staging folder, or take that away again (`open: false`).
+    CloneReceive {
+        open: bool,
+    },
+    /// Copy this machine's whole root to another one; `stop_writers` for
+    /// the final copy, which stops the services that write first.
+    CloneSend {
+        host: String,
+        stop_writers: bool,
+    },
+    /// Put a copy of another machine in place over this one's root.
+    CloneApply,
+    /// Stop (and maybe disable) or start the services that write.
+    CloneUnits {
+        units: Vec<String>,
+        start: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,6 +192,12 @@ impl Operation {
                 MachineOp::UpdateImage { .. } => "container.update_image",
                 MachineOp::PruneDocker => "docker.prune",
                 MachineOp::InstallDocker => "docker.install",
+                MachineOp::CloneReceive { open: true } => "clone.receive",
+                MachineOp::CloneReceive { open: false } => "clone.cleanup",
+                MachineOp::CloneSend { .. } => "clone.send",
+                MachineOp::CloneApply => "clone.apply",
+                MachineOp::CloneUnits { start: false, .. } => "clone.stop",
+                MachineOp::CloneUnits { start: true, .. } => "clone.start",
             },
             Operation::Service(s) => match s {
                 ServiceOp::Start { .. } => "service.start",
@@ -246,6 +270,10 @@ impl Operation {
                 MachineOp::ReadNamedLog { path } => path.display().to_string(),
                 MachineOp::UpdateImage { container } => container.clone(),
                 MachineOp::PruneDocker | MachineOp::InstallDocker => "docker".into(),
+                MachineOp::CloneSend { host, stop_writers } => {
+                    format!("{host}{}", if *stop_writers { " (final)" } else { "" })
+                }
+                MachineOp::CloneUnits { units, .. } if !units.is_empty() => units.join(","),
                 _ => "machine".into(),
             },
             Operation::Service(s) => match s {
@@ -317,6 +345,10 @@ impl Operation {
                     | MachineOp::UpdateImage { .. }
                     | MachineOp::PruneDocker
                     | MachineOp::InstallDocker
+                    | MachineOp::CloneReceive { .. }
+                    | MachineOp::CloneSend { .. }
+                    | MachineOp::CloneApply
+                    | MachineOp::CloneUnits { .. }
             ),
             Operation::Service(s) => !matches!(
                 s,
@@ -341,6 +373,10 @@ impl Operation {
                 | Operation::Machine(MachineOp::UpdateImage { .. })
                 | Operation::Machine(MachineOp::PruneDocker)
                 | Operation::Machine(MachineOp::InstallDocker)
+                | Operation::Machine(MachineOp::CloneReceive { .. })
+                | Operation::Machine(MachineOp::CloneSend { .. })
+                | Operation::Machine(MachineOp::CloneApply)
+                | Operation::Machine(MachineOp::CloneUnits { .. })
                 | Operation::Data(DataOp::Restore { .. })
                 | Operation::Service(ServiceOp::Remove { .. })
                 | Operation::Service(ServiceOp::Repair { .. })

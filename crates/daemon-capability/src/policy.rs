@@ -257,6 +257,56 @@ mod tests {
     }
 
     #[test]
+    fn every_step_of_a_machine_clone_is_a_confirmed_change() {
+        let steps = [
+            (
+                MachineOp::CloneReceive { open: true },
+                "clone.receive",
+                "machine",
+            ),
+            (
+                MachineOp::CloneReceive { open: false },
+                "clone.cleanup",
+                "machine",
+            ),
+            (
+                MachineOp::CloneSend {
+                    host: "203.0.113.9".into(),
+                    stop_writers: true,
+                },
+                "clone.send",
+                "203.0.113.9 (final)",
+            ),
+            (MachineOp::CloneApply, "clone.apply", "machine"),
+            (
+                MachineOp::CloneUnits {
+                    units: vec!["docker.service".into(), "cron.service".into()],
+                    start: false,
+                },
+                "clone.stop",
+                "docker.service,cron.service",
+            ),
+            (
+                MachineOp::CloneUnits {
+                    units: vec!["docker.service".into()],
+                    start: true,
+                },
+                "clone.start",
+                "docker.service",
+            ),
+        ];
+        for (op, verb, target) in steps {
+            let op = Operation::Machine(op);
+            let checks = checks_for(&op);
+            assert_eq!(op.verb(), verb);
+            assert_eq!(op.target(), target);
+            assert!(op.mutates(), "{verb}");
+            assert!(checks.contains(&Check::Confirmation), "{verb}");
+            assert!(checks.contains(&Check::ReadOnlyMode), "{verb}");
+        }
+    }
+
+    #[test]
     fn restarting_stale_services_is_a_confirmed_change() {
         let restart = Operation::Machine(MachineOp::RestartStaleServices {
             units: vec!["nginx.service".into(), "cron.service".into()],

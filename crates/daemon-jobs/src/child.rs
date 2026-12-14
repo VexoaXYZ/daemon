@@ -2,7 +2,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::watch;
 
@@ -144,6 +144,56 @@ pub async fn run_child(
     progress: &Progress,
     run_as: Option<(u32, u32)>,
 ) -> ChildOutcome {
+    run_child_with(
+        program, args, cwd, env, timeout, cancel, progress, run_as, None,
+    )
+    .await
+}
+
+/// What a child reads on its standard input.
+pub type ChildInput = Box<dyn AsyncRead + Send + Unpin>;
+
+/// [`run_child`], with `input` copied to the child's standard input, which
+/// is closed once it ends. A child that exits before reading all of it
+/// just stops the copy: its exit code says what happened.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_child_fed(
+    program: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+    env: &[(&str, &str)],
+    timeout: Duration,
+    cancel: &mut watch::Receiver<bool>,
+    progress: &Progress,
+    run_as: Option<(u32, u32)>,
+    input: ChildInput,
+) -> ChildOutcome {
+    run_child_with(
+        program,
+        args,
+        cwd,
+        env,
+        timeout,
+        cancel,
+        progress,
+        run_as,
+        Some(input),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_child_with(
+    program: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+    env: &[(&str, &str)],
+    timeout: Duration,
+    cancel: &mut watch::Receiver<bool>,
+    progress: &Progress,
+    run_as: Option<(u32, u32)>,
+    input: Option<ChildInput>,
+) -> ChildOutcome {
     let mut command = Command::new(program);
     command
         .args(args)
@@ -155,7 +205,11 @@ pub async fn run_child(
         .env("LC_ALL", "C.UTF-8")
         .env("HOME", "/var/lib/serveros")
         .envs(child_env(env, run_as))
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -186,6 +240,13 @@ pub async fn run_child(
         Ok(child) => child,
         Err(e) => return ChildOutcome::Unstartable(format!("could not start {program}: {e}")),
     };
+
+    if let (Some(mut input), Some(mut stdin)) = (input, child.stdin.take()) {
+        tokio::spawn(async move {
+            let _ = tokio::io::copy(&mut input, &mut stdin).await;
+            let _ = stdin.shutdown().await;
+        });
+    }
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -347,6 +408,20 @@ pub async fn capture_child(
     cancel: &mut watch::Receiver<bool>,
     max_lines: usize,
 ) -> Captured {
+    capture_child_as(program, args, env, timeout, cancel, max_lines, None).await
+}
+
+/// [`capture_child`] as another user (`uid`, `gid`), like `run_child`'s
+/// `run_as`: a database's own account, say.
+pub async fn capture_child_as(
+    program: &str,
+    args: &[&str],
+    env: &[(&str, &str)],
+    timeout: Duration,
+    cancel: &mut watch::Receiver<bool>,
+    max_lines: usize,
+    run_as: Option<(u32, u32)>,
+) -> Captured {
     let mut command = Command::new(program);
     command
         .args(args)
@@ -357,14 +432,21 @@ pub async fn capture_child(
         )
         .env("LC_ALL", "C.UTF-8")
         .env("HOME", "/var/lib/serveros")
-        .envs(child_env(env, None))
+        .envs(child_env(env, run_as))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
     #[cfg(unix)]
-    command.process_group(0);
+    {
+        command.process_group(0);
+        if let Some((uid, gid)) = run_as {
+            command.uid(uid).gid(gid);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = run_as;
 
     let mut child = match command.spawn() {
         Ok(child) => child,

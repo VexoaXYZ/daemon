@@ -87,6 +87,7 @@ the Docker socket.
 | `daemon-selfupdate` | Signed, policy-gated updates with automatic rollback |
 | `daemon-uninstall` | The manifest of what ServerOS created, and its removal |
 | `daemon-network` | Project networks: WireGuard interfaces, their firewall rules, forwarders |
+| `daemon-machine-clone` | Copying a whole machine to another one: receiver, rsync, writers, putting the copy in place |
 | `serverosd` | The binary: CLI, control loop, job handler, workers |
 | `release-tool` | Key generation, signing, and manifests for CI |
 
@@ -217,6 +218,17 @@ firewall = "ufw"     # ufw | nftables | iptables | none
   wrote to `/work/out/result.json`. The container and the folder are
   removed however the build ends. Refused in read-only mode, like a
   deploy.
+- **Moving a whole machine**: the `clone_*` jobs copy everything on a
+  machine to a fresh one with the same OS release, over rsync and SSH
+  with the destination's host key pinned, into a staging folder only one
+  key can write to, through an account of its own (`serveros-clone`)
+  that can run nothing but rrsync. The last copy stops the services that
+  write first, and the destination then puts it in place over its own
+  root with hard links, keeping its kernel, network, hostname and daemon
+  identity, and restarts. The daemon's app state comes along, so the new
+  machine manages the old one's apps. The jobs, what's left out and what
+  counts as a service that writes are in
+  [docs/moving-machines.md](docs/moving-machines.md).
 - **Links**: the default panel (`SERVEROS_PANEL_URL`) and the docs base
   (`SERVEROS_DOCS_URL`) are build-time environment variables, and the
   release download allowlist is `[updates] allowed_hosts`.

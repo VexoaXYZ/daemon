@@ -3110,6 +3110,58 @@ impl Proxy {
         Ok(())
     }
 
+    /// The app's own site file, when it has one here: not an edge site,
+    /// which another machine's app has and only `set_edge` and
+    /// `remove_edge` change.
+    fn own_site(&self, service: &str) -> Option<PathBuf> {
+        let path = self.site_file(service);
+        let text = std::fs::read_to_string(&path).ok()?;
+        match read_site(self.backend, &text) {
+            Some(site) if site.edge.is_some() => None,
+            _ => Some(path),
+        }
+    }
+
+    /// The domains the app's own site here serves, if it has one.
+    pub fn own_domains(&self, service: &str) -> Option<Vec<String>> {
+        let text = std::fs::read_to_string(self.own_site(service)?).ok()?;
+        read_site(self.backend, &text).map(|site| site.domains)
+    }
+
+    /// Takes an app's own site off the proxy, for a deploy or rollback
+    /// that leaves it with no domains: its file goes and the proxy reloads,
+    /// so nothing is sent on to a port its release no longer listens on.
+    /// An edge site is left alone, and so are the app's switches, for when
+    /// it has a domain again. The file goes back if the proxy won't load
+    /// the config without it. Whether there was one to take off.
+    pub async fn remove_site(
+        &self,
+        service: &str,
+        cancel: &mut watch::Receiver<bool>,
+        progress: &Progress,
+    ) -> Result<bool, Failure> {
+        let Some(path) = self.own_site(service) else {
+            return Ok(false);
+        };
+        let previous = std::fs::read(&path).ok();
+        std::fs::remove_file(&path).map_err(|e| {
+            Failure::new("proxy", format!("could not remove {}: {e}", path.display()))
+        })?;
+        if self.backend == ProxyBackend::None {
+            return Ok(true);
+        }
+        let reloaded = async {
+            self.validate(cancel, progress).await?;
+            self.reload(cancel, progress).await
+        }
+        .await;
+        if let Err(failure) = reloaded {
+            put_back(&path, previous.as_deref(), &self.main_config, None);
+            return Err(failure);
+        }
+        Ok(true)
+    }
+
     /// The switches of the app a visitor's host belongs to: one of its
     /// names, a subdomain one level under one of its wildcards, or its www
     /// alias. For the maintenance page.
@@ -5005,6 +5057,112 @@ mod tests {
 
     const TEST_CERT: &str = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
     const TEST_KEY: &str = "-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----\n";
+
+    #[test]
+    fn only_an_apps_own_site_is_taken_off_when_it_has_no_domains() {
+        for backend in [
+            ProxyBackend::Caddy,
+            ProxyBackend::Nginx,
+            ProxyBackend::Apache,
+            ProxyBackend::Traefik,
+        ] {
+            let dir = temp_dir(&format!("own-site-{}", backend.label()));
+            let proxy = proxy_in(backend, &dir);
+            std::fs::create_dir_all(&proxy.include_dir).unwrap();
+            let own = Site {
+                domains: vec!["acme.io".into()],
+                port: 20001,
+                https: true,
+                copies: Vec::new(),
+                remote: Vec::new(),
+                edge: None,
+            };
+            let edge = Site {
+                port: NO_PORT,
+                remote: vec!["10.64.3.3:23104".into()],
+                edge: Some(EdgeSite { origin_cert: false }),
+                ..own.clone()
+            };
+            let label = backend.label();
+            std::fs::write(
+                proxy.site_file("web"),
+                proxy.render_site("web", &own, false).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(
+                proxy.site_file("shop"),
+                proxy.render_site("shop", &edge, false).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                proxy.own_site("web"),
+                Some(proxy.site_file("web")),
+                "{label}"
+            );
+            // Another machine's app served from here, and an app with no
+            // site at all, have nothing to take off.
+            assert_eq!(proxy.own_site("shop"), None, "{label}");
+            assert_eq!(proxy.own_site("api"), None, "{label}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_site_taken_off_keeps_its_switches_and_goes_back_if_the_proxy_refuses() {
+        let dir = temp_dir("remove-site");
+        let (_tx, mut cancel) = watch::channel(false);
+        let progress = test_progress();
+        let site = Site {
+            domains: vec!["acme.io".into()],
+            port: 20001,
+            https: true,
+            copies: Vec::new(),
+            remote: Vec::new(),
+            edge: None,
+        };
+        let switches = SiteOptions {
+            maintenance: true,
+            ..Default::default()
+        };
+
+        // With no proxy of ServerOS's there is nothing to reload: the file
+        // just goes, and the switches stay for when it has a domain again.
+        let none = proxy_in(ProxyBackend::None, &dir);
+        std::fs::create_dir_all(&none.include_dir).unwrap();
+        std::fs::write(
+            none.site_file("web"),
+            proxy_in(ProxyBackend::Caddy, &dir)
+                .render_site("web", &site, false)
+                .unwrap(),
+        )
+        .unwrap();
+        site_options::save(&none.sites_dir, "web", &switches).unwrap();
+        assert!(none
+            .remove_site("web", &mut cancel, &progress)
+            .await
+            .unwrap());
+        assert!(!none.site_file("web").exists());
+        assert_eq!(site_options::load(&none.sites_dir, "web"), switches);
+        assert!(!none
+            .remove_site("web", &mut cancel, &progress)
+            .await
+            .unwrap());
+
+        // A proxy that won't take the config without it (here: none is
+        // installed to check it) gets the file back.
+        let caddy = proxy_in(ProxyBackend::Caddy, &dir);
+        let text = caddy.render_site("web", &site, false).unwrap();
+        std::fs::write(caddy.site_file("web"), &text).unwrap();
+        assert!(caddy
+            .remove_site("web", &mut cancel, &progress)
+            .await
+            .is_err());
+        assert_eq!(
+            std::fs::read_to_string(caddy.site_file("web")).unwrap(),
+            text
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn edge_sites_read_back_in_every_proxy_with_no_copy_here() {

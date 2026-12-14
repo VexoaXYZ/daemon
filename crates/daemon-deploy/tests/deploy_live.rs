@@ -428,3 +428,76 @@ impl Drop for ComposeCleanup {
         docker(&["network", "rm", &format!("{}_default", self.0)]);
     }
 }
+
+/// A deploy that leaves an app with no domains (a machine move takes them
+/// to the new machine this way) takes its old site off the proxy, and so
+/// does a rollback to a release while the app has none. Run with no proxy
+/// of ServerOS's, so nothing is reloaded: the site files are in a folder
+/// of the test's own.
+#[tokio::test]
+#[ignore]
+async fn a_deploy_with_no_domains_takes_its_old_site_off_on_a_real_docker() {
+    if std::env::var("SERVEROS_LIVE_DOCKER").is_err() {
+        return;
+    }
+    let service = format!("sos-nosite-{}", std::process::id());
+    let network = format!("sos-nosite-net-{}", std::process::id());
+    let dir = tempfile::tempdir().unwrap();
+    let state = Arc::new(State::in_memory().unwrap());
+    let proxy = Proxy {
+        backend: daemon_core::config::ProxyBackend::None,
+        main_config: dir.path().join("Caddyfile"),
+        include_dir: dir.path().join("serveros.d"),
+        cert_root: dir.path().join("live"),
+        sites_dir: dir.path().join("sites"),
+        traffic_dir: dir.path().join("traffic"),
+    };
+    std::fs::create_dir_all(&proxy.include_dir).unwrap();
+    let site = proxy.site_file(&service);
+    let deployer = Deployer {
+        paths: Paths::under(dir.path()),
+        state: Arc::clone(&state),
+        proxy: std::sync::RwLock::new(proxy),
+        build_limits: BuildLimits {
+            cpu_percent: 200,
+            memory_mb: 2048,
+        },
+    };
+    let _cleanup = Cleanup {
+        service: service.clone(),
+        network: network.clone(),
+    };
+    let plain = |commit: &str| {
+        let mut spec = spec(&service, commit, &network);
+        spec.volumes.clear();
+        spec.release_command = None;
+        spec.post_deploy_command = None;
+        spec
+    };
+    // The site an earlier deploy with a domain left, pointing at a port
+    // nothing will listen on once the release before is stopped.
+    let old_site = daemon_deploy::proxy::render(&["shop.test".to_string()], 20001, false).unwrap();
+
+    let a = "a".repeat(40);
+    std::fs::write(&site, &old_site).unwrap();
+    let (ctx, _c) = context(&state);
+    let result = deployer.deploy(&ctx, &plain(&a)).await;
+    let log = log_of(&state, &ctx);
+    result.unwrap_or_else(|f| panic!("{f:?}\n{log}"));
+    assert!(!site.exists(), "the old site is still there\n{log}");
+    assert!(log.contains("its site was taken off the proxy"), "{log}");
+
+    let b = "b".repeat(40);
+    let (ctx, _c) = context(&state);
+    deployer.deploy(&ctx, &plain(&b)).await.unwrap();
+
+    // A rollback with no domains does the same.
+    std::fs::write(&site, &old_site).unwrap();
+    let (ctx, _c) = context(&state);
+    let rolled = deployer
+        .rollback(&ctx, &service, Some("aaaaaaa"), &[])
+        .await;
+    let log = log_of(&state, &ctx);
+    rolled.unwrap_or_else(|f| panic!("{f:?}\n{log}"));
+    assert!(!site.exists(), "the rollback left the old site\n{log}");
+}

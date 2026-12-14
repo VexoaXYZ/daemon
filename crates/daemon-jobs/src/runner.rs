@@ -447,6 +447,12 @@ pub fn job_kind(job: &Job) -> &'static str {
         Job::DockerPrune { .. } => "docker_prune",
         Job::ImageUpdate { .. } => "image_update",
         Job::ImagePackages { .. } => "image_packages",
+        Job::CloneReceiver { .. } => "clone_receiver",
+        Job::CloneSend { .. } => "clone_send",
+        Job::CloneApply { .. } => "clone_apply",
+        Job::CloneStop { .. } => "clone_stop",
+        Job::CloneStart { .. } => "clone_start",
+        Job::CloneCleanup { .. } => "clone_cleanup",
     }
 }
 
@@ -656,6 +662,35 @@ mod tests {
             collect_until_terminal(&mut rx).await.last().unwrap().state,
             JobState::Refused
         );
+
+        // Every step of copying a machine changes one.
+        for job in [
+            Job::CloneReceiver {
+                public_key: "ssh-ed25519 AAAA".into(),
+            },
+            Job::CloneSend {
+                host: "203.0.113.9".into(),
+                port: 22,
+                user: None,
+                private_key: "k".into(),
+                host_key: "ssh-ed25519 AAAA".into(),
+                final_round: false,
+            },
+            Job::CloneApply { reboot: false },
+            Job::CloneStop { disable: false },
+            Job::CloneStart { units: vec![] },
+            Job::CloneCleanup {
+                public_key: "ssh-ed25519 AAAA".into(),
+            },
+        ] {
+            assert!(mutates(&job), "{}", job_kind(&job));
+            assert!(job_kind(&job).starts_with("clone_"));
+            runner.submit(Uuid::new_v4(), command(job)).await;
+            assert_eq!(
+                collect_until_terminal(&mut rx).await.last().unwrap().state,
+                JobState::Refused
+            );
+        }
 
         let tunnel = Job::Tunnel {
             action: daemon_protocol::TunnelAction::Down,
