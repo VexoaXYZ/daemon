@@ -310,5 +310,11 @@ Releases published before the switch to the AGPL were under the Business
 Source License 1.1; they're available under the AGPL-3.0 as well.
 
 The ServerOS name and logo aren't covered by the licence; see the
-[trademark policy](https://github.com/serveroshq/panel/blob/main/TRADEMARKS.md).
-For a commercial licence, email [liam@serveros.com](mailto:liam@serveros.com).
+[trademark policy](.github/TRADEMARKS.md).
+
+Companies making more than $500,000 a year that build ServerOS into their
+product, resell it or put their own brand on it: please read
+[Commercial use](LICENSING.md#commercial-use). Smaller companies can get a
+commercial licence free through our
+[startup programme](LICENSING.md#startup-programme). For anything else, email
+[dylan@serveros.com](mailto:dylan@serveros.com).

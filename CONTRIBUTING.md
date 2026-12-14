@@ -39,7 +39,7 @@ Parsers are pure functions tested against fixtures in `tests/fixtures`, so add a
 
 ## The CLA
 
-The first time you open a pull request, a bot asks you to sign our [Contributor License Agreement](https://github.com/serveroshq/panel/blob/main/CLA.md) by posting a comment. You only do this once, and it covers every ServerOS repo. You keep the copyright in your work.
+The first time you open a pull request, a bot asks you to sign our [Contributor License Agreement](https://github.com/serveroshq/panel/blob/main/.github/CLA.md) by posting a comment. You only do this once, and it covers every ServerOS repo. You keep the copyright in your work.
 
 ## Pull requests
 
