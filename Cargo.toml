@@ -23,6 +23,7 @@ members = [
     "crates/daemon-selfupdate",
     "crates/daemon-uninstall",
     "crates/daemon-network",
+    "crates/daemon-machine-clone",
     "crates/release-tool",
     "crates/serveros-gateway",
 ]
@@ -57,6 +58,7 @@ daemon-supervisor = { path = "crates/daemon-supervisor" }
 daemon-selfupdate = { path = "crates/daemon-selfupdate" }
 daemon-uninstall = { path = "crates/daemon-uninstall" }
 daemon-network = { path = "crates/daemon-network" }
+daemon-machine-clone = { path = "crates/daemon-machine-clone" }
 
 anyhow = "1"
 thiserror = "2"

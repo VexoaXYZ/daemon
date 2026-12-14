@@ -112,8 +112,10 @@ token, and sends the tokens:
   the token (like `secret/data/apps/web`, without `/v1/`, a leading slash
   or the namespace). It must come from the panel's own request, never from
   `creation_path` in OpenBao's answer: a tampered answer would then bring
-  both the token and the path it is checked against. On one line, with no
-  spaces, at most 512 characters, and never `sys/wrapping/wrap`.
+  both the token and the path it is checked against. It is the decoded
+  path, as OpenBao gives it, so an ordinary space is a space, not `%20`. At
+  most 512 bytes, with no control characters or whitespace other than an
+  ordinary space, and never `sys/wrapping/wrap`.
 - A setting can be filled once: not by two secrets, and not by a secret and
   `env` both. Setting names are letters, digits and underscores; keys are
   letters, digits, `.`, `_` and `-`.
@@ -144,7 +146,8 @@ are all it calls, both with `X-Vault-Request: true`, so an OpenBao Proxy
 with `require_request_header` lets them through. A redirect is never followed: a standby node of a cluster
 answers with one (HTTP 307), and the deploy stops there with a message
 saying so, so the token never goes anywhere else. Each call gives up after
-15 seconds, and an answer over 1 MiB is refused. The tokens are unwrapped
+15 seconds, and an answer whose body is over 1 MiB, once chunked framing
+is taken off, is refused. The tokens are unwrapped
 one by one, and the deploy gets the values only when all of them are
 fetched: when a later token fails, the values already fetched are dropped,
 not written anywhere. From there the values are

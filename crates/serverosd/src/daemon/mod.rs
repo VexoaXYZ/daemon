@@ -15,6 +15,8 @@ mod packages;
 mod ports;
 mod process_stats;
 mod restarts;
+mod sandbox;
+mod serverless_build;
 mod service_ops;
 mod service_stats;
 mod tls_ask;
@@ -136,6 +138,10 @@ pub fn run(paths: Paths) -> anyhow::Result<()> {
         let removed = agent_run::sweep(&paths.jobs_dir()).await;
         if removed > 0 {
             info!(removed, "removed what agent runs left when the daemon last stopped");
+        }
+        let removed = serverless_build::sweep(&paths.jobs_dir()).await;
+        if removed > 0 {
+            info!(removed, "removed what serverless builds left when the daemon last stopped");
         }
         {
             let app = Arc::clone(&app);

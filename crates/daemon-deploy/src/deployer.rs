@@ -898,6 +898,38 @@ impl Deployer {
         }
     }
 
+    /// Once a release with no domains is live: the app's own site comes off
+    /// the proxy, which would otherwise keep sending its old domains to the
+    /// release before, about to be stopped. Never fails the deploy, which
+    /// is live already; a note for its result when the site couldn't go.
+    async fn take_site_off(&self, service: &str, progress: &Progress) -> Option<String> {
+        // Its own cancel: the release is live, and the proxy has to match.
+        let (_tx, mut cancel) = never();
+        match self
+            .proxy()
+            .remove_site(service, &mut cancel, progress)
+            .await
+        {
+            Ok(true) => {
+                progress
+                    .line(format!(
+                        "{service} has no domains now, so its site was taken off the proxy"
+                    ))
+                    .await;
+                None
+            }
+            Ok(false) => None,
+            Err(failure) => {
+                let note = progress.scrub(&format!(
+                    "{service} has no domains now, but its old site couldn't be taken off the proxy: {}",
+                    failure.message
+                ));
+                progress.line(format!("warning: {note}")).await;
+                Some(note)
+            }
+        }
+    }
+
     /// The deploy goes on without the proxy. The note is kept in the
     /// deploy's result, so it is scrubbed as the log is: the proxy's
     /// message can name another program's command line, or quote config.
@@ -1425,6 +1457,13 @@ impl Deployer {
                 .promote(service, release, RETAINED_RELEASES)
                 .map_err(|e| Failure::new("record", e.to_string()))?
         };
+        // Deployed with no domains (they moved to another machine, say):
+        // the site it had would keep sending them to the release before.
+        let site_note = if spec.domains.is_empty() {
+            self.take_site_off(service, progress).await
+        } else {
+            None
+        };
         let result = DeployResult {
             service: service.clone(),
             commit: commit.clone(),
@@ -1436,7 +1475,10 @@ impl Deployer {
             limits,
             container_port: Some(container_port),
             build_method: Some(method.name().into()),
-            proxy_note: proxy_route.as_ref().and_then(ProxyRoute::note),
+            proxy_note: proxy_route
+                .as_ref()
+                .and_then(ProxyRoute::note)
+                .or(site_note),
             // Left alone, the release before it is the one serving.
             replicas: Some(if detached {
                 previous.map(Release::replicas).unwrap_or(1)
@@ -1676,6 +1718,11 @@ impl Deployer {
             .promote(service, release.clone(), RETAINED_RELEASES)
             .map_err(|e| Failure::new("record", e.to_string()))?;
         self.drop_compose_backup(service);
+        let site_note = if spec.domains.is_empty() {
+            self.take_site_off(service, progress).await
+        } else {
+            None
+        };
         let result = DeployResult {
             service: service.clone(),
             commit: commit.clone(),
@@ -1685,7 +1732,7 @@ impl Deployer {
             previous: previous.map(|p| p.commit.clone()),
             restart_note: Some("Compose projects are recreated in place, so the service restarted briefly during this deploy.".into()),
             limits: None,
-            proxy_note: proxy_route.note(),
+            proxy_note: proxy_route.note().or(site_note),
             replicas: scale.map(|(_, copies)| copies),
             copies: Vec::new(),
             replicas_note: None,
@@ -1959,6 +2006,11 @@ impl Deployer {
             .await;
             return Err(Failure::new("record", e.to_string()));
         }
+        let site_note = if domains.is_empty() {
+            self.take_site_off(service, progress).await
+        } else {
+            None
+        };
 
         if let Some(prev) = &current {
             progress.phase("drain", Some(95)).await;
@@ -1993,7 +2045,7 @@ impl Deployer {
             limits: None,
             container_port: release.container_port,
             build_method: None,
-            proxy_note: None,
+            proxy_note: site_note,
             replicas: Some(1 + copies.len() as u32),
             copies,
             replicas_note,

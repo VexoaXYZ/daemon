@@ -423,6 +423,7 @@ pub fn job_kind(job: &Job) -> &'static str {
         Job::Unadopt { .. } => "unadopt",
         Job::ServiceExec { .. } => "service_exec",
         Job::AgentRun { .. } => "agent_run",
+        Job::ServerlessBuild(_) => "serverless_build",
         Job::DatabaseQuery { .. } => "database_query",
         Job::ServiceRemove { .. } => "service_remove",
         Job::ServiceRepair { .. } => "service_repair",
@@ -446,6 +447,12 @@ pub fn job_kind(job: &Job) -> &'static str {
         Job::DockerPrune { .. } => "docker_prune",
         Job::ImageUpdate { .. } => "image_update",
         Job::ImagePackages { .. } => "image_packages",
+        Job::CloneReceiver { .. } => "clone_receiver",
+        Job::CloneSend { .. } => "clone_send",
+        Job::CloneApply { .. } => "clone_apply",
+        Job::CloneStop { .. } => "clone_stop",
+        Job::CloneStart { .. } => "clone_start",
+        Job::CloneCleanup { .. } => "clone_cleanup",
     }
 }
 
@@ -656,6 +663,35 @@ mod tests {
             JobState::Refused
         );
 
+        // Every step of copying a machine changes one.
+        for job in [
+            Job::CloneReceiver {
+                public_key: "ssh-ed25519 AAAA".into(),
+            },
+            Job::CloneSend {
+                host: "203.0.113.9".into(),
+                port: 22,
+                user: None,
+                private_key: "k".into(),
+                host_key: "ssh-ed25519 AAAA".into(),
+                final_round: false,
+            },
+            Job::CloneApply { reboot: false },
+            Job::CloneStop { disable: false },
+            Job::CloneStart { units: vec![] },
+            Job::CloneCleanup {
+                public_key: "ssh-ed25519 AAAA".into(),
+            },
+        ] {
+            assert!(mutates(&job), "{}", job_kind(&job));
+            assert!(job_kind(&job).starts_with("clone_"));
+            runner.submit(Uuid::new_v4(), command(job)).await;
+            assert_eq!(
+                collect_until_terminal(&mut rx).await.last().unwrap().state,
+                JobState::Refused
+            );
+        }
+
         let tunnel = Job::Tunnel {
             action: daemon_protocol::TunnelAction::Down,
             token: None,
@@ -732,6 +768,32 @@ mod tests {
         assert_eq!(
             collect_until_terminal(&mut rx).await.last().unwrap().state,
             JobState::Succeeded
+        );
+
+        // A serverless build is refused like a deploy.
+        let build = Job::ServerlessBuild(daemon_protocol::ServerlessBuildSpec {
+            run: "app-1".into(),
+            image: "node:22".into(),
+            command: "npm run build".into(),
+            env: Default::default(),
+            checkout: daemon_protocol::AgentCheckout {
+                repo: "https://github.com/acme/web.git".into(),
+                branch: "main".into(),
+                token: None,
+            },
+            commit: None,
+            base_dir: None,
+            timeout_secs: None,
+            cpus: None,
+            memory_mb: None,
+            cache: None,
+        });
+        assert_eq!(job_kind(&build), "serverless_build");
+        assert!(mutates(&build));
+        runner.submit(Uuid::new_v4(), command(build)).await;
+        assert_eq!(
+            collect_until_terminal(&mut rx).await.last().unwrap().state,
+            JobState::Refused
         );
 
         runner.submit(Uuid::new_v4(), command(Job::Discover)).await;

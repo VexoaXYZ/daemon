@@ -87,6 +87,7 @@ the Docker socket.
 | `daemon-selfupdate` | Signed, policy-gated updates with automatic rollback |
 | `daemon-uninstall` | The manifest of what ServerOS created, and its removal |
 | `daemon-network` | Project networks: WireGuard interfaces, their firewall rules, forwarders |
+| `daemon-machine-clone` | Copying a whole machine to another one: receiver, rsync, writers, putting the copy in place |
 | `serverosd` | The binary: CLI, control loop, job handler, workers |
 | `release-tool` | Key generation, signing, and manifests for CI |
 
@@ -200,6 +201,34 @@ firewall = "ufw"     # ufw | nftables | iptables | none
   Docker on a machine from Docker's own repository, and `repo_inspect`
   reads what's in a repository without building it. Build methods,
   settings and both jobs are in [docs/deploys.md](docs/deploys.md).
+- **Serverless builds**: the `serverless_build` job builds an app that
+  runs somewhere else (Cloudflare Workers, AWS Lambda, a static site on
+  Cloudflare or S3) on the machine. The daemon clones the repository
+  into a folder of the job's own, with the token in git's environment
+  only, and runs the panel's script with `sh -c` in a throwaway
+  container from the image the panel names: as root, all but a few
+  capabilities dropped, no new privileges, CPU, memory and process
+  limits, ordinary internet access, and nothing of the machine's but the
+  folder at `/work` and, if the panel names one, a cache volume
+  (`serveros-build-cache-<name>`) at `/cache` that's kept between
+  builds. The script does the building and uploading itself; the daemon
+  knows nothing of any provider. Its output streams into the job's log
+  with every setting's value scrubbed, and the job's result is the exit
+  code, the commit and whatever JSON object of up to 256 KiB the script
+  wrote to `/work/out/result.json`. The container and the folder are
+  removed however the build ends. Refused in read-only mode, like a
+  deploy.
+- **Moving a whole machine**: the `clone_*` jobs copy everything on a
+  machine to a fresh one with the same OS release, over rsync and SSH
+  with the destination's host key pinned, into a staging folder only one
+  key can write to, through an account of its own (`serveros-clone`)
+  that can run nothing but rrsync. The last copy stops the services that
+  write first, and the destination then puts it in place over its own
+  root with hard links, keeping its kernel, network, hostname and daemon
+  identity, and restarts. The daemon's app state comes along, so the new
+  machine manages the old one's apps. The jobs, what's left out and what
+  counts as a service that writes are in
+  [docs/moving-machines.md](docs/moving-machines.md).
 - **Links**: the default panel (`SERVEROS_PANEL_URL`) and the docs base
   (`SERVEROS_DOCS_URL`) are build-time environment variables, and the
   release download allowlist is `[updates] allowed_hosts`.
@@ -281,5 +310,11 @@ Releases published before the switch to the AGPL were under the Business
 Source License 1.1; they're available under the AGPL-3.0 as well.
 
 The ServerOS name and logo aren't covered by the licence; see the
-[trademark policy](https://github.com/serveroshq/panel/blob/main/TRADEMARKS.md).
-For a commercial licence, email [liam@serveros.com](mailto:liam@serveros.com).
+[trademark policy](.github/TRADEMARKS.md).
+
+Companies making more than $500,000 a year that build ServerOS into their
+product, resell it or put their own brand on it: please read
+[Commercial use](LICENSING.md#commercial-use). Smaller companies can get a
+commercial licence free through our
+[startup programme](LICENSING.md#startup-programme). For anything else, email
+[dylan@serveros.com](mailto:dylan@serveros.com).

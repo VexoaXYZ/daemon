@@ -23,7 +23,8 @@ use serde_json::Value;
 const PHASE: &str = "env";
 
 /// One unwrap answers with one small secret. The client's defaults (30
-/// seconds, 256 MiB) are sized for downloads.
+/// seconds, 256 MiB) are sized for downloads. The cap is on the body once
+/// its framing is taken off.
 pub const TIMEOUT: Duration = Duration::from_secs(15);
 pub const MAX_BODY: usize = 1024 * 1024;
 
@@ -172,7 +173,7 @@ pub fn check(refs: &SecretRefs, env: &BTreeMap<String, String>) -> Result<(), Fa
             return Err(Failure::new(
                 PHASE,
                 format!(
-                    "the one-time token for {} isn't one OpenBao gives out",
+                    "the one-time token for {} can't be sent: this daemon only sends tokens of up to 1024 letters, digits, dots, dashes and underscores",
                     names(wrap)
                 ),
             ));
@@ -449,8 +450,9 @@ pub fn looked_up(
     let path = wrap.path.as_deref().unwrap_or_default();
     if made_at != path {
         return Err(made_elsewhere(format!(
-            "the one-time token for {names} was made for {}, not {path}, so it wasn't unwrapped",
-            quote(&made_at)
+            "the one-time token for {names} was made for {}, not {}, so it wasn't unwrapped",
+            shown(&made_at),
+            shown(path)
         )));
     }
     Ok(())
@@ -650,9 +652,9 @@ fn names(wrap: &SecretWrap) -> String {
     wrap.env.keys().cloned().collect::<Vec<_>>().join(", ")
 }
 
-/// What a token can be: OpenBao's tokens are letters, digits, dots,
-/// dashes and underscores. Anything else (a line break above all) would
-/// end up in a request header.
+/// What this daemon sends as a token: a local limit on what goes into a
+/// request header (a line break above all), not OpenBao's token format,
+/// which is opaque. Nothing is trusted for passing it.
 fn valid_token(token: &str) -> bool {
     !token.is_empty()
         && token.len() <= 1024
@@ -670,14 +672,30 @@ fn valid_namespace(namespace: &str) -> bool {
 }
 
 /// The API path a token was made for, as OpenBao gives it in
-/// `creation_path`: like `secret/data/apps/web`, without `/v1/` or a
-/// leading slash. It is only compared and named in messages, so anything
-/// on one line will do.
+/// `creation_path`: decoded, relative to the namespace, and without `/v1/`,
+/// a leading slash or the query, like `secret/data/apps/web`. It is only
+/// compared and named in messages, so anything on one line will do: an
+/// ordinary space, but no other whitespace or control character.
 fn valid_path(path: &str) -> bool {
     !path.is_empty()
         && path.len() <= 512
         && !path.starts_with('/')
-        && !path.chars().any(|c| c.is_control() || c.is_whitespace())
+        && !path
+            .chars()
+            .any(|c| c.is_control() || (c.is_whitespace() && c != ' '))
+}
+
+/// A path as a message names it: as it is when it is plain, and quoted
+/// with anything odd escaped otherwise, so a space or a line break in it
+/// can be seen and can't break the line.
+fn shown(path: &str) -> String {
+    let cut: String = path.chars().take(QUOTE_MAX).collect();
+    let more = if cut.len() < path.len() { "…" } else { "" };
+    if !cut.is_empty() && cut.chars().all(|c| c.is_ascii_graphic()) {
+        format!("{cut}{more}")
+    } else {
+        format!("{cut:?}{more}")
+    }
 }
 
 /// Whether a path is `sys/wrapping/wrap`, in a namespace or not.
@@ -1037,7 +1055,7 @@ mod tests {
             bad.token = WrapToken(token.into());
             assert_eq!(
                 refused(&refs("https://bao.example.com", vec![bad])),
-                "the one-time token for DB_PASSWORD isn't one OpenBao gives out",
+                "the one-time token for DB_PASSWORD can't be sent: this daemon only sends tokens of up to 1024 letters, digits, dots, dashes and underscores",
                 "{token:?}"
             );
         }
@@ -1365,6 +1383,23 @@ mod tests {
         // What OpenBao names is quoted on one line.
         let odd = look_up(&w, 200, &lookup_answer("secret/data/x\r\nX-Evil: 1")).unwrap_err();
         assert!(!odd.failure.message.contains('\n') && !odd.failure.message.contains('\r'));
+        assert!(odd
+            .failure
+            .message
+            .contains(r#""secret/data/x\r\nX-Evil: 1""#));
+
+        // A key with an ordinary space: OpenBao's `creation_path` is the
+        // decoded path, so the space is compared as it is, and quoted when
+        // named.
+        let spaced = at_path(wrap(&[("A", "a")]), "kv/my app");
+        assert!(look_up(&spaced, 200, &lookup_answer("kv/my app")).is_ok());
+        assert_eq!(
+            look_up(&spaced, 200, &lookup_answer("kv/my%20app"))
+                .unwrap_err()
+                .failure
+                .message,
+            r#"the one-time token for A was made for kv/my%20app, not "kv/my app", so it wasn't unwrapped"#
+        );
     }
 
     #[test]
@@ -1476,14 +1511,15 @@ mod tests {
                 vec![at_path(wrap(&[("A", "a")]), path)],
             )
         };
-        assert!(check(&with("secret/data/apps/web"), &env).is_ok());
-        assert!(check(&with("team-a/kv/my app@v2"), &env).is_err());
-        assert!(check(&with("kv/my-app@v2:x"), &env).is_ok());
+        for fine in ["secret/data/apps/web", "kv/my app@v2", "kv/my-app@v2:x"] {
+            assert!(check(&with(fine), &env).is_ok(), "{fine}");
+        }
         for bad in [
             "",
             "/secret/data/web",
             "secret/data/web\nX",
-            "secret/ data",
+            "secret/\tdata",
+            "secret/\u{a0}data",
             &"a/".repeat(300),
         ] {
             assert_eq!(
@@ -2089,30 +2125,37 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_big_answer_is_cut_off() {
-        let huge = format!(
-            r#"{{"data":{{"data":{{"a":"{}"}}}}}}"#,
-            "x".repeat(2 * MAX_BODY)
-        );
+    async fn a_body_over_1_mib_is_cut_off_even_when_its_framing_fits() {
+        // An unwrap's body of exactly `size` bytes.
+        let answer = |size: usize| {
+            let pad = size - br#"{"data":{"data":{"a":""}}}"#.len();
+            format!(r#"{{"data":{{"data":{{"a":"{}"}}}}}}"#, "x".repeat(pad)).into_bytes()
+        };
+        let r = |address: &str| refs(address, vec![wrap(&[("A", "a")])]);
+
         let server = bao(vec![
             (200, String::new(), lookup_answer(WEB)),
-            (200, String::new(), huge.into_bytes()),
+            (200, String::new(), answer(MAX_BODY)),
         ])
         .await;
-        let r = refs(&server.address, vec![wrap(&[("A", "a")])]);
-        let failure = resolve_with(server.trust.clone(), &r, || NOW)
+        let got = resolve_with(server.trust.clone(), &r(&server.address), || NOW).await;
+        assert!(got.unwrap()["A"].starts_with("xxx"));
+
+        let server = bao(vec![
+            (200, String::new(), lookup_answer(WEB)),
+            (200, String::new(), answer(MAX_BODY + 1)),
+        ])
+        .await;
+        let failure = resolve_with(server.trust.clone(), &r(&server.address), || NOW)
             .await
             .unwrap_err()
             .failure;
         assert!(
-            failure.message.contains("couldn't be asked for A"),
+            failure.message.contains("couldn't be asked for A")
+                && failure.message.contains("exceeded 1048576 bytes"),
             "{}",
             failure.message
         );
-        assert!(
-            failure.message.contains("exceeded 1048576 bytes"),
-            "{}",
-            failure.message
-        );
+        assert_eq!(server.requests().len(), 2);
     }
 }

@@ -311,6 +311,8 @@ impl Client {
 
                 raw.extend_from_slice(&chunk[..n]);
 
+                // Headers and chunk framing get room on the wire; the body
+                // itself is held to `max_body` once that is taken off.
                 if raw.len() > self.max_body + 64 * 1024 {
                     return Err(HttpError::TooLarge {
                         host: host.clone(),
@@ -319,7 +321,14 @@ impl Client {
                 }
             }
 
-            parse_response(&raw, &host)
+            let response = parse_response(&raw, &host)?;
+            if response.body.len() > self.max_body {
+                return Err(HttpError::TooLarge {
+                    host: host.clone(),
+                    limit: self.max_body,
+                });
+            }
+            Ok(response)
         };
 
         tokio::time::timeout(self.timeout, work)

@@ -25,13 +25,19 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use daemon_deploy::git::{self as deploy_git, Auth, FetchOptions};
-use daemon_jobs::{capture_child, run_child, Captured, ChildOutcome, Failure, JobContext};
+use daemon_deploy::git::FetchOptions;
+use daemon_jobs::{run_child, ChildOutcome, Failure, JobContext};
 use daemon_protocol::AgentCheckout;
 use daemon_services::docker::DockerAdapter;
 use serde_json::{json, Value};
 
+use super::sandbox::{self, docker_capture, docker_cli, Kind};
 use crate::egress::Rule;
+
+const KIND: Kind = Kind {
+    phase: "agent_run",
+    noun: "run",
+};
 
 /// The longest a run may take, its clone included.
 pub const MAX_RUN: Duration = Duration::from_secs(3600 + 600);
@@ -100,14 +106,8 @@ pub fn plan(
     memory_mb: Option<u64>,
     allow_hosts: Vec<String>,
 ) -> Result<Plan, Failure> {
-    let bad = |message: String| Failure::new("agent_run", message);
-    if run.is_empty()
-        || run.len() > 40
-        || run.starts_with('-')
-        || !run
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-    {
+    let bad = |message: String| KIND.fail(message);
+    if !sandbox::valid_name(run) {
         return Err(bad(format!("{run:?} isn't a run name")));
     }
     if let Some(name) = env.keys().chain(&service_env).find(|n| !valid_env_name(n)) {
@@ -116,16 +116,8 @@ pub fn plan(
     if let Some(path) = tools.iter().find(|p| !valid_tool_path(p)) {
         return Err(bad(format!("{path:?} isn't a folder to borrow")));
     }
-    if let Some(checkout) = &checkout {
-        if !checkout.repo.starts_with("https://") || !deploy_git::valid_repo(&checkout.repo) {
-            return Err(bad(format!(
-                "{:?} isn't an https:// repository address",
-                checkout.repo
-            )));
-        }
-        if !deploy_git::valid_ref(&checkout.branch) {
-            return Err(bad(format!("{:?} isn't a branch name", checkout.branch)));
-        }
+    if let Some(problem) = checkout.as_ref().and_then(sandbox::checkout_problem) {
+        return Err(bad(problem));
     }
     if allow_hosts.len() > MAX_ALLOW {
         return Err(bad(format!("a run can allow {MAX_ALLOW} hosts at most")));
@@ -424,11 +416,16 @@ async fn run_in(
     let work = dir.join("work");
     std::fs::create_dir_all(&work)
         .map_err(|e| Failure::new("agent_run", format!("couldn't make the run's folder: {e}")))?;
-    restrict(dir);
+    sandbox::restrict(dir);
 
     if let Some(checkout) = &plan.checkout {
         ctx.progress.phase("cloning", Some(10)).await;
-        clone(ctx, checkout, &work.join("repo")).await?;
+        // Only the branch's newest commit: no submodules or LFS files.
+        let options = FetchOptions {
+            submodules: false,
+            lfs: false,
+        };
+        sandbox::clone(ctx, KIND, checkout, None, options, &work.join("repo")).await?;
     }
 
     ctx.progress.phase("isolating", Some(20)).await;
@@ -445,6 +442,7 @@ async fn run_in(
     let quick = Duration::from_secs(60);
     docker_cli(
         ctx,
+        KIND,
         &[
             "network",
             "create",
@@ -461,13 +459,19 @@ async fn run_in(
         .create(&proxy, &proxy_body(plan, &image, binary))
         .await
         .map_err(|e| Failure::new("agent_run", e.to_string()))?;
-    docker_cli(ctx, &["network", "connect", &plan.name, &proxy], quick).await?;
-    docker_cli(ctx, &["start", &proxy], quick).await?;
+    docker_cli(
+        ctx,
+        KIND,
+        &["network", "connect", &plan.name, &proxy],
+        quick,
+    )
+    .await?;
+    docker_cli(ctx, KIND, &["start", &proxy], quick).await?;
     let format = format!(
         "{{{{(index .NetworkSettings.Networks \"{}\").IPAddress}}}}",
         plan.name
     );
-    let ip = docker_capture(ctx, &["inspect", "--format", &format, &proxy], quick)
+    let ip = docker_capture(ctx, KIND, &["inspect", "--format", &format, &proxy], quick)
         .await?
         .first()
         .map(|l| l.trim().to_string())
@@ -498,7 +502,7 @@ async fn run_in(
 
     // What the proxy refused, said in the log for the panel to read, and
     // in the result.
-    let blocked = match docker_capture(ctx, &["logs", &proxy], quick).await {
+    let blocked = match docker_capture(ctx, KIND, &["logs", &proxy], quick).await {
         Ok(log) => blocked_hosts(&log),
         Err(_) => Vec::new(),
     };
@@ -520,107 +524,8 @@ async fn run_in(
             format!("the run was still going after {}s", plan.timeout.as_secs()),
         )
         .with_next_step("Give the agent more time, or a smaller task.")),
-        ChildOutcome::Cancelled { .. } => Err(Failure::new("cancelled", "run cancelled")),
+        ChildOutcome::Cancelled { .. } => Err(KIND.cancelled()),
         ChildOutcome::Unstartable(e) => Err(Failure::new("agent_run", e)),
-    }
-}
-
-/// Only root reads the run's folder on the machine.
-fn restrict(dir: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
-    }
-}
-
-/// The branch's commit, fetched into `into` with the token in git's
-/// environment, then the branch checked out with `origin/<branch>` where
-/// it started. Nothing of the agent's has run in the checkout yet.
-async fn clone(ctx: &JobContext, checkout: &AgentCheckout, into: &Path) -> Result<(), Failure> {
-    let token = checkout.token.as_ref().map(|t| t.0.as_str());
-    let auth = Auth {
-        deploy_key: None,
-        token,
-    };
-    let mut cancel = ctx.cancel.clone();
-    ctx.progress
-        .line(format!(
-            "Cloning {} at {}",
-            checkout.repo.trim_end_matches(".git"),
-            checkout.branch
-        ))
-        .await;
-    let resolved =
-        deploy_git::resolve_ref(&checkout.repo, Some(&checkout.branch), auth, &mut cancel).await?;
-    let options = FetchOptions {
-        submodules: false,
-        lfs: false,
-    };
-    deploy_git::fetch(
-        &checkout.repo,
-        &resolved.commit,
-        into,
-        auth,
-        options,
-        Duration::from_secs(600),
-        &mut cancel,
-        &ctx.progress,
-    )
-    .await?;
-    let origin = format!("refs/remotes/origin/{}", checkout.branch);
-    for args in [
-        vec!["update-ref", origin.as_str(), resolved.commit.as_str()],
-        vec!["checkout", "-q", "-B", checkout.branch.as_str()],
-    ] {
-        let mut full = vec!["-c", "core.hooksPath=/dev/null"];
-        full.extend(args);
-        let outcome = run_child(
-            "git",
-            &full,
-            Some(into),
-            &[],
-            Duration::from_secs(60),
-            &mut cancel,
-            &ctx.progress,
-            None,
-        )
-        .await;
-        if !outcome.success() {
-            return Err(Failure::new("agent_run", "couldn't check out the branch")
-                .with_output(outcome.tail().to_vec()));
-        }
-    }
-    Ok(())
-}
-
-async fn docker_cli(ctx: &JobContext, args: &[&str], timeout: Duration) -> Result<(), Failure> {
-    docker_capture(ctx, args, timeout).await.map(|_| ())
-}
-
-async fn docker_capture(
-    ctx: &JobContext,
-    args: &[&str],
-    timeout: Duration,
-) -> Result<Vec<String>, Failure> {
-    let mut cancel = ctx.cancel.clone();
-    match capture_child("docker", args, &[], timeout, &mut cancel, 10_000).await {
-        Captured::Exited {
-            code: 0, stdout, ..
-        } => Ok(stdout),
-        Captured::Exited { code, stderr, .. } => Err(Failure::new(
-            "agent_run",
-            format!("docker {} exited {code}", args[0]),
-        )
-        .with_output(stderr)),
-        Captured::TimedOut => Err(Failure::new(
-            "agent_run",
-            format!("docker {} timed out", args[0]),
-        )),
-        Captured::Cancelled => Err(Failure::new("cancelled", "run cancelled")),
-        Captured::Unstartable(e) => {
-            Err(Failure::new("agent_run", e).with_next_step("Install Docker on the machine."))
-        }
     }
 }
 
@@ -628,75 +533,20 @@ async fn docker_capture(
 /// can't be removed now is removed when the daemon next starts.
 pub async fn clean_up(plan: &Plan, dir: &Path) {
     let proxy = plan.proxy_name();
-    quiet_docker(&["rm", "--force", "--volumes", &plan.name, &proxy]).await;
-    quiet_docker(&["network", "rm", &plan.name]).await;
+    sandbox::quiet_docker(&["rm", "--force", "--volumes", &plan.name, &proxy]).await;
+    sandbox::quiet_docker(&["network", "rm", &plan.name]).await;
     let _ = std::fs::remove_dir_all(dir);
 }
 
 /// What runs left behind when the daemon stopped in the middle of them:
 /// removed as it starts, before any new run.
 pub async fn sweep(jobs_dir: &Path) -> usize {
-    let filter = format!("label={LABEL}");
-    let mut removed = 0;
-    if let Some(ids) = quiet_docker(&["ps", "--all", "--quiet", "--filter", &filter]).await {
-        let ids: Vec<&str> = ids
-            .iter()
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .collect();
-        if !ids.is_empty() {
-            let mut args = vec!["rm", "--force", "--volumes"];
-            args.extend(ids.iter().copied());
-            quiet_docker(&args).await;
-            removed += ids.len();
-        }
-    }
-    if let Some(ids) = quiet_docker(&["network", "ls", "--quiet", "--filter", &filter]).await {
-        for id in ids.iter().map(|s| s.trim()).filter(|s| !s.is_empty()) {
-            quiet_docker(&["network", "rm", id]).await;
-        }
-    }
-    if let Ok(entries) = std::fs::read_dir(jobs_dir) {
-        for entry in entries.flatten() {
-            if entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with("agent-run-")
-                && std::fs::remove_dir_all(entry.path()).is_ok()
-            {
-                removed += 1;
-            }
-        }
-    }
-    removed
-}
-
-async fn quiet_docker(args: &[&str]) -> Option<Vec<String>> {
-    let (_tx, mut cancel) = tokio::sync::watch::channel(false);
-    match capture_child(
-        "docker",
-        args,
-        &[],
-        Duration::from_secs(20),
-        &mut cancel,
-        10_000,
-    )
-    .await
-    {
-        Captured::Exited {
-            code: 0, stdout, ..
-        } => Some(stdout),
-        _ => None,
-    }
+    sandbox::sweep(jobs_dir, LABEL, "agent-run-").await
 }
 
 /// The values a run carries, for the runner to scrub from its log.
 pub fn secrets(env: &BTreeMap<String, String>, checkout: Option<&AgentCheckout>) -> Vec<String> {
-    env.values()
-        .cloned()
-        .chain(checkout.and_then(|c| c.token.as_ref()).map(|t| t.0.clone()))
-        .filter(|s| !s.is_empty())
-        .collect()
+    sandbox::secrets(env, checkout)
 }
 
 #[cfg(test)]

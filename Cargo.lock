@@ -456,6 +456,7 @@ dependencies = [
  "daemon-http",
  "daemon-inventory",
  "daemon-jobs",
+ "daemon-network",
  "daemon-protocol",
  "daemon-state",
  "hex",
@@ -579,6 +580,23 @@ dependencies = [
  "thiserror 2.0.20",
  "tokio",
  "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "daemon-machine-clone"
+version = "0.1.0"
+dependencies = [
+ "daemon-core",
+ "daemon-jobs",
+ "daemon-state",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "time",
+ "tokio",
+ "toml",
  "uuid",
 ]
 
@@ -2081,6 +2099,7 @@ dependencies = [
  "daemon-import",
  "daemon-inventory",
  "daemon-jobs",
+ "daemon-machine-clone",
  "daemon-network",
  "daemon-protocol",
  "daemon-selfupdate",
