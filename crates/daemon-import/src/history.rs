@@ -49,10 +49,10 @@ impl<'a> History<'a> {
         current: &InventoryReport,
         docker_listed: bool,
         oom_since: i64,
-    ) -> Result<Vec<Event>> {
+    ) -> Result<(Vec<Event>, Option<String>)> {
         let mut events = daemon_inventory::diff(previous, current);
         if !docker_listed {
-            return Ok(events);
+            return Ok((events, None));
         }
 
         // Docker keeps OOMKilled set until restart. An inspect failure leaves
@@ -98,11 +98,17 @@ impl<'a> History<'a> {
             });
         }
         reported.retain(|key, _| present.contains(key));
-        if changed || reported.len() != previous_count {
-            self.state
-                .kv_set(OOM_EXITS, &serde_json::to_string(&reported)?)?;
-        }
-        Ok(events)
+        // The caller saves this with remember_oom_exits once the rest of the scan has
+        // succeeded, so a later failure reports the exit again instead of losing it.
+        let oom_exits = (changed || reported.len() != previous_count)
+            .then(|| serde_json::to_string(&reported))
+            .transpose()?;
+        Ok((events, oom_exits))
+    }
+
+    pub(crate) fn remember_oom_exits(&self, json: &str) -> Result<()> {
+        self.state.kv_set(OOM_EXITS, json)?;
+        Ok(())
     }
 
     pub(crate) fn certificate_events(&self, report: &InventoryReport) -> Result<Vec<Event>> {
@@ -226,6 +232,48 @@ mod tests {
         scan
     }
 
+    fn scan_events(
+        history: &History<'_>,
+        previous: Option<&InventoryReport>,
+        current: &InventoryReport,
+        listed: bool,
+        oom_since: i64,
+    ) -> Vec<Event> {
+        let (events, oom_exits) = history
+            .service_events(previous, current, listed, oom_since)
+            .unwrap();
+        if let Some(json) = oom_exits {
+            history.remember_oom_exits(&json).unwrap();
+        }
+        events
+    }
+
+    #[test]
+    fn an_oom_exit_is_reported_again_when_its_scan_did_not_finish() {
+        let state = State::in_memory().unwrap();
+        let history = History::new(&state);
+        let scan = docker_report();
+        let oom = |events: Vec<Event>| {
+            events
+                .iter()
+                .filter(|e| e.kind == EventKind::OomKill)
+                .count()
+        };
+
+        let (first, _unsaved) = history
+            .service_events(None, &scan, true, 1_780_319_600)
+            .unwrap();
+        assert_eq!(oom(first), 1);
+        assert_eq!(
+            oom(scan_events(&history, None, &scan, true, 1_780_319_600)),
+            1
+        );
+        assert_eq!(
+            oom(scan_events(&history, None, &scan, true, 1_780_319_600)),
+            0
+        );
+    }
+
     #[test]
     fn recent_oom_survives_failed_inspects_and_unavailable_docker() {
         let state = State::in_memory().unwrap();
@@ -236,17 +284,12 @@ mod tests {
         let mut missing = scan.clone();
         missing.services.clear();
         let count = |previous, current: &InventoryReport, listed| {
-            history
-                .service_events(previous, current, listed, 1_780_319_600)
-                .unwrap()
+            scan_events(&history, previous, current, listed, 1_780_319_600)
                 .iter()
                 .filter(|e| e.kind == EventKind::OomKill)
                 .count()
         };
-        assert!(history
-            .service_events(None, &scan, true, scan.scanned_at)
-            .unwrap()
-            .is_empty());
+        assert!(scan_events(&history, None, &scan, true, scan.scanned_at).is_empty());
         assert_eq!(count(None, &scan, true), 1);
         assert_eq!(count(Some(&scan), &failed, true), 0);
         assert_eq!(count(Some(&failed), &scan, true), 0);
@@ -269,9 +312,13 @@ mod tests {
         before.scanned_at -= 60;
         before.services[0].status = ServiceStatus::Running;
         before.services[0].details.clear();
-        let events = History::new(&state)
-            .service_events(Some(&before), &docker_report(), true, before.scanned_at)
-            .unwrap();
+        let events = scan_events(
+            &History::new(&state),
+            Some(&before),
+            &docker_report(),
+            true,
+            before.scanned_at,
+        );
         let oom = events
             .iter()
             .find(|e| e.kind == EventKind::OomKill)

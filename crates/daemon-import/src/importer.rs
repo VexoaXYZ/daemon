@@ -7,7 +7,7 @@ use daemon_services::adoption::{self, AdoptionPreview};
 use daemon_services::{ManagedService, Registry};
 use daemon_state::State;
 use serde::Serialize;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::enrich::{self, DataDirInfo};
 use crate::history::History;
@@ -88,10 +88,17 @@ impl Importer {
             }
         }
 
-        let mut events =
+        let (mut events, oom_exits) =
             history.service_events(previous.as_ref(), &report, docker_listed, self.oom_since)?;
         history.remember_report(&report)?;
         events.extend(history.certificate_events(&report)?);
+        // The report is already saved, so failing here would drop this scan's diff events;
+        // an unsaved OOM marker only means the exit is reported once more next scan.
+        if let Some(json) = oom_exits {
+            if let Err(error) = history.remember_oom_exits(&json) {
+                warn!(%error, "couldn't save the reported OOM exits");
+            }
+        }
 
         info!(
             services = report.services.len(),
