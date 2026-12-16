@@ -71,7 +71,7 @@ field_is() {
 }
 json_has() { printf '%s' "$1" | jq -r "$2" | grep -qF -- "$3" || { echo "$2 doesn't have $3"; printf '%s' "$1" | jq -r "$2"; return 1; }; }
 log_has() { printf '%s' "$1" | jq -r '.log[]' | grep -F -- "$2" >/dev/null || { echo "the log never says: $2"; printf '%s' "$1" | jq -r '.log[-20:][]'; return 1; }; }
-running_copies() { msh "docker ps --filter label=com.serveros.app=$1 --format '{{.Names}}' | grep -c -- '-c[0-9]*\$'"; }
+running_copies() { msh "docker ps --filter label=com.serveros.app=$1 --format '{{.Names}}' | grep -cE -- '-[0-9a-f]{12}-c[0-9]+\$'"; }
 copies_are() { local got; got=$(running_copies "$1"); [ "$got" = "$2" ] || { echo "$got copies of $1 run, wanted $2"; m docker ps -a; return 1; }; }
 site_has() { m grep -F -- "$1" /etc/caddy/serveros.d/web.caddy || { m cat /etc/caddy/serveros.d/web.caddy; return 1; }; }
 serves() { # text
@@ -232,6 +232,32 @@ wait $DEPLOYING
 check "the deploy went on" succeeded "$(cat "$answer_file")"
 check "with the app's 2 copies" field_is "$(cat "$answer_file")" .result.replicas 2
 
+scenario 6b "a copy that died is replaced by scaling to the same count"
+dead=$(msh "docker ps --filter label=com.serveros.app=web --format '{{.Names}}' | grep -E -- '-[0-9a-f]{12}-c[0-9]+\$' | head -1")
+m docker rm -f "$dead" >/dev/null
+check "the copy is gone" copies_are web 0
+start_load repair
+answer=$(job "$(scale_json web 2)")
+check "it scales" succeeded "$answer"
+check "saying the dead copy is taken out of the proxy" log_has "$answer" "isn't running: taking it out of the proxy"
+check "starting 1 in its place" field_is "$answer" '.result.started | length' 1
+check "to 2 copies" field_is "$answer" .result.replicas 2
+check "1 copy runs beside the release" copies_are web 1
+sleep 3
+stop_load repair
+check "requests reached both copies" answered_by_at_least repair 2
+
+scenario 6c "a proxy that disagrees with the ledger is pointed back at the copies on record"
+# As a scale cut off between the proxy and the ledger leaves it: the site
+# lists a copy the ledger doesn't have.
+msh "sed -i '/ServerOS site:/s/ copies=\([0-9,]*\)/ copies=\1,29999/' /etc/caddy/serveros.d/web.caddy"
+check "the site lists a copy that isn't there" site_has ",29999"
+answer=$(job "$(scale_json web 2)")
+check "it scales" succeeded "$answer"
+check "saying the proxy is pointed at its copies" log_has "$answer" "pointing it at its copies"
+check "the site no longer lists it" sh -c "! docker exec $M grep -q 29999 /etc/caddy/serveros.d/web.caddy"
+check "Caddy serves it" serves "two "
+
 scenario 7 "apps that aren't safe to copy are refused"
 answer=$(job "$(deploy_json data "$ONE" '{"volumes":[{"name":"files","path":"/files"}],"domains":["data.test"]}')")
 check "an app with a volume deploys" succeeded "$answer"
@@ -260,6 +286,31 @@ check "with no room for one more, it's refused" failed "$answer"
 check "for memory" field_is "$answer" .error.phase memory
 check "saying none fit" json_has "$answer" .error.message "none fit"
 check "and nothing changed" copies_are web 3
+
+scenario 8a "a rollback without memory for all its copies runs as many as fit"
+# 600 MB free leaves room for 2 of the 3 copies the live release runs.
+# Before 8b: a failed deploy of a commit replaces the release kept for a
+# rollback, so there would be nothing to roll back to.
+memory 4096 600
+start_load tight
+answer=$(job "$(jq -cn '{type:"rollback",service:"web"}')")
+check "it rolls back" succeeded "$answer"
+check "as 3 copies, not 4" field_is "$answer" .result.replicas 3
+check "saying why" json_has "$answer" .result.replicas_note "It was rolled back as 3 copies"
+check "version one serves" serves "one "
+check "2 copies run beside the release" copies_are web 2
+sleep 3
+stop_load tight
+check "no request failed while rolling back" no_failed_requests tight
+memory 4096 450
+
+scenario 8b "a deploy without memory for all its copies fails and leaves the live release serving"
+answer=$(job "$(deploy_json web "$TWO")")
+check "the deploy fails" failed "$answer"
+check "for memory" field_is "$answer" .error.phase memory
+check "saying the live release was left serving" json_has "$answer" .error.message "left serving"
+check "its 2 copies still run" copies_are web 2
+check "version one still serves" serves "one "
 memory 16384 12288
 
 scenario 9 "back to one copy"
@@ -272,6 +323,32 @@ sleep 2
 stop_load one
 check "no request failed" no_failed_requests one
 
+scenario 10 "a restarted daemon removes a copy nothing knows of and keeps the live ones"
+answer=$(job "$(scale_json web 3)")
+check "it scales to 3" field_is "$answer" .result.replicas 3
+release=$(printf '%s' "$answer" | jq -r '.result.copies[0].container' | sed 's/-c[0-9]*$//')
+stray=$release-c9
+# As a daemon stopped partway through a scale leaves one: the app's label,
+# named as a copy, on a port the proxy doesn't send to, not in the ledger.
+image=$(m docker inspect -f '{{.Image}}' "$release")
+check "a stray copy runs" m docker run -d --name "$stray" --label com.serveros.app=web -p 127.0.0.1:29990:8000 "$image"
+start_load restart
+m pkill -x deploy-harness
+for _ in $(seq 30); do m pgrep -x deploy-harness >/dev/null || break; sleep 1; done
+m rm -f $SOCK
+docker exec -d $M sh -c "/opt/deploy-harness serve --socket $SOCK >>/var/log/harness.out 2>&1"
+for _ in $(seq 60); do m test -S $SOCK 2>/dev/null && break; sleep 1; done
+for _ in $(seq 60); do m docker inspect "$stray" >/dev/null 2>&1 || break; sleep 1; done
+check "the daemon is back" m test -S $SOCK
+check "the stray is removed" sh -c "! docker exec $M docker inspect $stray >/dev/null 2>&1"
+check "saying so" m grep -F "$stray" /var/log/harness.out
+check "the live copies are kept" copies_are web 2
+check "and still serve" serves "one "
+sleep 3
+stop_load restart
+check "no request failed while the daemon restarted" no_failed_requests restart
+check "requests reached all 3 copies" answered_by_at_least restart 3
+
 m cat /var/log/harness.out >"$OUT/harness.out" 2>&1
 m cat /var/log/caddy.log >"$OUT/caddy.log" 2>&1
 cleanup
@@ -281,7 +358,7 @@ cleanup
 say ""
 say "======== results"
 failed_any=0
-for s in 1 2 3 4 5 6 7 8 9; do
+for s in 1 2 3 4 5 6 6b 6c 7 8 8a 8b 9 10; do
     if grep -q "^$s|FAIL|" "$RESULTS"; then
         printf '  scenario %-3s FAIL\n' "$s"; failed_any=1
     elif grep -q "^$s|PASS|" "$RESULTS"; then

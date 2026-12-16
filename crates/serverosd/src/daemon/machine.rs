@@ -355,14 +355,85 @@ pub fn ssh_key(user: &str, action: KeyAction, public_key: &str) -> Result<usize,
 
     let (uid, gid, home, _) = daemon_streams::pty::lookup(user)
         .ok_or_else(|| Failure::new("ssh", format!("user {user} does not exist")))?;
-    let ssh_dir = Path::new(&home).join(".ssh");
-    let file = ssh_dir.join("authorized_keys");
 
-    std::fs::create_dir_all(&ssh_dir).map_err(|e| Failure::new("ssh", e.to_string()))?;
-    let _ = std::os::unix::fs::chown(&ssh_dir, Some(uid), Some(gid));
-    set_mode(&ssh_dir, 0o700);
+    ssh_key_in(Path::new(&home), uid, gid, action, public_key)
+}
 
-    let existing = std::fs::read_to_string(&file).unwrap_or_default();
+/// The most of an authorized_keys file that's read: far more than any real
+/// one holds.
+const MAX_AUTHORIZED_KEYS: u64 = 1024 * 1024;
+
+/// Adds a key to, or takes one out of, `home/.ssh/authorized_keys`.
+///
+/// The home belongs to the user, and this runs as root, so nothing in it
+/// is trusted to be what its name says: `.ssh` and `authorized_keys` are
+/// opened without following links and refused when they are one, the old
+/// file is only read when it's the user's own plain file, and the new one
+/// is written beside it and renamed into place, so a file somewhere else
+/// is never written to or handed to the user.
+fn ssh_key_in(
+    home: &Path,
+    uid: u32,
+    gid: u32,
+    action: KeyAction,
+    public_key: &str,
+) -> Result<usize, Failure> {
+    use std::ffi::OsStr;
+    use std::io::{ErrorKind, Read};
+    use std::os::unix::fs::MetadataExt;
+
+    use daemon_core::safefs::Dir;
+
+    let (ssh_name, keys_name) = (OsStr::new(".ssh"), OsStr::new("authorized_keys"));
+    let fail = |what: &str, e: std::io::Error| Failure::new("ssh", format!("{what}: {e}"));
+    let not_plain = |what: &str| {
+        Failure::new(
+            "ssh",
+            format!(
+                "{} is a link or not the user's own, so ServerOS left it alone",
+                home.join(what).display()
+            ),
+        )
+        .with_next_step("Remove it on the machine, then try again.")
+    };
+
+    let home_dir = Dir::open(home).map_err(|e| fail("could not open the user's home", e))?;
+    match home_dir.make_dir(ssh_name, 0o700) {
+        Ok(()) => {}
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(fail("could not create .ssh", e)),
+    }
+    let ssh_dir = home_dir.sub(ssh_name).map_err(|_| not_plain(".ssh"))?;
+    let (owner, _) = ssh_dir
+        .owner()
+        .map_err(|e| fail("could not read .ssh", e))?;
+    if owner != uid && owner != 0 {
+        return Err(not_plain(".ssh"));
+    }
+    // On the folder that was opened, not on whatever has its name now.
+    let _ = ssh_dir.set_owner(uid, gid);
+    let _ = ssh_dir.set_mode(0o700);
+
+    let existing = match ssh_dir.open_file(keys_name) {
+        Ok(file) => {
+            let meta = file
+                .metadata()
+                .map_err(|e| fail("could not read authorized_keys", e))?;
+            // A second name for somebody else's file (a hard link) would
+            // have its contents copied into a file the user can read.
+            if (meta.uid() != uid && meta.uid() != 0) || meta.nlink() != 1 {
+                return Err(not_plain(".ssh/authorized_keys"));
+            }
+            let mut text = String::new();
+            file.take(MAX_AUTHORIZED_KEYS)
+                .read_to_string(&mut text)
+                .map_err(|e| fail("could not read authorized_keys", e))?;
+            text
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
+        Err(_) => return Err(not_plain(".ssh/authorized_keys")),
+    };
+
     let normalised = public_key
         .split_whitespace()
         .take(2)
@@ -383,17 +454,16 @@ pub fn ssh_key(user: &str, action: KeyAction, public_key: &str) -> Result<usize,
             .retain(|l| l.split_whitespace().take(2).collect::<Vec<_>>().join(" ") != normalised),
     }
 
-    std::fs::write(&file, lines.join("\n") + "\n")
-        .map_err(|e| Failure::new("ssh", e.to_string()))?;
-    let _ = std::os::unix::fs::chown(&file, Some(uid), Some(gid));
-    set_mode(&file, 0o600);
+    ssh_dir
+        .write_atomic(
+            keys_name,
+            (lines.join("\n") + "\n").as_bytes(),
+            0o600,
+            Some((uid, gid)),
+        )
+        .map_err(|e| fail("could not write authorized_keys", e))?;
 
     Ok(lines.len())
-}
-
-fn set_mode(path: &Path, mode: u32) {
-    use std::os::unix::fs::PermissionsExt;
-    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
 }
 
 #[cfg(test)]
@@ -450,5 +520,113 @@ mod tests {
         assert!(!valid_public_key(
             "command=\"rm -rf\" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGmpAbc123def456ghi789jkl012"
         ));
+    }
+
+    const KEY: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGmpAbc123def456ghi789jkl012 dylan@laptop";
+    const OTHER: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOtherKey00000000000000000000 sam@desk";
+
+    /// A home folder, and who the tests run as (root in CI, or not).
+    fn home() -> (tempfile::TempDir, std::path::PathBuf, u32, u32) {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap().join("home");
+        std::fs::create_dir(&home).unwrap();
+        // SAFETY: both only read this process's own ids.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        (tmp, home, uid, gid)
+    }
+
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::symlink_metadata(path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777
+    }
+
+    #[test]
+    fn keys_are_added_once_and_removed() {
+        let (_tmp, home, uid, gid) = home();
+        let file = home.join(".ssh/authorized_keys");
+
+        assert_eq!(ssh_key_in(&home, uid, gid, KeyAction::Add, KEY).unwrap(), 1);
+        assert_eq!(ssh_key_in(&home, uid, gid, KeyAction::Add, KEY).unwrap(), 1);
+        assert_eq!(
+            ssh_key_in(&home, uid, gid, KeyAction::Add, OTHER).unwrap(),
+            2
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            format!("{KEY}\n{OTHER}\n")
+        );
+        assert_eq!(mode(&home.join(".ssh")), 0o700);
+        assert_eq!(mode(&file), 0o600);
+
+        assert_eq!(
+            ssh_key_in(&home, uid, gid, KeyAction::Remove, KEY).unwrap(),
+            1
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            format!("{OTHER}\n")
+        );
+        assert!(!home.join(".ssh/.authorized_keys.serveros-tmp").exists());
+    }
+
+    /// The home is the user's own, so they can put a link where the job
+    /// writes. The job must refuse it: following it would rewrite a file
+    /// somewhere else as root and hand it to the user.
+    #[test]
+    fn a_link_planted_in_the_home_is_refused_and_its_target_left_alone() {
+        use std::os::unix::fs::{symlink, MetadataExt};
+
+        for planted in ["authorized_keys", ".ssh", "hard link"] {
+            let (tmp, home, uid, gid) = home();
+            let elsewhere = tmp.path().join("elsewhere");
+            std::fs::create_dir(&elsewhere).unwrap();
+            let marker = elsewhere.join("authorized_keys");
+            std::fs::write(&marker, "somebody else's file\n").unwrap();
+            std::fs::set_permissions(&marker, std::os::unix::fs::PermissionsExt::from_mode(0o644))
+                .unwrap();
+            let before = std::fs::metadata(&marker).unwrap();
+            let folder_mode = mode(&elsewhere);
+
+            match planted {
+                ".ssh" => symlink(&elsewhere, home.join(".ssh")).unwrap(),
+                "authorized_keys" => {
+                    std::fs::create_dir(home.join(".ssh")).unwrap();
+                    symlink(&marker, home.join(".ssh/authorized_keys")).unwrap();
+                }
+                _ => {
+                    std::fs::create_dir(home.join(".ssh")).unwrap();
+                    std::fs::hard_link(&marker, home.join(".ssh/authorized_keys")).unwrap();
+                }
+            }
+
+            for action in [KeyAction::Add, KeyAction::Remove] {
+                let refused = ssh_key_in(&home, uid, gid, action, KEY).unwrap_err();
+                assert!(refused.message.contains("left it alone"), "{planted}");
+            }
+            let after = std::fs::metadata(&marker).unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&marker).unwrap(),
+                "somebody else's file\n",
+                "{planted}"
+            );
+            assert_eq!(after.mode(), before.mode(), "{planted}");
+            assert_eq!(after.uid(), before.uid(), "{planted}");
+            assert_eq!(mode(&elsewhere), folder_mode, "{planted}");
+            let names: Vec<_> = std::fs::read_dir(&elsewhere)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert_eq!(
+                names,
+                ["authorized_keys"],
+                "{planted}: nothing else written there"
+            );
+        }
     }
 }

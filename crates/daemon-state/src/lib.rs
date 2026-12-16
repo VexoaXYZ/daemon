@@ -129,6 +129,25 @@ impl State {
         })
     }
 
+    pub fn kv_delete(&self, key: &str) -> Result<()> {
+        self.with(|c| {
+            c.execute("DELETE FROM kv WHERE key = ?1", params![key])?;
+            Ok(())
+        })
+    }
+
+    /// The keys that start with `prefix`, in order.
+    pub fn kv_keys(&self, prefix: &str) -> Result<Vec<String>> {
+        self.with(|c| {
+            let mut stmt =
+                c.prepare("SELECT key FROM kv WHERE substr(key, 1, ?2) = ?1 ORDER BY key")?;
+            let keys = stmt
+                .query_map(params![prefix, prefix.chars().count() as i64], |r| r.get(0))?
+                .collect::<std::result::Result<Vec<String>, _>>()?;
+            Ok(keys)
+        })
+    }
+
     pub fn now() -> i64 {
         time::OffsetDateTime::now_utc().unix_timestamp()
     }
@@ -146,6 +165,29 @@ mod tests {
         state.kv_set("x", "1").unwrap();
         state.kv_set("x", "2").unwrap();
         assert_eq!(state.kv_get("x").unwrap().as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn kv_deletes_one_key() {
+        let state = State::in_memory().unwrap();
+        state.kv_set("a", "1").unwrap();
+        state.kv_set("ab", "2").unwrap();
+        state.kv_delete("a").unwrap();
+        state.kv_delete("missing").unwrap();
+        assert_eq!(state.kv_get("a").unwrap(), None);
+        assert_eq!(state.kv_get("ab").unwrap().as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn kv_keys_are_listed_by_prefix() {
+        let state = State::in_memory().unwrap();
+        for key in ["deploy.b", "deploy.a", "deployx", "other", "deploy%"] {
+            state.kv_set(key, "1").unwrap();
+        }
+        assert_eq!(
+            state.kv_keys("deploy.").unwrap(),
+            vec!["deploy.a".to_string(), "deploy.b".to_string()]
+        );
     }
 
     #[test]

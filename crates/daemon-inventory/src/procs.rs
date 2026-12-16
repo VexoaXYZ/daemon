@@ -4,7 +4,14 @@
 //! /proc, and files inside a container through its process's root.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+
+use daemon_core::safefs::Dir;
+
+/// The most of a config file inside a container's root that is read.
+const MAX_INSIDE_READ: u64 = 4 * 1024 * 1024;
 
 /// The servers looked for, by the name their process goes by.
 pub const SERVERS: &[&str] = &["nginx", "httpd", "apache2", "caddy", "traefik"];
@@ -42,6 +49,8 @@ pub struct WebProcess {
     pub root: PathBuf,
     /// Its working directory, inside its root.
     pub cwd: Option<PathBuf>,
+    /// The uid and gid it runs as.
+    pub owner: Option<(u32, u32)>,
 }
 
 impl WebProcess {
@@ -89,13 +98,56 @@ pub fn rooted(root: &Path, inside: &Path) -> PathBuf {
 /// container's output.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Resolved {
-    /// A file, as seen from here.
+    /// A file, as seen from here. Inside a container's root, a path with
+    /// no link left in it.
     File(PathBuf),
     Stdout,
     Stderr,
+    /// Nowhere that can be read: a folder on the way is missing, or the
+    /// links never end.
+    Nowhere,
 }
 
+/// Whether paths are the machine's own, read as they are, or a
+/// container's, where every link has to be followed inside its root.
+fn is_machine(root: &Path) -> bool {
+    root == Path::new("/")
+}
+
+/// The folder `path` (absolute, inside the root) is in, opened inside the
+/// root with every link followed there, with that folder's real path
+/// inside the root and the path's last name.
+fn folder_inside(root: &Dir, path: &Path) -> Option<(Dir, PathBuf, OsString)> {
+    let name = path.file_name()?.to_os_string();
+    let parent = path.parent()?;
+    match root.locate(parent) {
+        Ok(found) => {
+            let dir = found.dir.sub(&found.name).ok()?;
+            Some((dir, found.inside.join(&found.name), name))
+        }
+        // The root folder itself.
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
+            Some((root.try_clone().ok()?, PathBuf::from("/"), name))
+        }
+        Err(_) => None,
+    }
+}
+
+/// Where `inside` leads. For a container's root this never leaves the
+/// root: a container chooses what is in its own files, links included,
+/// and `/proc/<pid>/root/var/log/x` with `x -> /etc` would otherwise be
+/// the machine's `/etc` to the kernel. So the links are followed here, one
+/// name at a time, each read inside the opened root, and what comes back
+/// has none left in it. Whoever opens that path later must still not
+/// follow links (the container can put one there afterwards); see
+/// `daemon_deploy::existing::Tailer::read_inside`.
 pub fn resolve_in(root: &Path, inside: &Path) -> Resolved {
+    if is_machine(root) {
+        return resolve_on_machine(inside);
+    }
+    let Ok(opened) = Dir::open(root) else {
+        return Resolved::Nowhere;
+    };
     let mut path = inside.to_path_buf();
     for _ in 0..8 {
         match stream_of(&path) {
@@ -103,8 +155,32 @@ pub fn resolve_in(root: &Path, inside: &Path) -> Resolved {
             Some(2) => return Resolved::Stderr,
             _ => {}
         }
-        let here = rooted(root, &path);
-        match std::fs::read_link(&here) {
+        let Some((dir, folder, name)) = folder_inside(&opened, &path) else {
+            return Resolved::Nowhere;
+        };
+        match dir.read_link(&name) {
+            Ok(target) => {
+                path = if target.is_absolute() {
+                    target
+                } else {
+                    folder.join(target)
+                };
+            }
+            Err(_) => return Resolved::File(rooted(root, &folder.join(name))),
+        }
+    }
+    Resolved::Nowhere
+}
+
+fn resolve_on_machine(inside: &Path) -> Resolved {
+    let mut path = inside.to_path_buf();
+    for _ in 0..8 {
+        match stream_of(&path) {
+            Some(1) => return Resolved::Stdout,
+            Some(2) => return Resolved::Stderr,
+            _ => {}
+        }
+        match std::fs::read_link(&path) {
             Ok(target) => {
                 path = if target.is_absolute() {
                     target
@@ -112,10 +188,10 @@ pub fn resolve_in(root: &Path, inside: &Path) -> Resolved {
                     path.parent().unwrap_or(Path::new("/")).join(target)
                 };
             }
-            Err(_) => return Resolved::File(here),
+            Err(_) => return Resolved::File(path),
         }
     }
-    Resolved::File(rooted(root, &path))
+    Resolved::File(path)
 }
 
 /// 1 or 2 for the paths that mean a process's own output.
@@ -127,12 +203,42 @@ fn stream_of(path: &Path) -> Option<u8> {
     }
 }
 
+/// What `inside` is in a container's root, links followed inside it:
+/// whether it's a file or a folder.
+fn kind_inside(root: &Dir, inside: &Path) -> Option<daemon_core::safefs::Stat> {
+    let found = root.locate(inside).ok()?;
+    found.dir.stat(&found.name).ok()
+}
+
 /// Reads a file inside a root, following its symlinks inside that root.
+/// In a container's root the file is opened through the root itself, one
+/// name at a time, so nothing the container does to the path meanwhile
+/// makes this read a file of the machine's.
 pub fn read_in(root: &Path, inside: &Path) -> Option<String> {
-    match resolve_in(root, inside) {
-        Resolved::File(path) => std::fs::read_to_string(path).ok(),
-        _ => None,
+    if is_machine(root) {
+        return match resolve_on_machine(inside) {
+            Resolved::File(path) => std::fs::read_to_string(path).ok(),
+            _ => None,
+        };
     }
+    if stream_of(inside).is_some() {
+        return None;
+    }
+    let file = Dir::open(root).ok()?.open_file_inside(inside).ok()?;
+    let mut text = String::new();
+    file.take(MAX_INSIDE_READ).read_to_string(&mut text).ok()?;
+    Some(text)
+}
+
+/// Whether `inside` is a folder in the root.
+pub fn is_dir_in(root: &Path, inside: &Path) -> bool {
+    if is_machine(root) {
+        return matches!(resolve_on_machine(inside), Resolved::File(ref d) if d.is_dir());
+    }
+    Dir::open(root)
+        .ok()
+        .and_then(|root| kind_inside(&root, inside))
+        .is_some_and(|stat| stat.is_dir())
 }
 
 /// The files inside a root an include pattern names (`*` in the last part
@@ -143,25 +249,48 @@ pub fn glob_in(root: &Path, pattern: &Path, budget: &mut usize) -> Vec<PathBuf> 
         return Vec::new();
     };
     let parent = pattern.parent().unwrap_or(Path::new("/"));
+    // A container's root is opened once, and everything is looked up
+    // inside it.
+    let opened = if is_machine(root) {
+        None
+    } else {
+        match Dir::open(root) {
+            Ok(dir) => Some(dir),
+            Err(_) => return Vec::new(),
+        }
+    };
+    let is_file = |inside: &Path| match &opened {
+        None => matches!(resolve_on_machine(inside), Resolved::File(ref f) if f.is_file()),
+        Some(root) => kind_inside(root, inside).is_some_and(|stat| stat.is_file()),
+    };
     if !name.contains('*') {
-        if *budget > 0 && matches!(resolve_in(root, pattern), Resolved::File(ref f) if f.is_file())
-        {
+        if *budget > 0 && is_file(pattern) {
             *budget -= 1;
             return vec![pattern.to_path_buf()];
         }
         return Vec::new();
     }
     let (head, tail) = name.split_once('*').unwrap_or((name, ""));
-    let dir = match resolve_in(root, parent) {
-        Resolved::File(dir) => dir,
-        _ => return Vec::new(),
+    let listed: Vec<OsString> = match &opened {
+        None => {
+            let Resolved::File(dir) = resolve_on_machine(parent) else {
+                return Vec::new();
+            };
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return Vec::new();
+            };
+            entries.flatten().map(|e| e.file_name()).collect()
+        }
+        Some(root) => {
+            let Ok(names) = root.open_dir_inside(parent).and_then(|dir| dir.names()) else {
+                return Vec::new();
+            };
+            names
+        }
     };
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut names: Vec<String> = entries
-        .flatten()
-        .filter_map(|e| e.file_name().into_string().ok())
+    let mut names: Vec<String> = listed
+        .into_iter()
+        .filter_map(|f| f.into_string().ok())
         .filter(|f| f.starts_with(head) && f.ends_with(tail) && f.len() >= head.len() + tail.len())
         .collect();
     names.sort();
@@ -171,7 +300,7 @@ pub fn glob_in(root: &Path, pattern: &Path, budget: &mut usize) -> Vec<PathBuf> 
             break;
         }
         let inside = parent.join(&file);
-        if matches!(resolve_in(root, &inside), Resolved::File(ref f) if f.is_file()) {
+        if is_file(&inside) {
             *budget -= 1;
             found.push(inside);
         }
@@ -241,6 +370,10 @@ pub fn discover_in(proc_dir: &Path) -> Vec<WebProcess> {
             PathBuf::from("/")
         };
         let cwd = std::fs::read_link(dir.join("cwd")).ok();
+        let owner = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(&dir).ok().map(|m| (m.uid(), m.gid()))
+        };
         found.push(WebProcess {
             pid,
             server: server.to_string(),
@@ -249,6 +382,7 @@ pub fn discover_in(proc_dir: &Path) -> Vec<WebProcess> {
             container_id,
             root,
             cwd,
+            owner,
         });
     }
     found
@@ -396,6 +530,71 @@ mod tests {
             vec![PathBuf::from("/etc/nginx/sites-enabled/shop")]
         );
         assert_eq!(budget, 9);
+    }
+
+    #[test]
+    fn a_link_in_a_container_s_files_never_leads_out_of_its_root() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let tmp = tmp.path().canonicalize().unwrap();
+        // The machine's own file, outside the container's root.
+        let machine = tmp.join("machine-etc");
+        std::fs::create_dir_all(&machine).unwrap();
+        std::fs::write(machine.join("shadow"), "root:machine-hash:1::::::\n").unwrap();
+        // The container's files.
+        let root = tmp.join("root");
+        std::fs::create_dir_all(root.join("var/log/nginx")).unwrap();
+        std::fs::create_dir_all(root.join("srv/logs")).unwrap();
+        std::fs::create_dir_all(root.join("etc")).unwrap();
+        std::fs::write(root.join("etc/shadow"), "root:container-hash:1::::::\n").unwrap();
+        std::fs::write(root.join("srv/logs/access.log"), "a line\n").unwrap();
+
+        // A folder on the way that is a link to somewhere on the machine:
+        // it is looked for inside the root, where it isn't.
+        symlink(&machine, root.join("var/log/x")).unwrap();
+        let through = Path::new("/var/log/x/shadow");
+        assert_eq!(resolve_in(&root, through), Resolved::Nowhere);
+        assert_eq!(read_in(&root, through), None);
+        assert!(glob_in(&root, Path::new("/var/log/x/*"), &mut 10).is_empty());
+        assert!(!is_dir_in(&root, Path::new("/var/log/x")));
+
+        // `/etc` in a container is the container's own, and so is `..`.
+        symlink("/etc", root.join("var/log/y")).unwrap();
+        symlink("../../../../../../etc", root.join("var/log/z")).unwrap();
+        for inside in ["/var/log/y/shadow", "/var/log/z/shadow"] {
+            assert_eq!(
+                resolve_in(&root, Path::new(inside)),
+                Resolved::File(root.join("etc/shadow")),
+                "{inside}"
+            );
+            assert_eq!(
+                read_in(&root, Path::new(inside)).as_deref(),
+                Some("root:container-hash:1::::::\n")
+            );
+        }
+
+        // The file itself a link out: nowhere. A link that stays inside is
+        // followed, and what comes back has no link left in it.
+        symlink(machine.join("shadow"), root.join("var/log/nginx/out.log")).unwrap();
+        assert_eq!(read_in(&root, Path::new("/var/log/nginx/out.log")), None);
+        symlink("/srv/logs", root.join("var/log/app")).unwrap();
+        assert_eq!(
+            resolve_in(&root, Path::new("/var/log/app/access.log")),
+            Resolved::File(root.join("srv/logs/access.log"))
+        );
+        assert_eq!(
+            glob_in(&root, Path::new("/var/log/app/*.log"), &mut 10),
+            [PathBuf::from("/var/log/app/access.log")]
+        );
+        assert!(is_dir_in(&root, Path::new("/var/log/app")));
+
+        // Links that never end lead nowhere.
+        symlink("loop", root.join("var/log/loop")).unwrap();
+        assert_eq!(
+            resolve_in(&root, Path::new("/var/log/loop/access.log")),
+            Resolved::Nowhere
+        );
     }
 
     #[test]

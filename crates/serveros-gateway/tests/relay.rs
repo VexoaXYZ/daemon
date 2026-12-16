@@ -247,6 +247,8 @@ fn hello() -> Hello {
         error_reports: None,
         pinned_version: None,
         proxy: None,
+        deploy_secrets: None,
+        deploy_secrets_path: None,
     }
 }
 

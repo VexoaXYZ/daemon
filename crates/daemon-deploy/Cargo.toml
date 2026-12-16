@@ -27,4 +27,9 @@ uuid.workspace = true
 miniz_oxide.workspace = true
 
 [dev-dependencies]
+# The harness example reads the networks the network-harness has up.
+daemon-network.workspace = true
 tempfile.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true

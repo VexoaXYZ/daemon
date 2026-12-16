@@ -15,6 +15,7 @@ pub mod proxy;
 pub mod railpack;
 pub mod registry;
 pub mod releases;
+pub mod secrets;
 pub mod site_options;
 pub mod timing;
 pub mod traffic;

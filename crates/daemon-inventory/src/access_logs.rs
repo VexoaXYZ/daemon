@@ -110,6 +110,18 @@ impl LogFile {
 pub enum LogTarget {
     /// A file, as seen from the machine.
     File(PathBuf),
+    /// A file inside a container's root. `file` is where it is as seen
+    /// from the machine (through `root`, a process's `/proc/<pid>/root`),
+    /// with every link in it already followed inside the root. `id` is
+    /// which folder the root was when this was worked out (its device and
+    /// inode), so a reader can tell when the process is gone and its
+    /// number has gone to another. Never opened by `file` as a plain
+    /// path: the container can change what is on the way to it.
+    Inside {
+        root: PathBuf,
+        file: PathBuf,
+        id: (u64, u64),
+    },
     /// A container's output, as Docker keeps it.
     Container { id: String, stderr: bool },
 }
@@ -237,8 +249,34 @@ pub fn discover_in(paths: &Paths) -> Vec<VhostLogs> {
 /// Where a log's lines can be read, from the path its config names, and
 /// None when they can't (a host server's own output goes to the journal).
 pub fn target_of(paths: &Paths, path: &Path) -> Option<LogTarget> {
-    match (resolve_in(&paths.root, path), &paths.container) {
-        (Resolved::File(file), _) => Some(LogTarget::File(file)),
+    target_in(&paths.root, paths.container.as_ref(), path)
+}
+
+/// The same for Caddy and Traefik, whose configs name a log's file
+/// outright: on the machine it is read at that path as it is; in a
+/// container it is found inside the container's root like any other.
+pub fn file_target(root: &Path, container: Option<&Container>, path: &Path) -> Option<LogTarget> {
+    if root == Path::new("/") {
+        Some(LogTarget::File(path.to_path_buf()))
+    } else {
+        target_in(root, container, path)
+    }
+}
+
+/// Where the log at `path` (as a config inside `root` names it) is read
+/// from: a file of the machine's, a file inside a container's root, or
+/// the container's output.
+pub fn target_in(root: &Path, container: Option<&Container>, path: &Path) -> Option<LogTarget> {
+    match (resolve_in(root, path), container) {
+        (Resolved::File(file), _) if root == Path::new("/") => Some(LogTarget::File(file)),
+        (Resolved::File(file), _) => {
+            let id = daemon_core::safefs::Dir::open(root).ok()?.identity().ok()?;
+            Some(LogTarget::Inside {
+                root: root.to_path_buf(),
+                file,
+                id,
+            })
+        }
         (Resolved::Stdout, Some(c)) => Some(LogTarget::Container {
             id: c.id.clone(),
             stderr: false,
@@ -247,7 +285,7 @@ pub fn target_of(paths: &Paths, path: &Path) -> Option<LogTarget> {
             id: c.id.clone(),
             stderr: true,
         }),
-        (_, None) => None,
+        (Resolved::Nowhere, _) | (_, None) => None,
     }
 }
 
@@ -724,7 +762,7 @@ impl ApacheWalk<'_> {
             "include" | "includeoptional" => {
                 for pattern in args {
                     let full = resolve(&self.root, pattern);
-                    let is_dir = matches!(resolve_in(&self.fs_root, &full), Resolved::File(ref d) if d.is_dir());
+                    let is_dir = crate::procs::is_dir_in(&self.fs_root, &full);
                     let files = if is_dir {
                         glob_in(&self.fs_root, &full.join("*"), &mut self.budget)
                     } else {

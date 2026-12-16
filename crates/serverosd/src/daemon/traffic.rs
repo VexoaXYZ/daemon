@@ -38,6 +38,10 @@ pub const EXISTING_KEY: &str = "traffic.existing";
 const MARKS_KEY: &str = "traffic.existing.marks";
 /// The time of the last line read from each container's output.
 const STREAMS_KEY: &str = "traffic.existing.streams";
+/// "1" while the first read after a start is under way. A read that ends
+/// the daemon (a line the reader can't take, with panics set to abort)
+/// leaves it set, and the next start sees it.
+const READING_KEY: &str = "traffic.existing.reading";
 /// Log files set by hand (`TrafficSource`), as JSON.
 pub const MANUAL_KEY: &str = "traffic.manual";
 /// The longest a look at the machine's web servers may take.
@@ -83,7 +87,26 @@ pub async fn existing_plan(app: &App, proxy: &Proxy) -> Plan {
         .unwrap_or_default()
 }
 
+/// At start: when the last start's first read never finished, the daemon
+/// went down in it, and reading the same lines again would take it down
+/// again, every few seconds, for good. So the saved places are dropped and
+/// every log is picked up from its end: some hits go uncounted, and the
+/// machine stays in ServerOS. True when that happened.
+fn skip_what_ended_the_last_read(state: &daemon_state::State) -> bool {
+    let unfinished = state.kv_get(READING_KEY).ok().flatten().as_deref() == Some("1");
+    if unfinished {
+        let _ = state.kv_set(MARKS_KEY, "{}");
+        let _ = state.kv_set(STREAMS_KEY, "{}");
+        let _ = state.kv_set(READING_KEY, "0");
+    }
+    unfinished
+}
+
 pub async fn run(app: Arc<App>) {
+    if skip_what_ended_the_last_read(&app.state) {
+        warn!("the daemon stopped in the middle of reading the traffic logs last time, so they are read from their ends now and the lines before are not counted");
+    }
+    let mut first_read = true;
     let mut tick = tokio::time::interval(EVERY);
     let mut rollups = Rollups::new();
     let mut pending: Vec<TrafficRollup> = Vec::new();
@@ -142,6 +165,9 @@ pub async fn run(app: Arc<App>) {
             plan = Some(existing_plan(&app, &proxy).await);
         }
         let now = daemon_state::State::now();
+        if first_read {
+            let _ = app.state.kv_set(READING_KEY, "1");
+        }
         // Containers' output comes through Docker, before the files.
         let lines = match (&plan, existing_on) {
             (Some(plan), true) => streams.read(Path::new(DOCKER_SOCKET), plan, now).await,
@@ -171,6 +197,9 @@ pub async fn run(app: Arc<App>) {
         };
         if let Some(marks) = tailer.saved() {
             let _ = app.state.kv_set(MARKS_KEY, &marks);
+        }
+        if std::mem::take(&mut first_read) {
+            let _ = app.state.kv_set(READING_KEY, "0");
         }
 
         if existing_on {
@@ -214,7 +243,41 @@ async fn send(app: &App, rollups: &[TrafficRollup], mut sites: Option<Vec<Traffi
             gap_before: false,
             traffic: chunk.to_vec(),
             traffic_sites: sites.take(),
+            other: None,
         }))
         .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_read_that_ended_the_daemon_is_not_tried_again() {
+        let state = daemon_state::State::in_memory().unwrap();
+        state
+            .kv_set(
+                MARKS_KEY,
+                r#"{"/var/log/nginx/access.log":{"inode":7,"offset":100,"at":1}}"#,
+            )
+            .unwrap();
+
+        // A start after a read that finished keeps its places.
+        state.kv_set(READING_KEY, "0").unwrap();
+        assert!(!skip_what_ended_the_last_read(&state));
+        assert!(state
+            .kv_get(MARKS_KEY)
+            .unwrap()
+            .unwrap()
+            .contains("access.log"));
+
+        // A start after one that never finished starts every log at its
+        // end, once.
+        state.kv_set(READING_KEY, "1").unwrap();
+        assert!(skip_what_ended_the_last_read(&state));
+        assert_eq!(state.kv_get(MARKS_KEY).unwrap().as_deref(), Some("{}"));
+        assert_eq!(state.kv_get(STREAMS_KEY).unwrap().as_deref(), Some("{}"));
+        assert!(!skip_what_ended_the_last_read(&state));
     }
 }

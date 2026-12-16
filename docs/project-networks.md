@@ -35,7 +35,7 @@ One job brings a project's network up on this machine, or takes it down.
 | `address` | This machine's address on the network, with its prefix. |
 | `listen_port` | The UDP port WireGuard listens on. |
 | `peers` | Every other machine on the network: its `public_key`, its `address`, and an `endpoint` (`host:port`) unless it can only dial in. |
-| `expose` | Every port this machine offers on its network address, and the local service (`target`) each one goes to. |
+| `expose` | Every port this machine offers on its network address, and the container port (`target`) each one goes to: a port a Docker container publishes on loopback, or a container's own address. |
 
 `up` is declarative. It sets exactly what it's given and can be sent again
 any time: peers that aren't listed are removed, listed ones keep their
@@ -61,6 +61,10 @@ behind.
 - At most 64 exposed ports, none of them 0 and none twice. A target is
   `ip:port` on loopback (127.0.0.0/8) or the Docker bridge range
   (172.16.0.0/12), nothing else.
+- A loopback target is never port 2019 (Caddy's admin API), 2375 or 2376
+  (Docker's API), or 47019 or 47020 (the daemon's own listeners for the
+  proxy). Those control the machine or every site on it, so no network is
+  given one, whatever the job says.
 
 ### What it makes
 
@@ -74,11 +78,33 @@ behind.
   12 characters so the name fits the kernel's 15. It gets the address and
   the peers; peers with an endpoint are kept alive every 25 seconds.
 - A small TCP forwarder for each exposed port, listening on the network
-  address and passing connections to the target. A database that only
-  listens on 127.0.0.1 is reachable from the project this way and from
+  address and passing connections to the target. A database container
+  published on 127.0.0.1 is reachable from the project this way and from
   nowhere else. The forwarder only takes connections from the network,
   from the machine itself, and from local containers whose address is on
   one of the machine's own `docker*` or `br-*` bridges.
+
+### What a forwarder will connect to
+
+The daemon runs as root, so a forwarder could reach anything that listens
+on loopback. It doesn't take the job's word for the target. Each
+connection is checked when it arrives:
+
+- A loopback target has to be a TCP port a Docker container publishes on
+  that address right now (`docker ps`, asked at most every 5 seconds):
+  `-p 127.0.0.1:5432:5432`, or one published on every address. A service
+  of the machine's own that only listens on loopback (a web server's
+  admin API, a database installed on the machine, the daemon) is not
+  reached, and neither is anything when Docker can't be asked.
+- A target in 172.16.0.0/12 has to be on one of the machine's `docker*`
+  or `br-*` bridges and not be the machine's own address on it. An
+  address elsewhere in that range (a provider's private network, say) is
+  not reached.
+
+A connection that fails the check is closed. `up` still succeeds when a
+target isn't published yet (the container may start later, and after a
+reboot the network comes up before Docker's containers do); its log says
+which offered ports refuse connections for now.
 
 ### The firewall
 
@@ -156,8 +182,10 @@ send it get what they always did.
   the log, as deploy settings are (values of 8 characters or more).
 - The job as `state.db` keeps it has each value replaced with `[redacted]`.
 - Names are letters, digits and underscores, not starting with a digit, and
-  not `PATH`, `HOME` or `LC_ALL`, which the daemon sets itself. A bad name
-  fails the job before anything runs.
+  not one a program the daemon runs as root would act on: `PATH`, `HOME`,
+  `TMPDIR`, anything starting `LD_`, `DOCKER_`, `GIT_`, `LC_` and the like
+  (the same names [deploys](deploys.md) keep away from the build). A bad
+  name fails the job before anything runs.
 
 A command gets 60 seconds unless the job asks for more, and never more than
 an hour (3600 seconds), long enough to copy a database between machines.

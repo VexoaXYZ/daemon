@@ -14,10 +14,14 @@ pub struct Request {
     pub confirmed: bool,
 }
 
+/// Takes known values out of a note before actions.log gets it.
+pub type Scrub = Arc<dyn Fn(&str) -> String + Send + Sync>;
+
 pub struct Grant {
     pub request: Request,
     audit: Arc<AuditLog>,
     started: std::time::Instant,
+    scrub: Option<Scrub>,
 }
 
 impl std::fmt::Debug for Grant {
@@ -42,14 +46,23 @@ impl Grant {
             ),
         };
 
+        let message = message.map(|m| scrubbed(self.scrub.as_ref(), m));
+
         let _ = self.audit.record(Entry {
             actor: &self.request.actor,
             action: self.request.operation.verb(),
-            target: &self.request.operation.target(),
+            target: &scrubbed(self.scrub.as_ref(), self.request.operation.target()),
             outcome,
             duration,
             note: message.as_deref(),
         });
+    }
+}
+
+fn scrubbed(scrub: Option<&Scrub>, text: String) -> String {
+    match scrub {
+        Some(scrub) => scrub(&text),
+        None => text,
     }
 }
 
@@ -131,6 +144,18 @@ impl Broker {
     }
 
     pub fn authorize(&self, request: Request) -> Result<Grant, Denied> {
+        self.authorize_with(request, None)
+    }
+
+    /// [`Broker::authorize`] for a job: every target and note it writes to
+    /// actions.log (started, refused, finished) goes through `scrub`, which
+    /// takes out the job's known values. The policy sees the operation as is.
+    pub fn authorize_scrubbed(&self, request: Request, scrub: Scrub) -> Result<Grant, Denied> {
+        self.authorize_with(request, Some(scrub))
+    }
+
+    fn authorize_with(&self, request: Request, scrub: Option<Scrub>) -> Result<Grant, Denied> {
+        let target = scrubbed(scrub.as_ref(), request.operation.target());
         let state = self.state.read().unwrap_or_else(|p| p.into_inner());
 
         if let Some(reason) = self.first_failing_check(&request, &state) {
@@ -139,10 +164,10 @@ impl Broker {
             let _ = self.audit.record(Entry {
                 actor: &request.actor,
                 action: request.operation.verb(),
-                target: &request.operation.target(),
+                target: &target,
                 outcome: Outcome::Refused,
                 duration: None,
-                note: Some(&explanation),
+                note: Some(&scrubbed(scrub.as_ref(), explanation.clone())),
             });
 
             return Err(Denied {
@@ -156,7 +181,7 @@ impl Broker {
         let _ = self.audit.record(Entry {
             actor: &request.actor,
             action: request.operation.verb(),
-            target: &request.operation.target(),
+            target: &target,
             outcome: Outcome::Started,
             duration: None,
             note: None,
@@ -166,6 +191,7 @@ impl Broker {
             request,
             audit: Arc::clone(&self.audit),
             started: std::time::Instant::now(),
+            scrub,
         })
     }
 
@@ -271,6 +297,38 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert!(lines[0].contains("file.read") && lines[0].contains("started"));
         assert!(lines[1].contains("ok") && lines[1].contains("412 bytes"));
+    }
+
+    #[test]
+    fn a_scrubbed_grant_writes_no_known_value_to_actions_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let broker = broker(dir.path());
+        let scrub: Scrub = Arc::new(|text| text.replace("example pass phrase", "[redacted]"));
+        let snapshot = || {
+            request(
+                Operation::Data(DataOp::Snapshot {
+                    service: "app-example pass phrase-1".into(),
+                }),
+                false,
+            )
+        };
+
+        let grant = broker
+            .authorize_scrubbed(snapshot(), Arc::clone(&scrub))
+            .unwrap();
+        grant.finish(&Err("container app-example pass phrase-1 exited"), None);
+        broker.set_read_only(true);
+        assert!(broker.authorize_scrubbed(snapshot(), scrub).is_err());
+
+        let lines = log_lines(dir.path());
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].contains("started"));
+        assert!(lines[1].contains("container app-[redacted]-1 exited"));
+        assert!(lines[2].contains("refused"));
+        for line in &lines {
+            assert!(!line.contains("pass phrase"), "{line}");
+            assert!(line.contains("app-[redacted]-1"), "{line}");
+        }
     }
 
     #[test]

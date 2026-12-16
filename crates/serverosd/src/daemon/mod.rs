@@ -1,3 +1,4 @@
+mod agent_run;
 mod app;
 mod backup_ops;
 mod clone;
@@ -12,11 +13,16 @@ mod maintenance;
 mod network;
 mod packages;
 mod ports;
+mod process_stats;
+mod restarts;
+mod sandbox;
+mod serverless_build;
 mod service_ops;
 mod service_stats;
 mod tls_ask;
 mod traffic;
 mod tunnel;
+mod update_restarts;
 mod workers;
 
 use std::sync::Arc;
@@ -127,6 +133,24 @@ pub fn run(paths: Paths) -> anyhow::Result<()> {
         );
         if swept > 0 {
             info!(swept, "removed workspaces left by deploys that never finished");
+        }
+        // Before any job can start, so no run of this daemon's is swept.
+        let removed = agent_run::sweep(&paths.jobs_dir()).await;
+        if removed > 0 {
+            info!(removed, "removed what agent runs left when the daemon last stopped");
+        }
+        let removed = serverless_build::sweep(&paths.jobs_dir()).await;
+        if removed > 0 {
+            info!(removed, "removed what serverless builds left when the daemon last stopped");
+        }
+        {
+            let app = Arc::clone(&app);
+            tokio::spawn(async move {
+                let removed = app.deployer.reconcile_copies().await;
+                if !removed.is_empty() {
+                    info!(?removed, "removed copies of apps that neither the ledger nor the proxy knew of");
+                }
+            });
         }
 
         if recent_starts > 5 {

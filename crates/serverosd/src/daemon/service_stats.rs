@@ -17,6 +17,7 @@ const SYSTEMD_SLICE: &str = "/sys/fs/cgroup/system.slice";
 pub async fn run(app: Arc<App>) {
     let mut tick = tokio::time::interval(EVERY);
     let mut previous: HashMap<String, (u64, Instant)> = HashMap::new();
+    let mut processes = super::process_stats::ProcessSampler::default();
 
     loop {
         tick.tick().await;
@@ -28,13 +29,16 @@ pub async fn run(app: Arc<App>) {
         let mut samples = docker_samples(now, cores, &mut previous).await;
         samples.extend(systemd_samples(now, cores, &mut previous).await);
 
-        if !samples.is_empty() && app.status.read().unwrap().connected {
+        let other = processes.sample(Path::new("/proc"), cores);
+
+        if (!samples.is_empty() || other.is_some()) && app.status.read().unwrap().connected {
             app.send(Outbound::Telemetry(TelemetryBatch {
                 samples,
                 backfill: false,
                 gap_before: false,
                 traffic: Vec::new(),
                 traffic_sites: None,
+                other,
             }))
             .await;
         }
@@ -195,18 +199,11 @@ async fn systemd_samples(
     cores: f32,
     previous: &mut HashMap<String, (u64, Instant)>,
 ) -> Vec<Sample> {
-    let Ok(entries) = std::fs::read_dir(SYSTEMD_SLICE) else {
-        return Vec::new();
-    };
-
-    let units: Vec<String> = entries
-        .filter_map(|e| e.ok())
-        .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|name| name.ends_with(".service"))
-        .collect();
-    if units.is_empty() {
+    let found = service_dirs(Path::new(SYSTEMD_SLICE), 0);
+    if found.is_empty() {
         return Vec::new();
     }
+    let units: Vec<String> = found.iter().map(|(unit, _)| unit.clone()).collect();
 
     let mut args = vec![
         "show".to_string(),
@@ -223,8 +220,7 @@ async fn systemd_samples(
     let at = Instant::now();
     let mut samples = Vec::new();
 
-    for unit in units {
-        let dir = Path::new(SYSTEMD_SLICE).join(&unit);
+    for (unit, dir) in found {
         let Some(usage) = cgroup_usage(&dir, &unit, cores, at, previous) else {
             continue;
         };
@@ -248,6 +244,30 @@ async fn systemd_samples(
     }
 
     samples
+}
+
+/// The services under a slice, each with its cgroup directory. Instances of a
+/// template unit (postgresql@16-main.service, getty@tty1.service) sit in a
+/// slice of their own inside it (system-postgresql.slice), so slices are
+/// walked too.
+fn service_dirs(slice: &Path, depth: u8) -> Vec<(String, std::path::PathBuf)> {
+    let Ok(entries) = std::fs::read_dir(slice) else {
+        return Vec::new();
+    };
+
+    let mut found = Vec::new();
+    for entry in entries.filter_map(|e| e.ok()) {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if name.ends_with(".service") {
+            found.push((name, entry.path()));
+        } else if name.ends_with(".slice") && depth < 4 {
+            found.extend(service_dirs(&entry.path(), depth + 1));
+        }
+    }
+
+    found
 }
 
 fn container_cgroup(id: &str) -> Option<std::path::PathBuf> {
@@ -434,6 +454,31 @@ mod tests {
 
         assert_eq!(parsed["nginx.service"], (Some(900), Some(1)));
         assert_eq!(parsed["cron.service"], (None, Some(0)));
+    }
+
+    #[test]
+    fn services_in_a_template_units_slice_are_found() {
+        let root = std::env::temp_dir().join(format!("serverosd-slices-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let nested = root.join("system-postgresql.slice");
+        std::fs::create_dir_all(root.join("cron.service")).unwrap();
+        std::fs::create_dir_all(nested.join("postgresql@16-main.service")).unwrap();
+        std::fs::create_dir_all(root.join("docker-abc.scope")).unwrap();
+
+        let mut found = service_dirs(&root, 0);
+        found.sort();
+
+        assert_eq!(
+            found,
+            vec![
+                ("cron.service".to_string(), root.join("cron.service")),
+                (
+                    "postgresql@16-main.service".to_string(),
+                    nested.join("postgresql@16-main.service")
+                ),
+            ]
+        );
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

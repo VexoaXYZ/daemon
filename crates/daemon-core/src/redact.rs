@@ -17,53 +17,90 @@ static PATTERNS: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     .collect()
 });
 
+/// The usual patterns taken out: a password after its name, a bearer
+/// token, a URL's password, keys with a known prefix, a PEM key's body.
+/// The name, the punctuation and what follows are kept.
 pub fn redact(input: &str) -> String {
-    let mut out = input.to_string();
+    replace(input, pattern_spans(input))
+}
 
-    for pattern in PATTERNS.iter() {
-        out = pattern
-            .replace_all(&out, |caps: &regex::Captures| {
-                let key = caps.name("key").map(|m| m.as_str()).unwrap_or("");
-                let whole = caps.get(0).map(|m| m.as_str()).unwrap_or("");
-                let secret = caps.name("secret").map(|m| m.as_str()).unwrap_or("");
+/// Where each pattern finds a secret in `input`, all against the text as
+/// it came, so one pattern's `[redacted]` never hides another's match.
+fn pattern_spans(input: &str) -> Vec<(usize, usize)> {
+    PATTERNS
+        .iter()
+        .flat_map(|pattern| pattern.captures_iter(input))
+        .filter_map(|caps| caps.name("secret"))
+        .map(|secret| (secret.start(), secret.end()))
+        .collect()
+}
 
-                let start = caps.name("secret").map(|m| m.start()).unwrap_or(0)
-                    - caps.get(0).map(|m| m.start()).unwrap_or(0);
-                let tail = &whole[start + secret.len()..];
+/// Known values shorter than this many bytes are only replaced where they
+/// stand alone: no letter or digit (in any script) right before or after
+/// them. `80` in `on :80` and `zq7` in `pw=zq7` go; in `8080` or `zq7abc`
+/// they stay, so a short value printed straight against letters or digits
+/// is not caught. `_`, punctuation and accents that are separate
+/// characters count as a break, so `zq7` also goes from `zq7_old`.
+pub const MIN_KNOWN_LEN: usize = 4;
 
-                if key.is_empty() {
-                    format!("{REDACTED}{tail}")
-                } else {
-                    let sep = &whole[key.len()..start];
-                    format!("{key}{sep}{REDACTED}{tail}")
-                }
-            })
-            .into_owned();
+/// Every value in `known` and every pattern match replaced, found in the
+/// text as it came and replaced once. A pattern can't take half of a
+/// value first and leave the rest (`password: two words`), and a value
+/// can't hide the name a pattern needs (`db_password=…` with
+/// `db_password` known). Where matches overlap or touch, they go as one.
+pub fn redact_known(input: &str, known: &[&str]) -> String {
+    let mut known: Vec<&str> = known.iter().copied().filter(|v| !v.is_empty()).collect();
+    known.sort_unstable();
+    known.dedup();
+
+    let mut spans = pattern_spans(input);
+    for value in known {
+        let step = value.chars().next().map_or(1, char::len_utf8);
+        let mut from = 0;
+        // Every start, also one inside the last match (`abab` in `ababab`).
+        while let Some(found) = input[from..].find(value) {
+            let start = from + found;
+            let end = start + value.len();
+            if value.len() >= MIN_KNOWN_LEN || stands_alone(input, start, end) {
+                spans.push((start, end));
+            }
+            from = start + step;
+        }
+    }
+    replace(input, spans)
+}
+
+/// `input` with each span, merged where they overlap or touch, replaced
+/// by one [`REDACTED`].
+fn replace(input: &str, mut spans: Vec<(usize, usize)>) -> String {
+    spans.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+    for (start, end) in spans {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
     }
 
+    let mut out = String::with_capacity(input.len());
+    let mut at = 0;
+    for (start, end) in merged {
+        out.push_str(&input[at..start]);
+        out.push_str(REDACTED);
+        at = end;
+    }
+    out.push_str(&input[at..]);
     out
 }
 
-/// Known values shorter than this are never replaced: they'd match too
-/// much ordinary text.
-pub const MIN_KNOWN_LEN: usize = 4;
-
-/// [`redact`], then every value in `known` wherever it appears. Longer
-/// values go first, so one that contains a shorter one is replaced whole.
-pub fn redact_known(input: &str, known: &[&str]) -> String {
-    let mut out = redact(input);
-
-    let mut known: Vec<&str> = known
+/// Whether `input[start..end]` is a word or number of its own, with no
+/// letter or digit right before or after it.
+fn stands_alone(input: &str, start: usize, end: usize) -> bool {
+    let before = input[..start].chars().next_back();
+    let after = input[end..].chars().next();
+    [before, after]
         .iter()
-        .copied()
-        .filter(|s| s.len() >= MIN_KNOWN_LEN)
-        .collect();
-    known.sort_by_key(|s| std::cmp::Reverse(s.len()));
-    for secret in known {
-        out = out.replace(secret, REDACTED);
-    }
-
-    out
+        .all(|c| !c.is_some_and(char::is_alphanumeric))
 }
 
 /// The old rule, for jobs that hand over a list of values without saying
@@ -313,8 +350,81 @@ mod tests {
             redact_known("x=abcd-and-more y=abcd", &["abcd", "abcd-and-more"]),
             "x=[redacted] y=[redacted]"
         );
-        // Too short to replace anywhere.
-        assert_eq!(redact_known("on at 80", &["80"]), "on at 80");
+    }
+
+    #[test]
+    fn a_known_value_is_replaced_whole_before_any_pattern_cuts_it_up() {
+        // The password pattern alone takes only the first word.
+        assert_eq!(
+            redact("password: example pass phrase rejected"),
+            "password: [redacted] pass phrase rejected"
+        );
+        assert_eq!(
+            redact_known(
+                "password: example pass phrase rejected",
+                &["example pass phrase"]
+            ),
+            "password: [redacted] rejected"
+        );
+        // A pattern that stops at a quote, halfway through the value.
+        assert_eq!(
+            redact_known("DB_PASSWORD=fake'value-123 set", &["fake'value-123"]),
+            "DB_PASSWORD=[redacted] set"
+        );
+        // Two values that overlap in the text both go.
+        assert_eq!(
+            redact_known("x abcdefghij y", &["abcdefgh", "efghij"]),
+            "x [redacted] y"
+        );
+    }
+
+    #[test]
+    fn a_known_value_does_not_hide_another_secret_from_the_patterns() {
+        // The known value is the label the password pattern needs.
+        assert_eq!(
+            redact_known("db_password=example-pw-9", &["db_password"]),
+            "[redacted]=[redacted]"
+        );
+        assert_eq!(
+            redact_known(
+                "fake-header Authorization: Bearer example.token",
+                &["fake-header Authorization"]
+            ),
+            "[redacted]: Bearer [redacted]"
+        );
+    }
+
+    #[test]
+    fn a_value_that_overlaps_itself_is_replaced_every_time() {
+        // `abab` turns up at 0 and at 2; the second starts inside the first.
+        assert_eq!(redact_known("x ababab y", &["abab"]), "x [redacted] y");
+        assert_eq!(redact_known("é-é-é", &["é-é", "é-é"]), "[redacted]");
+    }
+
+    #[test]
+    fn a_short_known_value_is_replaced_where_it_stands_alone() {
+        let known = ["zq7", "80"];
+        assert_eq!(
+            redact_known("login as zq7 failed", &known),
+            "login as [redacted] failed"
+        );
+        assert_eq!(redact_known("pw=zq7", &known), "pw=[redacted]");
+        assert_eq!(redact_known("on at 80", &known), "on at [redacted]");
+        // Inside a longer word or number it is left, so the log still reads.
+        assert_eq!(
+            redact_known("zq7abc on port 8080, 1980", &known),
+            "zq7abc on port 8080, 1980"
+        );
+        // Values are looked for in the text as it came, so a short one
+        // never matches inside a `[redacted]` already put in.
+        assert_eq!(
+            redact_known("re: secret-value-here", &["re", "secret-value-here"]),
+            "[redacted]: [redacted]"
+        );
+        assert_eq!(
+            redact_known("dact: secret-value-here", &["dact", "secret-value-here"]),
+            "[redacted]: [redacted]"
+        );
     }
 
     fn secrets_of(vars: &[(&str, &str)]) -> Vec<String> {
@@ -438,5 +548,9 @@ mod tests {
         let line = "Step 7/12 : RUN npm ci -- exited 1";
 
         assert_eq!(redact(line), line);
+        assert_eq!(
+            redact_known(line, &["example pass phrase", "zq7", "q"]),
+            line
+        );
     }
 }

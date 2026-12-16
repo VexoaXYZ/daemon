@@ -93,21 +93,25 @@ fn version_probe(service: &DiscoveredService) -> Option<(&'static str, &'static 
     })
 }
 
+/// The service's version, asked of its own program.
+///
+/// The program is the one its command line or unit names, so whoever
+/// started the service chose it. It is never run as root unless only root
+/// can change it: see `exec::probe_user`.
 pub async fn detect_version(service: &DiscoveredService) -> Option<String> {
     let (default_program, args) = version_probe(service)?;
 
-    let program: String = service
+    let program: PathBuf = service
         .exec
         .as_deref()
         .and_then(|e| e.split_whitespace().next())
         .filter(|p| p.starts_with('/') && Path::new(p).exists())
-        .map(str::to_string)
-        .unwrap_or_else(|| default_program.to_string());
+        .map(PathBuf::from)
+        .or_else(|| exec::find_program(default_program))?;
+    let run_as = exec::probe_user(service.user.as_deref(), &program);
+    let stderr_too = matches!(service.name.as_str(), "nginx" | "apache");
 
-    let banner = match service.name.as_str() {
-        "nginx" | "apache" => exec::output_stderr_ok(&program, args, Duration::from_secs(5)).await,
-        _ => exec::output(&program, args, Duration::from_secs(5)).await,
-    }?;
+    let banner = exec::probe(&program, args, run_as, stderr_too, Duration::from_secs(5)).await?;
 
     exec::version_from_banner(&banner)
 }
@@ -262,6 +266,62 @@ mod tests {
             details: BTreeMap::new(),
             capabilities: vec![],
             origin: ServiceOrigin::Discovered,
+        }
+    }
+
+    /// Whoever starts a service picks the program its command line names:
+    /// any user can start one that listens on a port. Asking that program
+    /// for its version must not run it as root.
+    #[tokio::test]
+    async fn a_program_a_service_names_is_never_run_as_root() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        let marker = dir.path().join("ran-as");
+        let program = dir.path().join("redis-server");
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\nid -u > {}\necho 'Redis server v=7.2.4 sha=00000000:0'\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let tests_run_as = std::fs::metadata(&program).unwrap().uid();
+
+        let mut found = service("redis", ServiceManager::Manual);
+        found.exec = Some(format!("{} --port 6390", program.display()));
+        for user in [None, Some("root".to_string())] {
+            found.user = user;
+            let _ = std::fs::remove_file(&marker);
+            // A file just written can be busy for a moment while another
+            // test starts a process.
+            let mut version = None;
+            for _ in 0..20 {
+                version = detect_version(&found).await;
+                if version.is_some() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            assert_eq!(
+                version.as_deref(),
+                Some("7.2.4"),
+                "still asked, just not as root"
+            );
+
+            let ran_as = std::fs::read_to_string(&marker).unwrap();
+            if tests_run_as == 0 {
+                assert_eq!(
+                    ran_as.trim(),
+                    "65534",
+                    "as nobody, since the tests are root"
+                );
+            } else {
+                assert_ne!(ran_as.trim(), "0");
+            }
         }
     }
 

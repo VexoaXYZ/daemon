@@ -19,7 +19,7 @@ use crate::releases::{self, Copy, Release, ReleaseLedger};
 use crate::{git, health, RETAINED_RELEASES};
 
 mod scaling;
-pub use scaling::{ScaleResult, MAX_REPLICAS};
+pub use scaling::{EdgeJob, EdgeResult, ScaleResult, MAX_REPLICAS};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DeployResult {
@@ -453,10 +453,29 @@ impl Deployer {
         let commit = spec.commit.clone();
 
         let _lock = lock_app(&service, until, &mut cancel, progress).await?;
+        if spec.shared_storage {
+            self.confirm_shared_storage(&service);
+        }
 
         let ledger = ReleaseLedger::new(&self.state);
         let previous = ledger.current(&service);
         let slot = slot_for(&service, &commit, previous.as_ref());
+        // A release a `keep_previous` deploy left running may still be sent
+        // requests by another machine's proxy until it's retired, so its
+        // container isn't replaced before then.
+        if spec.keep_previous
+            && previous.as_ref().is_none_or(|p| p.container != slot.name)
+            && matches!(container::state(&slot.name).await, Ok((status, _)) if status == "running")
+        {
+            return Err(Failure::new(
+                "deploy",
+                format!(
+                    "{} still runs until it's retired, so it wasn't replaced",
+                    slot.name
+                ),
+            )
+            .with_next_step("Retire the release before, then deploy again."));
+        }
         // The live commit deployed again runs beside it: that release is
         // still serving if this one fails, so it isn't marked failed.
         let live_again =
@@ -792,6 +811,7 @@ impl Deployer {
             &prev.container,
             env_file.as_deref(),
             docker_env,
+            None,
             time,
             &mut cancel,
             progress,
@@ -861,7 +881,7 @@ impl Deployer {
 
         progress.phase("proxy", Some(80)).await;
         if let Err(failure) = proxy.ports_available_for(proxy.backend) {
-            return self.leave_proxy(service, port, failure, progress).await;
+            return Self::leave_proxy(service, port, failure, progress).await;
         }
         let attached = async {
             proxy.ensure_installed(cancel, progress).await?;
@@ -874,21 +894,55 @@ impl Deployer {
         .await;
         match attached {
             Ok(()) => ProxyRoute::Attached,
-            Err(failure) => self.leave_proxy(service, port, failure, progress).await,
+            Err(failure) => Self::leave_proxy(service, port, failure, progress).await,
         }
     }
 
+    /// Once a release with no domains is live: the app's own site comes off
+    /// the proxy, which would otherwise keep sending its old domains to the
+    /// release before, about to be stopped. Never fails the deploy, which
+    /// is live already; a note for its result when the site couldn't go.
+    async fn take_site_off(&self, service: &str, progress: &Progress) -> Option<String> {
+        // Its own cancel: the release is live, and the proxy has to match.
+        let (_tx, mut cancel) = never();
+        match self
+            .proxy()
+            .remove_site(service, &mut cancel, progress)
+            .await
+        {
+            Ok(true) => {
+                progress
+                    .line(format!(
+                        "{service} has no domains now, so its site was taken off the proxy"
+                    ))
+                    .await;
+                None
+            }
+            Ok(false) => None,
+            Err(failure) => {
+                let note = progress.scrub(&format!(
+                    "{service} has no domains now, but its old site couldn't be taken off the proxy: {}",
+                    failure.message
+                ));
+                progress.line(format!("warning: {note}")).await;
+                Some(note)
+            }
+        }
+    }
+
+    /// The deploy goes on without the proxy. The note is kept in the
+    /// deploy's result, so it is scrubbed as the log is: the proxy's
+    /// message can name another program's command line, or quote config.
     async fn leave_proxy(
-        &self,
         service: &str,
         port: u16,
         failure: Failure,
         progress: &Progress,
     ) -> ProxyRoute {
-        let note = format!(
+        let note = progress.scrub(&format!(
             "{service} is running on port {port}. {message} The reverse proxy was left as it is.",
             message = failure.message
-        );
+        ));
         progress.line(format!("warning: {note}")).await;
         if let Some(step) = &failure.next_step {
             progress.line(step.clone()).await;
@@ -1079,6 +1133,7 @@ impl Deployer {
                 self.remember_railpack_build(service, &tag, &fingerprint);
             }
             (_, Some(context)) => {
+                dockerfile_in_repository(workspace, context, spec.dockerfile.as_deref())?;
                 container::build(
                     context,
                     spec.dockerfile.as_deref(),
@@ -1136,7 +1191,14 @@ impl Deployer {
         for (volume, path) in &volumes {
             container::ensure_volume(volume, service).await?;
             progress
-                .line(format!("{path} is kept in volume {volume} between deploys"))
+                .line(if container::read_only(path) {
+                    format!(
+                        "{} is volume {volume}, mounted read-only",
+                        container::folder(path)
+                    )
+                } else {
+                    format!("{path} is kept in volume {volume} between deploys")
+                })
                 .await;
         }
 
@@ -1233,8 +1295,9 @@ impl Deployer {
 
         // Copies: as many as asked for, else as many as the live release
         // runs, so a deploy never scales an app down. Only an app the proxy
-        // serves, with a health check and no data on the machine, runs more
-        // than one; the rest run once, as before.
+        // serves, with a health check and no data on the machine it writes
+        // to, runs more than one; the rest run once, as before. Read-only
+        // volumes are mounted in every copy.
         let replicas = spec
             .replicas
             .or_else(|| previous.filter(|p| !p.is_compose()).map(Release::replicas))
@@ -1243,13 +1306,15 @@ impl Deployer {
         let mut copies: Vec<Copy> = Vec::new();
         let mut replicas_note = None;
         if replicas > 1 {
-            let proxied = !spec.domains.is_empty()
-                && self.proxy().backend != daemon_core::config::ProxyBackend::None;
+            // Copies for another machine's proxy need none here.
+            let proxied = spec.elsewhere
+                || (!spec.domains.is_empty()
+                    && self.proxy().backend != daemon_core::config::ProxyBackend::None);
             let why_not = if spec.health.is_none() {
                 Some("it has no health check")
             } else if !proxied {
                 Some("no reverse proxy serves its domains")
-            } else if !volumes.is_empty() {
+            } else if !scaling::copies_may_share(&volumes, self.shared_storage(service)) {
                 Some("it keeps data in volumes, which copies would share")
             } else {
                 None
@@ -1264,20 +1329,29 @@ impl Deployer {
                     progress.phase("copies", Some(74)).await;
                     let mut count = replicas - 1;
                     // The live release's copies run until the new ones are
-                    // serving: room is counted with them still there.
+                    // serving: room is counted with them still there. A
+                    // deploy never runs fewer copies than asked for, so one
+                    // without room for all of them fails and the live
+                    // release keeps serving. One that follows a rollback
+                    // runs as many as fit, as the rollback did.
                     let sized_by = previous
                         .filter(|p| !p.is_compose())
                         .map(|p| p.container.clone())
                         .unwrap_or_else(|| name.clone());
-                    let _admit = scaling::ADMIT.lock().await;
-                    if let Some(room) = scaling::room(&sized_by, limits.as_ref()).await {
-                        if room.fits() < count {
-                            let note = scaling::memory_note(service, count, room);
-                            progress.line(note.clone()).await;
-                            replicas_note = Some(note);
-                            count = room.fits();
+                    let admission = scaling::admit(service, &sized_by, limits.as_ref()).await?;
+                    match admission.room {
+                        Some(room) if spec.rollback => {
+                            let (fit, note) = scaling::as_many_as_fit(service, count, room);
+                            if let Some(note) = note {
+                                progress.line(note.clone()).await;
+                                replicas_note = Some(note);
+                            }
+                            count = fit;
                         }
+                        Some(room) => scaling::room_for_all(service, count, room)?,
+                        None => {}
                     }
+                    let _promise = admission.promise(count);
                     let plan = scaling::CopyPlan {
                         service,
                         image: &tag,
@@ -1383,6 +1457,13 @@ impl Deployer {
                 .promote(service, release, RETAINED_RELEASES)
                 .map_err(|e| Failure::new("record", e.to_string()))?
         };
+        // Deployed with no domains (they moved to another machine, say):
+        // the site it had would keep sending them to the release before.
+        let site_note = if spec.domains.is_empty() {
+            self.take_site_off(service, progress).await
+        } else {
+            None
+        };
         let result = DeployResult {
             service: service.clone(),
             commit: commit.clone(),
@@ -1394,7 +1475,10 @@ impl Deployer {
             limits,
             container_port: Some(container_port),
             build_method: Some(method.name().into()),
-            proxy_note: proxy_route.as_ref().and_then(ProxyRoute::note),
+            proxy_note: proxy_route
+                .as_ref()
+                .and_then(ProxyRoute::note)
+                .or(site_note),
             // Left alone, the release before it is the one serving.
             replicas: Some(if detached {
                 previous.map(Release::replicas).unwrap_or(1)
@@ -1437,7 +1521,13 @@ impl Deployer {
             }
         }
 
-        if !detached {
+        if spec.keep_previous {
+            if previous.is_some() {
+                progress
+                    .line("the release before keeps running until it's retired: another machine's proxy still sends to it")
+                    .await;
+            }
+        } else if !detached {
             if let Some(prev) = to_drain(previous, &name) {
                 progress.phase("drain", Some(95)).await;
                 tokio::time::sleep(Duration::from_secs(5)).await;
@@ -1523,6 +1613,38 @@ impl Deployer {
         replace_dir(workspace, &dir)?;
         let env_file = self.write_env(service, commit, &body)?;
 
+        // One service run as copies: as many as asked for, else as many as
+        // run now, so the deploy doesn't scale it down to its file's count.
+        let mut scale = None;
+        if let Some(target) = spec.compose_service.as_deref().map(str::trim) {
+            match scaling::compose_service_problem(target) {
+                Some(why) => {
+                    progress
+                        .line(format!(
+                            "{why}, so the Compose file says how many copies of it run"
+                        ))
+                        .await
+                }
+                None => {
+                    let running = container::compose_service_containers(&project, target)
+                        .await
+                        .map(|names| names.len() as u32)
+                        .unwrap_or(0);
+                    let copies = spec.replicas.unwrap_or(running);
+                    if spec.replicas.is_some() || copies > 1 {
+                        let copies = copies.clamp(1, MAX_REPLICAS);
+                        progress
+                            .line(format!(
+                                "running {target} as {copies} {}",
+                                if copies == 1 { "copy" } else { "copies" }
+                            ))
+                            .await;
+                        scale = Some((target, copies));
+                    }
+                }
+            }
+        }
+
         progress.phase("build", Some(40)).await;
         container::compose_up(
             &dir,
@@ -1530,6 +1652,7 @@ impl Deployer {
             &project,
             env_file.as_deref(),
             docker_env,
+            scale,
             left(until),
             cancel,
             progress,
@@ -1595,6 +1718,11 @@ impl Deployer {
             .promote(service, release.clone(), RETAINED_RELEASES)
             .map_err(|e| Failure::new("record", e.to_string()))?;
         self.drop_compose_backup(service);
+        let site_note = if spec.domains.is_empty() {
+            self.take_site_off(service, progress).await
+        } else {
+            None
+        };
         let result = DeployResult {
             service: service.clone(),
             commit: commit.clone(),
@@ -1604,8 +1732,8 @@ impl Deployer {
             previous: previous.map(|p| p.commit.clone()),
             restart_note: Some("Compose projects are recreated in place, so the service restarted briefly during this deploy.".into()),
             limits: None,
-            proxy_note: proxy_route.note(),
-            replicas: None,
+            proxy_note: proxy_route.note().or(site_note),
+            replicas: scale.map(|(_, copies)| copies),
             copies: Vec::new(),
             replicas_note: None,
             container_port: None,
@@ -1784,9 +1912,11 @@ impl Deployer {
                     copies = new;
                     replicas_note = note;
                 }
-                Err(failure) if failure.phase == "scale" => {
-                    // Not safe to copy (it keeps data on the machine): it
-                    // runs once, as it did when it was live before.
+                Err(failure) if scaling::rollback_runs_once(&failure) => {
+                    // Not safe to copy (it keeps data on the machine), or
+                    // its memory couldn't be counted: it runs once, as it
+                    // did when it was live before. A rollback never fails
+                    // for its copies' memory.
                     let note = format!("{service} runs as one copy: {}", failure.message);
                     progress.line(note.clone()).await;
                     replicas_note = Some(note);
@@ -1820,7 +1950,7 @@ impl Deployer {
             } else {
                 progress.phase("proxy", Some(80)).await;
                 let published = async {
-                    // An older daemon's Apache may lack the balancer modules.
+                    // An older daemon's proxy may need setting up first.
                     if !copies.is_empty() {
                         proxy.ensure_installed(&mut cancel, progress).await?;
                     }
@@ -1852,9 +1982,35 @@ impl Deployer {
             }
         }
 
-        ledger
-            .promote(service, release.clone(), RETAINED_RELEASES)
-            .map_err(|e| Failure::new("record", e.to_string()))?;
+        if let Err(e) = ledger.promote(service, release.clone(), RETAINED_RELEASES) {
+            // The ledger still has the live release: the proxy goes back
+            // to it, and what this started goes.
+            let (_tx, mut never) = never();
+            if current.is_some()
+                && !domains.is_empty()
+                && proxy.backend != daemon_core::config::ProxyBackend::None
+            {
+                let _ = self
+                    .point_proxy_back(service, domains, current.as_ref(), &mut never, progress)
+                    .await;
+            }
+            for copy in &copies {
+                container::remove(&copy.container, progress).await;
+            }
+            let _ = container::stop(
+                &release.container,
+                Duration::from_secs(60),
+                &mut never,
+                progress,
+            )
+            .await;
+            return Err(Failure::new("record", e.to_string()));
+        }
+        let site_note = if domains.is_empty() {
+            self.take_site_off(service, progress).await
+        } else {
+            None
+        };
 
         if let Some(prev) = &current {
             progress.phase("drain", Some(95)).await;
@@ -1889,7 +2045,7 @@ impl Deployer {
             limits: None,
             container_port: release.container_port,
             build_method: None,
-            proxy_note: None,
+            proxy_note: site_note,
             replicas: Some(1 + copies.len() as u32),
             copies,
             replicas_note,
@@ -2221,10 +2377,16 @@ fn build_context(
     Ok(real)
 }
 
+/// Writes the job's files into the build folder. A repository can commit
+/// anything under the names the job uses, a link out of the checkout
+/// included, and this runs as root: so every folder on the way is opened
+/// without following links, and the file takes its name from a new file
+/// beside it, replacing a link there instead of writing through it.
 fn write_files(
     workspace: &Path,
     files: &std::collections::BTreeMap<String, String>,
 ) -> Result<(), Failure> {
+    use daemon_core::safefs::Dir;
     use std::path::Component;
 
     if files.len() > MAX_JOB_FILES {
@@ -2236,19 +2398,24 @@ fn write_files(
             ),
         ));
     }
+    if files.is_empty() {
+        return Ok(());
+    }
 
+    let root = Dir::open(workspace)
+        .map_err(|e| Failure::new("files", format!("could not open the build folder: {e}")))?;
     for (name, content) in files {
         let relative = Path::new(name);
         let confined = !name.is_empty()
             && relative
                 .components()
                 .all(|c| matches!(c, Component::Normal(_)));
-        if !confined {
+        let Some(file_name) = relative.file_name().filter(|_| confined) else {
             return Err(Failure::new(
                 "files",
                 format!("{name:?} must be a relative path inside the workspace"),
             ));
-        }
+        };
         if content.len() > MAX_JOB_FILE_BYTES {
             return Err(Failure::new(
                 "files",
@@ -2256,19 +2423,47 @@ fn write_files(
             ));
         }
 
-        let path = workspace.join(relative);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                Failure::new(
-                    "files",
-                    format!("could not create {}: {e}", parent.display()),
-                )
-            })?;
-        }
-        std::fs::write(&path, content)
+        let parent = relative.parent().unwrap_or(Path::new(""));
+        let dir = root.descend_or_create(parent, None).map_err(|e| {
+            Failure::new(
+                "files",
+                format!(
+                    "could not write {name}: {} in the repository is a link or not a folder ({e})",
+                    parent.display()
+                ),
+            )
+            .with_next_step("Make it a real folder in the repository, or remove it.")
+        })?;
+        dir.write_atomic(file_name, content.as_bytes(), 0o644, None)
             .map_err(|e| Failure::new("files", format!("could not write {name}: {e}")))?;
     }
 
+    Ok(())
+}
+
+/// The Dockerfile a build reads has to be a file of the repository: docker
+/// reads it as root, so one that is (or is a link to) a file elsewhere on
+/// the machine would put that file's lines in the build's errors.
+fn dockerfile_in_repository(
+    workspace: &Path,
+    context: &Path,
+    dockerfile: Option<&str>,
+) -> Result<(), Failure> {
+    let name = dockerfile.filter(|d| !d.is_empty()).unwrap_or("Dockerfile");
+    // One that isn't there at all gets the build's own, fuller error.
+    let Ok(real) = context.join(name).canonicalize() else {
+        return Ok(());
+    };
+    let inside = workspace
+        .canonicalize()
+        .is_ok_and(|root| real.starts_with(root));
+    if !inside || !real.is_file() {
+        return Err(Failure::new(
+            "build",
+            format!("{name} leads outside the repository, or isn't a file"),
+        )
+        .with_next_step("Point the app at a Dockerfile that is a file in the repository."));
+    }
     Ok(())
 }
 
@@ -2319,6 +2514,74 @@ mod tests {
         let mut big = std::collections::BTreeMap::new();
         big.insert("big".to_string(), "x".repeat(MAX_JOB_FILE_BYTES + 1));
         assert!(write_files(dir.path(), &big).is_err());
+    }
+
+    #[test]
+    fn a_job_file_never_goes_through_a_link_the_repository_committed() {
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("target");
+        std::fs::write(&target, "untouched").unwrap();
+        let repo = tempfile::tempdir().unwrap();
+
+        // The file's own name is a link out of the checkout: the link is
+        // replaced by the file, and what it pointed at is left alone.
+        std::os::unix::fs::symlink(&target, repo.path().join(".env.production.local")).unwrap();
+        // So is one that points nowhere yet (a file root would create).
+        let fresh = outside.path().join("created-by-root");
+        std::os::unix::fs::symlink(&fresh, repo.path().join(".env.local")).unwrap();
+        let mut files = std::collections::BTreeMap::new();
+        files.insert(".env.production.local".to_string(), "A=1\n".to_string());
+        files.insert(".env.local".to_string(), "B=2\n".to_string());
+        write_files(repo.path(), &files).unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched");
+        assert!(!fresh.exists());
+        for (name, content) in [(".env.production.local", "A=1\n"), (".env.local", "B=2\n")] {
+            let written = repo.path().join(name);
+            assert!(written.symlink_metadata().unwrap().is_file(), "{name}");
+            assert_eq!(std::fs::read_to_string(&written).unwrap(), content);
+        }
+
+        // A folder on the way that is a link is refused, and nothing is
+        // made where it points.
+        std::os::unix::fs::symlink(outside.path(), repo.path().join(".serveros")).unwrap();
+        let mut files = std::collections::BTreeMap::new();
+        files.insert(
+            ".serveros/Dockerfile".to_string(),
+            "FROM scratch\n".to_string(),
+        );
+        files.insert(".serveros/deep/er/file".to_string(), "x".to_string());
+        assert!(write_files(repo.path(), &files).is_err());
+        assert!(!outside.path().join("Dockerfile").exists());
+        assert!(!outside.path().join("deep").exists());
+    }
+
+    #[test]
+    fn a_dockerfile_outside_the_repository_is_refused() {
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret"), "root:x\n").unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(repo.path().join("apps/web")).unwrap();
+        std::fs::write(repo.path().join("Dockerfile"), "FROM scratch\n").unwrap();
+        std::fs::write(repo.path().join("apps/web/Dockerfile"), "FROM scratch\n").unwrap();
+        std::os::unix::fs::symlink("Dockerfile", repo.path().join("Dockerfile.prod")).unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("secret"),
+            repo.path().join("Dockerfile.x"),
+        )
+        .unwrap();
+        let web = repo.path().join("apps/web");
+        let secret = outside.path().join("secret");
+
+        assert!(dockerfile_in_repository(repo.path(), repo.path(), None).is_ok());
+        assert!(
+            dockerfile_in_repository(repo.path(), repo.path(), Some("Dockerfile.prod")).is_ok()
+        );
+        assert!(dockerfile_in_repository(repo.path(), &web, Some("../../Dockerfile")).is_ok());
+        assert!(dockerfile_in_repository(repo.path(), repo.path(), Some("missing")).is_ok());
+        assert!(dockerfile_in_repository(repo.path(), repo.path(), Some("Dockerfile.x")).is_err());
+        assert!(dockerfile_in_repository(repo.path(), repo.path(), secret.to_str()).is_err());
+        assert!(dockerfile_in_repository(repo.path(), &web, Some("../../..")).is_err());
+        assert!(dockerfile_in_repository(repo.path(), repo.path(), Some("apps")).is_err());
     }
 
     #[test]
@@ -2756,13 +3019,18 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "APP_KEY=secret\n");
         assert!(deployer.write_env("app", "abc", "").unwrap().is_none());
 
-        // A container's file only has what docker can't be handed by name.
+        // A container's file has every value of one line; one that spans
+        // lines is handed to docker by name.
         let plan = container::plan_env(&BTreeMap::from([
             ("PATH".to_string(), "/app/bin:/usr/bin".to_string()),
+            ("PORT".to_string(), "3000".to_string()),
             ("KEY".to_string(), "line one\nline two".to_string()),
         ]))
         .unwrap();
-        assert_eq!(docker_env_file(&plan.file), "PATH=/app/bin:/usr/bin\n");
+        assert_eq!(
+            docker_env_file(&plan.file),
+            "PATH=/app/bin:/usr/bin\nPORT=3000\n"
+        );
     }
 
     #[test]
@@ -2859,5 +3127,28 @@ mod tests {
         .unwrap_err();
         assert_eq!(failure.phase, "waiting");
         assert!(failure.next_step.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_proxy_note_in_the_result_keeps_no_known_value() {
+        let state = Arc::new(State::in_memory().unwrap());
+        let id = uuid::Uuid::new_v4();
+        state.record_job(id, "test", "deploy", "{}").unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        let progress = Progress::new(id, Arc::clone(&state), tx, vec![]);
+        progress.add_secrets(["example pass phrase".to_string()]);
+        let failure = Failure::new(
+            "proxy",
+            "ports 80 and 443 are held by worker --pw example pass phrase.",
+        );
+
+        let route = Deployer::leave_proxy("shop", 3000, failure, &progress).await;
+
+        assert_eq!(
+            route.note().unwrap(),
+            "shop is running on port 3000. ports 80 and 443 are held by worker --pw [redacted]. \
+             The reverse proxy was left as it is."
+        );
     }
 }

@@ -15,7 +15,7 @@ use daemon_streams::LogTail;
 use serde_json::{json, Value};
 
 use super::app::App;
-use super::{machine, packages, ports};
+use super::{machine, packages, ports, restarts};
 
 pub struct JobHandler {
     pub app: Arc<App>,
@@ -37,7 +37,12 @@ impl Handler for JobHandler {
                 .filter(|s| !s.is_empty())
                 .collect(),
             Job::BackupTo { destination, .. } => super::backup_ops::secrets(destination),
+            Job::CloneSend { private_key, .. } => vec![private_key.clone()],
             Job::ServiceExec { .. } => daemon_services::exec::secrets(job),
+            Job::AgentRun { env, checkout, .. } => {
+                super::agent_run::secrets(env, checkout.as_ref())
+            }
+            Job::ServerlessBuild(spec) => super::serverless_build::secrets(spec),
             Job::ImageUpdate { registries, .. } => registries
                 .iter()
                 .map(|r| r.password.0.clone())
@@ -57,6 +62,7 @@ impl Handler for JobHandler {
                 .into_iter()
                 .filter(|t| !t.is_empty())
                 .collect(),
+            Job::Upstreams { env, .. } => job_env_secrets(env),
             _ => Vec::new(),
         }
     }
@@ -67,6 +73,17 @@ impl Handler for JobHandler {
             _ => daemon_core::redact::long_values(self.known_secrets(job)),
         }
     }
+}
+
+/// An edge job's secrets (its Origin CA certificate and key, a DNS
+/// provider's token), as sent and as used (trimmed): never kept in the job
+/// recorded in state.db, nor logged.
+fn job_env_secrets(env: &daemon_protocol::JobSecrets) -> Vec<String> {
+    env.0
+        .values()
+        .flat_map(|v| [v.clone(), v.trim().to_string()])
+        .filter(|v| !v.is_empty())
+        .collect()
 }
 
 /// A deploy's settings (the app's and its build's), repository token and
@@ -81,8 +98,97 @@ fn deploy_secrets(spec: &daemon_protocol::DeploySpec) -> Vec<String> {
         .chain(spec.build.iter().flat_map(|b| b.args.values().cloned()))
         .chain(spec.repo_token.iter().map(|t| t.0.clone()))
         .chain(spec.registries.iter().map(|r| r.password.0.clone()))
+        .chain(wrap_tokens(spec))
         .filter(|s| !s.is_empty())
         .collect()
+}
+
+/// A pre-deploy snapshot as the deploy's result lists it. The name is
+/// scrubbed as the log is: a Compose container's name can be made from
+/// the app's settings. The key (`docker:<id>`) and snapshot id are kept.
+fn snapshot_entry(
+    key: &str,
+    name: &str,
+    manifest: (&str, u64),
+    progress: &daemon_jobs::Progress,
+) -> Value {
+    json!({
+        "service": key,
+        "name": progress.scrub(name),
+        "snapshot": manifest.0,
+        "bytes": manifest.1,
+    })
+}
+
+/// Every value fetched from OpenBao, to scrub from the log: all of them,
+/// whatever their names, and a value over several lines (a PEM key) line
+/// by line too, since that's how it would turn up.
+fn fetched_secrets(values: &std::collections::BTreeMap<String, String>) -> Vec<String> {
+    values
+        .values()
+        .flat_map(|value| {
+            let lines = value
+                .lines()
+                .map(|line| line.trim().to_string())
+                .filter(|_| value.contains('\n'));
+            std::iter::once(value.clone()).chain(lines)
+        })
+        .collect()
+}
+
+/// Takes in the settings fetched from OpenBao: every value is scrubbed
+/// from the job's log from here on, before anything can print it, and
+/// they join the deploy's settings.
+async fn take_in_secrets(
+    progress: &daemon_jobs::Progress,
+    spec: &mut daemon_protocol::DeploySpec,
+    values: std::collections::BTreeMap<String, String>,
+) {
+    progress.add_secrets(fetched_secrets(&values));
+    progress
+        .line(format!("{} setting(s) read from OpenBao", values.len()))
+        .await;
+    spec.env.extend(values);
+}
+
+/// The event for a one-time token OpenBao turned down before it ran out:
+/// someone else unwrapped it first, so the panel can show it apart from
+/// a failed deploy. The detail and the action are the deploy's own, so
+/// they say when this machine's clock may be the cause instead. It names
+/// the settings, never a value or a token.
+fn secret_token_used(
+    service: &str,
+    host: &str,
+    settings: &[String],
+    failure: &Failure,
+) -> daemon_protocol::Event {
+    daemon_protocol::Event {
+        kind: daemon_protocol::EventKind::SecretTokenUsed,
+        severity: daemon_protocol::Severity::Warning,
+        summary: format!(
+            "A one-time OpenBao token for {} was turned down before it ran out",
+            settings.join(", ")
+        ),
+        detail: Some(format!(
+            "{}. The deploy of {service} stopped before anything was built.",
+            failure.message
+        )),
+        service: Some(service.to_string()),
+        data: [
+            ("host".to_string(), host.to_string()),
+            ("settings".to_string(), settings.join(",")),
+        ]
+        .into_iter()
+        .collect(),
+        suggested_action: failure.next_step.clone(),
+    }
+}
+
+/// The one-time tokens a deploy's secret settings are fetched with.
+fn wrap_tokens(spec: &daemon_protocol::DeploySpec) -> impl Iterator<Item = String> + '_ {
+    spec.secrets
+        .iter()
+        .flat_map(|s| s.wraps.iter().map(|w| w.token.0.clone()))
 }
 
 /// What's scrubbed from a deploy's log: the token and registry passwords
@@ -99,6 +205,7 @@ fn deploy_log_secrets(spec: &daemon_protocol::DeploySpec) -> Vec<String> {
         .into_iter()
         .chain(spec.repo_token.iter().map(|t| t.0.clone()))
         .chain(spec.registries.iter().map(|r| r.password.0.clone()))
+        .chain(wrap_tokens(spec))
         .filter(|s| !s.is_empty())
         .collect()
 }
@@ -212,20 +319,58 @@ async fn lifecycle(
     }
 }
 
+/// The id the panel gave this machine, which a number of backups to keep is
+/// remembered for.
+fn machine_id(app: &App) -> String {
+    app.config
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .machine
+        .id
+        .clone()
+}
+
+/// This machine, as the machine copy jobs see it.
+fn clone_machine(app: &App) -> daemon_machine_clone::Machine<'_> {
+    daemon_machine_clone::Machine {
+        root: std::path::PathBuf::from("/"),
+        paths: app.paths.clone(),
+        state: &app.state,
+        machine_id: machine_id(app),
+    }
+}
+
+/// For the actions log: how many backups of the service the machine keeps,
+/// when the panel said.
+fn kept_note(app: &App, keep: Option<usize>) -> String {
+    if keep.is_none() {
+        return String::new();
+    }
+    format!(
+        ", keeping the last {}",
+        app.snapshotter.keeping(keep).kept()
+    )
+}
+
 /// Put a snapshot back, stopping and starting the service the way its
-/// manager does where the strategy needs it.
+/// manager does where the strategy needs it. `keep` is from
+/// [`super::backup_ops::keep_for`]: with none, its pre-restore snapshot
+/// prunes to the default. That snapshot counts toward the backups kept only
+/// once the caller counts it.
 async fn restore_one(
     app: &App,
     ctx: &JobContext,
     managed: &ManagedService,
     strategy: &daemon_backup::Strategy,
     snapshot: &str,
-) -> Result<(String, daemon_backup::Manifest), Failure> {
+    keep: Option<usize>,
+) -> Result<(daemon_backup::PreRestore, daemon_backup::Manifest), Failure> {
     let mut cancel = ctx.cancel.clone();
+    let snapshotter = app.snapshotter.keeping(keep);
     match &managed.run_by {
         RunBy::Systemd { .. } => {
-            app.snapshotter
-                .restore(
+            snapshotter
+                .restore_uncounted(
                     managed,
                     strategy,
                     snapshot,
@@ -236,8 +381,8 @@ async fn restore_one(
                 .await
         }
         _ => {
-            app.snapshotter
-                .restore(
+            snapshotter
+                .restore_uncounted(
                     managed,
                     strategy,
                     snapshot,
@@ -314,13 +459,22 @@ fn deploy_targets(app: &App, spec: &daemon_protocol::DeploySpec) -> Vec<ManagedS
 async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
     let actor = actor_of(&ctx);
     let confirmed = ctx.command.confirmed;
+    // What a grant writes to actions.log is scrubbed as the job's log is,
+    // including values the job only learns while running.
+    let scrub: daemon_capability::Scrub = {
+        let progress = ctx.progress.clone();
+        Arc::new(move |text: &str| progress.scrub(text))
+    };
     let authorize = |op: Operation| {
         app.broker
-            .authorize(Request {
-                actor: actor.clone(),
-                operation: op,
-                confirmed,
-            })
+            .authorize_scrubbed(
+                Request {
+                    actor: actor.clone(),
+                    operation: op,
+                    confirmed,
+                },
+                Arc::clone(&scrub),
+            )
             .map_err(denied)
     };
     let job = ctx.command.job.clone();
@@ -505,6 +659,72 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
             let result =
                 super::service_ops::exec(&ctx, &container, &command, timeout_secs, &env).await;
             let summary: String = command.chars().take(80).collect();
+            grant.finish(&result.as_ref().map(|_| ()), Some(&summary));
+            result
+        }
+
+        Job::AgentRun {
+            run,
+            service,
+            tools,
+            command,
+            env,
+            service_env,
+            checkout,
+            timeout_secs,
+            cpus,
+            memory_mb,
+            allow_hosts,
+        } => {
+            let plan = super::agent_run::plan(
+                &run,
+                &ctx.id,
+                tools,
+                command,
+                env,
+                service_env,
+                checkout,
+                timeout_secs,
+                cpus,
+                memory_mb,
+                allow_hosts,
+            )?;
+            let managed = managed(&app, &service).await?;
+            let container = super::service_ops::container_of(&managed)
+                .ok_or_else(|| {
+                    Failure::new(
+                        "agent_run",
+                        format!(
+                            "{} isn't a container, so there's no image to run the agent from",
+                            managed.name
+                        ),
+                    )
+                })?
+                .to_string();
+            let grant = authorize(Operation::Service(ServiceOp::AgentRun {
+                service: managed.key.clone(),
+            }))?;
+            let binary = std::env::current_exe().unwrap_or_else(|_| app.paths.binary.clone());
+            let result =
+                super::agent_run::run(&ctx, &plan, &container, &app.paths.jobs_dir(), &binary)
+                    .await;
+            let summary = format!("{} (allowed: {})", plan.name, plan.allow.join(","));
+            let summary: String = summary.chars().take(300).collect();
+            grant.finish(&result.as_ref().map(|_| ()), Some(&summary));
+            result
+        }
+
+        Job::ServerlessBuild(spec) => {
+            let plan = super::serverless_build::plan(&ctx.id, spec)?;
+            let jobs_dir = app.paths.jobs_dir();
+            let grant = authorize(Operation::Deploy(DeployOp::ServerlessBuild {
+                run: plan.name.clone(),
+                image: plan.image.clone(),
+                workspace: super::serverless_build::folder(&jobs_dir, &plan),
+            }))?;
+            let result = super::serverless_build::run(&ctx, &plan, &jobs_dir).await;
+            let summary = format!("{} ({})", plan.name, plan.image);
+            let summary: String = summary.chars().take(300).collect();
             grant.finish(&result.as_ref().map(|_| ()), Some(&summary));
             result
         }
@@ -799,12 +1019,52 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
             Ok(serde_json::to_value(result).unwrap_or(Value::Null))
         }
 
-        Job::Deploy(spec) => {
+        Job::Deploy(mut spec) => {
             let workspace = app.paths.jobs_dir().join(ctx.id.to_string());
             let grant = authorize(Operation::Deploy(DeployOp::Build {
                 service: spec.service.clone(),
                 workspace,
             }))?;
+            // Settings kept in the workspace's OpenBao are fetched first, so
+            // a token that ran out stops the deploy before anything is
+            // snapshotted or built. From here they are settings like any
+            // other, and every value is scrubbed from the log.
+            if let Some(refs) = spec.secrets.take() {
+                use daemon_deploy::secrets;
+                ctx.progress.phase("env", Some(2)).await;
+                // Read again for each answer: a few slow calls can
+                // outlast a token, and that isn't someone else using it.
+                let now = || time::OffsetDateTime::now_utc().unix_timestamp();
+                // Checked before actions.log names anything from it.
+                if let Err(failure) = secrets::check(&refs, &spec.env) {
+                    grant.finish(&Err(failure.clone()), None);
+                    return Err(failure);
+                }
+                let host = secrets::host(&refs.address).unwrap_or_default().to_string();
+                let reading = authorize(Operation::Deploy(DeployOp::ReadSecrets {
+                    service: spec.service.clone(),
+                    host: host.clone(),
+                    settings: secrets::settings(&refs),
+                }))?;
+                let resolved = secrets::resolve(&refs, now).await;
+                reading.finish(&resolved.as_ref().map(|_| ()).map_err(|u| &u.failure), None);
+                match resolved {
+                    Ok(values) => take_in_secrets(&ctx.progress, &mut spec, values).await,
+                    Err(unresolved) => {
+                        if !unresolved.used.is_empty() {
+                            app.raise(secret_token_used(
+                                &spec.service,
+                                &host,
+                                &unresolved.used,
+                                &unresolved.failure,
+                            ))
+                            .await;
+                        }
+                        grant.finish(&Err(unresolved.failure.clone()), None);
+                        return Err(unresolved.failure);
+                    }
+                }
+            }
             // Snapshot what this deploy replaces, so it can be rolled back
             // with its data. If that fails, nothing is deployed.
             let mut snapshots = Vec::new();
@@ -875,12 +1135,12 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
                     ctx.progress
                         .line(format!("snapshot {} of {} taken", manifest.id, target.name))
                         .await;
-                    snapshots.push(json!({
-                        "service": target.key,
-                        "name": target.name,
-                        "snapshot": manifest.id,
-                        "bytes": manifest.total_bytes,
-                    }));
+                    snapshots.push(snapshot_entry(
+                        &target.key,
+                        &target.name,
+                        (&manifest.id, manifest.total_bytes),
+                        &ctx.progress,
+                    ));
                 }
             }
 
@@ -976,9 +1236,11 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
             };
             let reload_app = Arc::clone(&app);
             let reload_actor = actor.clone();
+            let reload_scrub = Arc::clone(&scrub);
             let reload = move |wanted: daemon_protocol::ReleaseReload| -> daemon_deploy::native::ReloadFuture {
                 let app = Arc::clone(&reload_app);
                 let actor = reload_actor.clone();
+                let scrub = Arc::clone(&reload_scrub);
                 Box::pin(async move {
                     let target = managed(&app, &wanted.service).await?;
                     let service = target.name.clone();
@@ -990,11 +1252,14 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
                     };
                     let grant = app
                         .broker
-                        .authorize(Request {
-                            actor,
-                            operation: Operation::Service(op),
-                            confirmed,
-                        })
+                        .authorize_scrubbed(
+                            Request {
+                                actor,
+                                operation: Operation::Service(op),
+                                confirmed,
+                            },
+                            scrub,
+                        )
                         .map_err(denied)?;
                     let result = lifecycle(&target, Some(wanted.action), None).await.map(|_| ());
                     grant.finish(&result, None);
@@ -1025,17 +1290,88 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
             Ok(serde_json::to_value(result?).unwrap_or(Value::Null))
         }
 
+        Job::Upstreams {
+            service,
+            remote,
+            edge,
+            domains,
+            options,
+            tls_mode,
+            env,
+        } => {
+            let grant = authorize(Operation::Deploy(DeployOp::WriteProxyConfig {
+                service: service.clone(),
+            }))?;
+            // Copies on other machines are only reached over a project
+            // network this machine is in.
+            let networks: Vec<String> = app
+                .networks
+                .stored()
+                .into_iter()
+                .filter(|n| n.action == daemon_protocol::NetworkAction::Up)
+                .filter_map(|n| n.address)
+                .collect();
+            if edge {
+                let job = daemon_deploy::deployer::EdgeJob {
+                    domains: &domains,
+                    remote: &remote,
+                    options: options.as_ref(),
+                    tls: tls_mode.unwrap_or(daemon_protocol::EdgeTls::Auto),
+                    secrets: &env,
+                };
+                let result = app.deployer.edge(&ctx, &service, &job, &networks).await;
+                grant.finish(
+                    &result.as_ref().map(|_| ()),
+                    Some(&if domains.is_empty() {
+                        "edge site removed".to_string()
+                    } else {
+                        format!("edge site for {}", domains.join(", "))
+                    }),
+                );
+                return Ok(serde_json::to_value(result?).unwrap_or(Value::Null));
+            }
+            let result = app
+                .deployer
+                .upstreams(&ctx, &service, &remote, &networks)
+                .await;
+            grant.finish(
+                &result.as_ref().map(|_| ()),
+                Some(&format!("{} on other machines", remote.len())),
+            );
+            Ok(serde_json::to_value(result?).unwrap_or(Value::Null))
+        }
+
+        Job::Retire { service, rollback } => {
+            let grant = authorize(Operation::Deploy(DeployOp::Scale {
+                service: service.clone(),
+            }))?;
+            let result = app.deployer.retire(&ctx, &service, rollback).await;
+            grant.finish(&result.as_ref().map(|_| ()), None);
+            Ok(serde_json::to_value(result?).unwrap_or(Value::Null))
+        }
+
         Job::Scale {
             service,
             replicas,
             drain_secs,
+            elsewhere,
+            shared_storage,
+            compose_service,
         } => {
             let grant = authorize(Operation::Deploy(DeployOp::Scale {
                 service: service.clone(),
             }))?;
             let result = app
                 .deployer
-                .scale(&ctx, &service, replicas, drain_secs)
+                .scale(
+                    &ctx,
+                    &service,
+                    replicas,
+                    drain_secs,
+                    elsewhere,
+                    shared_storage,
+                    compose_service.as_deref(),
+                )
                 .await;
             grant.finish(
                 &result.as_ref().map(|_| ()),
@@ -1063,16 +1399,22 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
             service,
             release,
             restore,
+            keep,
         } => {
             let grant = authorize(Operation::Deploy(DeployOp::Rollback {
                 service: service.clone(),
             }))?;
-            let domains: Vec<String> = app
+            let kept: Option<Vec<String>> = app
                 .state
                 .kv_get(&format!("deploy.{service}.domains"))
                 .ok()
                 .flatten()
-                .and_then(|j| serde_json::from_str(&j).ok())
+                .and_then(|j| serde_json::from_str(&j).ok());
+            // No domains on record (a deploy from before they were kept):
+            // the ones its site serves now, so the rollback points that
+            // site at the release it goes back to instead of taking it off.
+            let domains = kept
+                .or_else(|| app.deployer.proxy().own_domains(&service))
                 .unwrap_or_default();
             let result = app
                 .deployer
@@ -1094,33 +1436,68 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
 
             // Then the data, from before the deploy that's been undone. Each
             // restore snapshots what's there first, so it can be undone too.
+            // The panel records those snapshots only if the whole rollback
+            // works, so until then they don't count toward the backups kept,
+            // like a failed restore's.
             let mut restored = Vec::new();
-            for wanted in &restore {
-                let managed = managed(&app, &wanted.service).await?;
-                let strategy = super::backup_ops::strategy_for(&managed).await?;
-                let grant = authorize(Operation::Data(DataOp::Restore {
-                    service: managed.name.clone(),
-                    snapshot: wanted.snapshot.clone(),
-                }))?;
-                let result = restore_one(&app, &ctx, &managed, &strategy, &wanted.snapshot).await;
-                grant.finish(
-                    &result.as_ref().map(|_| ()),
-                    result
-                        .as_ref()
-                        .ok()
-                        .map(|(safety, _)| format!("pre-restore snapshot {safety}"))
-                        .as_deref(),
-                );
-                let (safety, manifest) = result.map_err(|f| {
-                    f.with_next_step(
-                        "The code is rolled back, but its data isn't. Restore the snapshot from the backups history.",
-                    )
-                })?;
-                restored.push(json!({
-                    "service": managed.key,
-                    "restored": manifest.id,
-                    "pre_restore_snapshot": safety,
-                }));
+            let mut uncounted = Vec::new();
+            let all = async {
+                for wanted in &restore {
+                    let managed = managed(&app, &wanted.service).await?;
+                    let strategy = super::backup_ops::strategy_for(&managed).await?;
+                    // Older panels send no number on a rollback; it keeps
+                    // the one the panel last sent for the service then.
+                    let (grant, keep) = super::backup_ops::keep_once_allowed(
+                        &app.state,
+                        &machine_id(&app),
+                        &managed.name,
+                        keep,
+                        || {
+                            authorize(Operation::Data(DataOp::Restore {
+                                service: managed.name.clone(),
+                                snapshot: wanted.snapshot.clone(),
+                            }))
+                        },
+                    )?;
+                    let result =
+                        restore_one(&app, &ctx, &managed, &strategy, &wanted.snapshot, keep)
+                            .await;
+                    grant.finish(
+                        &result.as_ref().map(|_| ()),
+                        result
+                            .as_ref()
+                            .ok()
+                            .map(|(safety, _)| format!("pre-restore snapshot {}", safety.id()))
+                            .as_deref(),
+                    );
+                    let (safety, manifest) = result.map_err(|f| {
+                        f.with_next_step(
+                            "The code is rolled back, but its data isn't. Restore the snapshot from the backups history.",
+                        )
+                    })?;
+                    restored.push(json!({
+                        "service": managed.key,
+                        "restored": manifest.id,
+                        "pre_restore_snapshot": safety.id(),
+                    }));
+                    uncounted.push((managed.name, safety));
+                }
+                Ok::<(), Failure>(())
+            }
+            .await;
+            if let Err(failure) = all {
+                for (name, safety) in &uncounted {
+                    ctx.progress
+                        .line(format!(
+                            "the data {name} had before its restore is in pre-restore snapshot {}; as the rollback failed, it's kept but not counted toward the backups kept",
+                            safety.id()
+                        ))
+                        .await;
+                }
+                return Err(failure);
+            }
+            for (_, safety) in uncounted {
+                safety.count(&ctx.progress).await;
             }
             if let Value::Object(fields) = &mut value {
                 fields.insert("restored".into(), Value::Array(restored));
@@ -1314,24 +1691,17 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
             let grant = authorize(Operation::Data(DataOp::Snapshot {
                 service: managed.name.clone(),
             }))?;
-            let estimate = app
-                .snapshotter
-                .list(&managed.name)
-                .last()
-                .map(|m| m.total_bytes)
-                .unwrap_or(256 * 1024 * 1024);
             let mut cancel = ctx.cancel.clone();
-            let result = app
-                .snapshotter
-                .take(
-                    &managed,
-                    &strategy,
-                    &reason,
-                    estimate,
-                    &mut cancel,
-                    &ctx.progress,
-                )
-                .await;
+            let result = super::backup_ops::take_local(
+                &app.snapshotter,
+                super::backup_ops::keep_for(&app.state, &machine_id(&app), &managed.name, None),
+                &managed,
+                &strategy,
+                &reason,
+                &mut cancel,
+                &ctx.progress,
+            )
+            .await;
             grant.finish(
                 &result.as_ref().map(|_| ()),
                 result
@@ -1348,21 +1718,37 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
             reason,
             prefix,
             destination,
+            keep,
         } => {
             let managed = managed(&app, &service).await?;
-            let grant = authorize(Operation::Data(DataOp::Snapshot {
-                service: managed.name.clone(),
-            }))?;
-            let result =
-                super::backup_ops::backup_to(&app, &ctx, &managed, &reason, &prefix, &destination)
-                    .await;
+            let (grant, keep) = super::backup_ops::keep_once_allowed(
+                &app.state,
+                &machine_id(&app),
+                &managed.name,
+                keep,
+                || {
+                    authorize(Operation::Data(DataOp::Snapshot {
+                        service: managed.name.clone(),
+                    }))
+                },
+            )?;
+            let result = super::backup_ops::backup_to(
+                &app,
+                &ctx,
+                &managed,
+                &reason,
+                &prefix,
+                &destination,
+                keep,
+            )
+            .await;
             grant.finish(
                 &result.as_ref().map(|_| ()),
                 result
                     .as_ref()
                     .ok()
                     .and_then(|v| v["location"].as_str())
-                    .map(|l| format!("sent to {l}"))
+                    .map(|l| format!("sent to {l}{}", kept_note(&app, keep)))
                     .as_deref(),
             );
             result
@@ -1384,22 +1770,67 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
             result
         }
 
-        Job::Restore { service, snapshot } => {
+        Job::Restore {
+            service,
+            snapshot,
+            keep,
+            received,
+        } => {
             let managed = managed(&app, &service).await?;
             // Containers' data is in what they mount, which only inspecting
             // them now tells; the same way the backup found it.
             let strategy = super::backup_ops::strategy_for(&managed).await?;
-            let grant = authorize(Operation::Data(DataOp::Restore {
-                service: managed.name.clone(),
-                snapshot: snapshot.clone(),
-            }))?;
-            let result = restore_one(&app, &ctx, &managed, &strategy, &snapshot).await;
+            let (grant, keep) = super::backup_ops::keep_once_allowed(
+                &app.state,
+                &machine_id(&app),
+                &managed.name,
+                keep,
+                || {
+                    authorize(Operation::Data(DataOp::Restore {
+                        service: managed.name.clone(),
+                        snapshot: snapshot.clone(),
+                    }))
+                },
+            )?;
+            let result = async {
+                let sent_from = match &received {
+                    Some(received) => {
+                        ctx.progress.phase("receive", Some(2)).await;
+                        Some(
+                            super::backup_ops::take_received(
+                                &app, &managed, &strategy, received, &snapshot,
+                            )
+                            .await?,
+                        )
+                    }
+                    None => None,
+                };
+                let (safety, restored) =
+                    restore_one(&app, &ctx, &managed, &strategy, &snapshot, keep).await?;
+                // Restored, and kept with this machine's own snapshots: the
+                // copy sent here isn't needed any more.
+                if let Some(folder) = sent_from {
+                    let _ = std::fs::remove_dir_all(folder);
+                }
+                Ok::<_, Failure>((safety.count(&ctx.progress).await, restored))
+            }
+            .await;
             grant.finish(
                 &result.as_ref().map(|_| ()),
                 result
                     .as_ref()
                     .ok()
-                    .map(|(safety, _)| format!("pre-restore snapshot {safety}"))
+                    .map(|(safety, _)| {
+                        let from = if received.is_some() {
+                            ", sent from another machine"
+                        } else {
+                            ""
+                        };
+                        format!(
+                            "pre-restore snapshot {safety}{from}{}",
+                            kept_note(&app, keep)
+                        )
+                    })
                     .as_deref(),
             );
             let (safety, restored) = result?;
@@ -1489,6 +1920,130 @@ async fn handle(app: Arc<App>, ctx: JobContext) -> Result<Value, Failure> {
                     .as_deref(),
             );
             Ok(serde_json::to_value(result?).unwrap_or(Value::Null))
+        }
+
+        Job::RestartStale { units, systemd } => {
+            let grant = authorize(Operation::Machine(MachineOp::RestartStaleServices {
+                units: units.clone(),
+            }))?;
+            let result = restarts::restart_stale(&ctx, &units, systemd).await;
+            grant.finish(
+                &result.as_ref().map(|_| ()),
+                Some(format!("{} services", units.len())).as_deref(),
+            );
+            Ok(serde_json::to_value(result?).unwrap_or(Value::Null))
+        }
+
+        Job::CloneReceiver { public_key } => {
+            let grant = authorize(Operation::Machine(MachineOp::CloneReceive { open: true }))?;
+            let mut cancel = ctx.cancel.clone();
+            let result = daemon_machine_clone::receiver::set_up(
+                &clone_machine(&app),
+                &public_key,
+                &mut cancel,
+                &ctx.progress,
+            )
+            .await;
+            grant.finish(&result.as_ref().map(|_| ()), Some("machine copy receiver"));
+            result
+        }
+
+        Job::CloneSend {
+            host,
+            port,
+            user: _,
+            private_key,
+            host_key,
+            final_round,
+        } => {
+            let grant = authorize(Operation::Machine(MachineOp::CloneSend {
+                host: host.clone(),
+                stop_writers: final_round,
+            }))?;
+            let mut cancel = ctx.cancel.clone();
+            let target = daemon_machine_clone::send::Target {
+                host: &host,
+                port,
+                private_key: &private_key,
+                host_key: &host_key,
+            };
+            let result = daemon_machine_clone::send::send(
+                &clone_machine(&app),
+                target,
+                final_round,
+                &ctx.id.to_string(),
+                &mut cancel,
+                &ctx.progress,
+            )
+            .await;
+            grant.finish(
+                &result.as_ref().map(|_| ()),
+                Some(if final_round { "final copy" } else { "copy" }),
+            );
+            result
+        }
+
+        Job::CloneApply { reboot } => {
+            let grant = authorize(Operation::Machine(MachineOp::CloneApply))?;
+            let mut cancel = ctx.cancel.clone();
+            let result = daemon_machine_clone::apply::apply(
+                &clone_machine(&app),
+                reboot,
+                &mut cancel,
+                &ctx.progress,
+            )
+            .await;
+            grant.finish(
+                &result.as_ref().map(|_| ()),
+                Some(if reboot {
+                    "restarting after"
+                } else {
+                    "no restart"
+                }),
+            );
+            result
+        }
+
+        Job::CloneStop { disable } => {
+            let grant = authorize(Operation::Machine(MachineOp::CloneUnits {
+                units: Vec::new(),
+                start: false,
+            }))?;
+            let mut cancel = ctx.cancel.clone();
+            let result = daemon_machine_clone::writers::stop(&mut cancel, &ctx.progress).await;
+            if let (true, Ok(units)) = (disable, &result) {
+                daemon_machine_clone::writers::disable(units, &mut cancel, &ctx.progress).await;
+            }
+            grant.finish(
+                &result.as_ref().map(|_| ()),
+                result.as_ref().ok().map(|u| u.join(",")).as_deref(),
+            );
+            Ok(json!({ "stopped": result? }))
+        }
+
+        Job::CloneStart { units } => {
+            let grant = authorize(Operation::Machine(MachineOp::CloneUnits {
+                units: units.clone(),
+                start: true,
+            }))?;
+            let mut cancel = ctx.cancel.clone();
+            let (started, failed) =
+                daemon_machine_clone::writers::start(&units, true, &mut cancel, &ctx.progress)
+                    .await;
+            grant.finish::<String>(&Ok(()), Some(&format!("{} didn't start", failed.len())));
+            Ok(json!({ "started": started, "failed": failed }))
+        }
+
+        Job::CloneCleanup { public_key } => {
+            let grant = authorize(Operation::Machine(MachineOp::CloneReceive { open: false }))?;
+            let result = daemon_machine_clone::receiver::clean_up(
+                &clone_machine(&app),
+                &public_key,
+                &ctx.progress,
+            )
+            .await;
+            grant.finish(&result.as_ref().map(|_| ()), None);
+            result
         }
 
         Job::Reboot => {
@@ -1913,6 +2468,216 @@ fn set_manual(
 mod secret_tests {
     use super::deploy_secrets;
 
+    const EDGE_TOKEN: &str = "cfut_edgeToken0123456789abcdefXYZ";
+    const EDGE_CERT_BODY: &str = "MIIDedgeCertificateBodyLine0123456789abcdef";
+    const EDGE_KEY_BODY: [&str; 2] = [
+        "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjEdgeKeyLineOne",
+        "EdgeKeyLineTwo0123456789abcdefABCDEF0123456789",
+    ];
+
+    fn edge_cert() -> String {
+        format!("-----BEGIN CERTIFICATE-----\n{EDGE_CERT_BODY}\n-----END CERTIFICATE-----\n")
+    }
+
+    fn edge_key() -> String {
+        let [one, two] = EDGE_KEY_BODY;
+        format!("-----BEGIN PRIVATE KEY-----\n{one}\n{two}\n-----END PRIVATE KEY-----\n")
+    }
+
+    /// The real handler, plus what a proxy that turned them down might
+    /// print: the token and certificate in a line, the token in the error.
+    struct EchoingEdge(super::JobHandler);
+
+    impl daemon_jobs::Handler for EchoingEdge {
+        fn handle(&self, ctx: daemon_jobs::JobContext) -> daemon_jobs::HandlerFuture {
+            let progress = ctx.progress.clone();
+            let real = self.0.handle(ctx);
+            Box::pin(async move {
+                progress
+                    .line(format!("proxy: token {EDGE_TOKEN} refused"))
+                    .await;
+                progress
+                    .line(format!("proxy: bad certificate {}", edge_cert()))
+                    .await;
+                real.await.map_err(|f| {
+                    daemon_jobs::Failure::new(
+                        f.phase,
+                        format!("{} (proxy: token {EDGE_TOKEN} refused)", f.message),
+                    )
+                })
+            })
+        }
+
+        fn known_secrets(&self, job: &daemon_protocol::Job) -> Vec<String> {
+            self.0.known_secrets(job)
+        }
+
+        fn log_secrets(&self, job: &daemon_protocol::Job) -> Vec<String> {
+            self.0.log_secrets(job)
+        }
+    }
+
+    /// An edge job run as the daemon runs it: the real handler on a real
+    /// `App` (in a temporary folder), through the runner. It stops at the
+    /// project network check, before anything on the machine changes.
+    #[tokio::test]
+    async fn an_edge_jobs_certificate_key_and_token_never_reach_state_db_or_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = daemon_core::Paths::under(dir.path());
+        for (owned, _) in paths.owned_directories() {
+            std::fs::create_dir_all(owned).unwrap();
+        }
+        let state = std::sync::Arc::new(daemon_state::State::in_memory().unwrap());
+        let audit =
+            std::sync::Arc::new(daemon_audit::AuditLog::open(&paths.actions_log()).unwrap());
+        let broker = std::sync::Arc::new(daemon_capability::Broker::new(
+            std::sync::Arc::clone(&audit),
+            Default::default(),
+        ));
+        let (outbound, _outbound_rx) = tokio::sync::mpsc::channel(64);
+        let app = std::sync::Arc::new(super::App::new(
+            paths.clone(),
+            daemon_core::Config::new("api.serveros.com", "mch_1"),
+            daemon_core::BuildInfo::current(),
+            std::sync::Arc::clone(&state),
+            audit,
+            broker,
+            daemon_identity::Identity {
+                key_pem: String::new(),
+                cert_pem: String::new(),
+                ca_pem: String::new(),
+            },
+            outbound,
+            daemon_selfupdate::RollbackGuard {
+                binary: paths.binary.clone(),
+                state_dir: paths.state_dir.clone(),
+            },
+            None,
+        ));
+        let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+        let runner = daemon_jobs::Runner::new(
+            std::sync::Arc::clone(&state),
+            std::sync::Arc::new(EchoingEdge(super::JobHandler {
+                app: std::sync::Arc::clone(&app),
+            })),
+            tx,
+            std::time::Duration::from_secs(5),
+        );
+        let job: daemon_protocol::Job = serde_json::from_value(serde_json::json!({
+            "type": "upstreams", "service": "shop", "edge": true,
+            "domains": ["shop.example.com"], "remote": ["10.64.3.3:23104"],
+            "tls_mode": "origin_ca",
+            "env": {
+                "SERVEROS_ORIGIN_CERT": edge_cert(),
+                "SERVEROS_ORIGIN_KEY": edge_key(),
+                // As pasted, newline and all: scrubbed as sent and trimmed.
+                "CLOUDFLARE_API_TOKEN": format!("{EDGE_TOKEN}\n"),
+            },
+        }))
+        .unwrap();
+        let id = uuid::Uuid::new_v4();
+        runner
+            .submit(
+                id,
+                daemon_protocol::Command {
+                    actor: daemon_protocol::Actor {
+                        kind: daemon_protocol::ActorKind::User,
+                        name: "someone".into(),
+                        id: None,
+                        via: None,
+                        client: None,
+                        tool: None,
+                        call: None,
+                    },
+                    confirmed: true,
+                    timeout_secs: None,
+                    job,
+                },
+            )
+            .await;
+        let mut sent = Vec::new();
+        while let Some(update) = rx.recv().await {
+            sent.extend(update.log);
+            if let Some(error) = &update.error {
+                sent.push(serde_json::to_string(error).unwrap());
+            }
+            if update.state.is_terminal() {
+                assert_eq!(update.state, daemon_protocol::JobState::Failed);
+                break;
+            }
+        }
+
+        let record = state.job(id).unwrap().unwrap();
+        let error = record.error.clone().unwrap_or_default();
+        // The real handler ran, and stopped where it should.
+        assert!(
+            error.contains("isn't another machine on this machine's project network"),
+            "{error}"
+        );
+        let actions = std::fs::read_to_string(paths.actions_log()).unwrap();
+        let never = [
+            EDGE_TOKEN,
+            EDGE_CERT_BODY,
+            EDGE_KEY_BODY[0],
+            EDGE_KEY_BODY[1],
+        ];
+        for secret in never {
+            assert!(
+                !record.payload.contains(secret),
+                "{secret} in {}",
+                record.payload
+            );
+            assert!(!record.log.contains(secret), "{secret} in {}", record.log);
+            assert!(!error.contains(secret), "{secret} in {error}");
+            assert!(
+                !sent.iter().any(|l| l.contains(secret)),
+                "{secret} in {sent:?}"
+            );
+            assert!(!actions.contains(secret), "{secret} in {actions}");
+        }
+        // What the job was is still there to read.
+        for kept in [
+            "\"service\":\"shop\"",
+            "shop.example.com",
+            "10.64.3.3:23104",
+            "\"tls_mode\":\"origin_ca\"",
+            "SERVEROS_ORIGIN_KEY",
+        ] {
+            assert!(
+                record.payload.contains(kept),
+                "{kept} not in {}",
+                record.payload
+            );
+        }
+        assert!(
+            record.log.contains("proxy: token [redacted] refused"),
+            "{}",
+            record.log
+        );
+    }
+
+    #[test]
+    fn a_snapshot_in_the_result_keeps_no_known_value_in_its_name() {
+        let state = std::sync::Arc::new(daemon_state::State::in_memory().unwrap());
+        let (tx, _rx) = tokio::sync::mpsc::channel(4);
+        let progress = daemon_jobs::Progress::new(uuid::Uuid::new_v4(), state, tx, vec![]);
+        progress.add_secrets(["example pass phrase".to_string()]);
+        assert_eq!(
+            super::snapshot_entry(
+                "docker:0123456789ab",
+                "serveros-shop-example pass phrase-1",
+                ("20261209-120000", 42),
+                &progress
+            ),
+            serde_json::json!({
+                "service": "docker:0123456789ab",
+                "name": "serveros-shop-[redacted]-1",
+                "snapshot": "20261209-120000",
+                "bytes": 42,
+            })
+        );
+    }
+
     #[test]
     fn deploy_secrets_cover_registry_passwords_and_the_repo_token() {
         let spec: daemon_protocol::DeploySpec = serde_json::from_value(serde_json::json!({
@@ -1926,6 +2691,207 @@ mod secret_tests {
         let mut secrets = deploy_secrets(&spec);
         secrets.sort();
         assert_eq!(secrets, ["base64:k", "ghp_secret", "ghs_token"]);
+    }
+
+    /// Runs a deploy the way the real handler keeps its secrets: the same
+    /// lists of what to scrub, and the same way fetched values are taken
+    /// in. Then it prints every token and value it has.
+    struct FetchingDeploy;
+
+    impl daemon_jobs::Handler for FetchingDeploy {
+        fn handle(&self, ctx: daemon_jobs::JobContext) -> daemon_jobs::HandlerFuture {
+            Box::pin(async move {
+                let daemon_protocol::Job::Deploy(mut spec) = ctx.command.job.clone() else {
+                    unreachable!()
+                };
+                let refs = spec.secrets.take().unwrap();
+                let fetched = std::collections::BTreeMap::from([
+                    ("DB_PASSWORD".to_string(), "fetched-db-pass".to_string()),
+                    ("API_KEY".to_string(), "sk-fetched-key".to_string()),
+                    ("MODE".to_string(), "live".to_string()),
+                ]);
+                super::take_in_secrets(&ctx.progress, &mut spec, fetched).await;
+                for wrap in &refs.wraps {
+                    ctx.progress
+                        .line(format!("unwrapping {}", wrap.token.0))
+                        .await;
+                }
+                ctx.progress
+                    .line(format!(
+                        "cloning with {}",
+                        spec.repo_token.as_ref().unwrap().0
+                    ))
+                    .await;
+                for (name, value) in &spec.env {
+                    ctx.progress.line(format!("{name}={value}")).await;
+                }
+                Ok(serde_json::Value::Null)
+            })
+        }
+
+        fn known_secrets(&self, job: &daemon_protocol::Job) -> Vec<String> {
+            match job {
+                daemon_protocol::Job::Deploy(spec) => deploy_secrets(spec),
+                _ => Vec::new(),
+            }
+        }
+
+        fn log_secrets(&self, job: &daemon_protocol::Job) -> Vec<String> {
+            match job {
+                daemon_protocol::Job::Deploy(spec) => super::deploy_log_secrets(spec),
+                _ => Vec::new(),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn tokens_and_fetched_values_never_reach_state_db_or_the_log() {
+        let state = std::sync::Arc::new(daemon_state::State::in_memory().unwrap());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(256);
+        let runner = daemon_jobs::Runner::new(
+            std::sync::Arc::clone(&state),
+            std::sync::Arc::new(FetchingDeploy),
+            tx,
+            std::time::Duration::from_secs(5),
+        );
+        let job: daemon_protocol::Job = serde_json::from_value(serde_json::json!({
+            "type": "deploy",
+            "service": "web",
+            "commit": "abc",
+            "env": {"APP_ENV": "production"},
+            "repo_token": "ghs_repo_token_1",
+            "secrets": {
+                "address": "https://bao.example.com:8200",
+                "wraps": [
+                    {"token": "hvs.wrap-one", "expires_at": 1800000300, "env": {"DB_PASSWORD": "password"}},
+                    {"token": "hvs.wrap-two", "env": {"API_KEY": "key", "MODE": "mode"}},
+                ],
+            },
+        }))
+        .unwrap();
+        let id = uuid::Uuid::new_v4();
+        runner
+            .submit(
+                id,
+                daemon_protocol::Command {
+                    actor: daemon_protocol::Actor {
+                        kind: daemon_protocol::ActorKind::User,
+                        name: "someone".into(),
+                        id: None,
+                        via: None,
+                        client: None,
+                        tool: None,
+                        call: None,
+                    },
+                    confirmed: true,
+                    timeout_secs: None,
+                    job,
+                },
+            )
+            .await;
+        let mut sent = Vec::new();
+        while let Some(update) = rx.recv().await {
+            sent.extend(update.log);
+            if update.state.is_terminal() {
+                assert_eq!(update.state, daemon_protocol::JobState::Succeeded);
+                break;
+            }
+        }
+
+        let record = state.job(id).unwrap().unwrap();
+        let never = [
+            "hvs.wrap-one",
+            "hvs.wrap-two",
+            "ghs_repo_token_1",
+            "fetched-db-pass",
+            "sk-fetched-key",
+        ];
+        for secret in never {
+            assert!(
+                !record.payload.contains(secret),
+                "{secret} in {}",
+                record.payload
+            );
+            assert!(!record.log.contains(secret), "{secret} in {}", record.log);
+            assert!(
+                !sent.iter().any(|l| l.contains(secret)),
+                "{secret} in {sent:?}"
+            );
+        }
+        // Every fetched value is scrubbed whatever its name, down to the
+        // shortest the log scrubs (4 characters); plain settings stay.
+        assert!(record.log.contains("MODE=[redacted]"), "{}", record.log);
+        assert!(record.log.contains("APP_ENV=production"), "{}", record.log);
+        assert!(
+            record.log.contains("unwrapping [redacted]"),
+            "{}",
+            record.log
+        );
+        // The job as kept still says where its secrets came from.
+        assert!(record.payload.contains("bao.example.com:8200"));
+    }
+
+    #[test]
+    fn the_used_token_event_names_settings_and_never_a_token() {
+        let failure = daemon_jobs::Failure::new(
+            "env",
+            "OpenBao at bao.example.com:8200 turned down the one-time token for API_KEY, DB_PASSWORD before it ran out by this machine's clock: something else unwrapped it first, or this machine's clock is behind",
+        )
+        .with_next_step("Look in OpenBao's audit log for who unwrapped it.");
+        let event = super::secret_token_used(
+            "web",
+            "bao.example.com:8200",
+            &["API_KEY".to_string(), "DB_PASSWORD".to_string()],
+            &failure,
+        );
+        assert_eq!(event.kind, daemon_protocol::EventKind::SecretTokenUsed);
+        assert_eq!(event.service.as_deref(), Some("web"));
+        assert_eq!(event.data["settings"], "API_KEY,DB_PASSWORD");
+        assert_eq!(event.data["host"], "bao.example.com:8200");
+        assert!(event.summary.contains("API_KEY, DB_PASSWORD"));
+        // The deploy's own words, clock and all.
+        assert!(event.detail.as_deref().is_some_and(
+            |d| d.contains("or this machine's clock is behind. The deploy of web stopped")
+        ));
+        assert_eq!(
+            event.suggested_action.as_deref(),
+            Some("Look in OpenBao's audit log for who unwrapped it.")
+        );
+        let wire = serde_json::to_value(&event).unwrap();
+        assert_eq!(wire["kind"], "secret_token_used");
+    }
+
+    #[test]
+    fn a_deploy_s_one_time_tokens_and_fetched_values_are_secrets() {
+        let spec: daemon_protocol::DeploySpec = serde_json::from_value(serde_json::json!({
+            "service": "web",
+            "commit": "abc",
+            "env": {"APP_ENV": "production"},
+            "secrets": {
+                "address": "https://bao.example.com:8200",
+                "wraps": [
+                    {"token": "hvs.wrap-one", "env": {"DB_PASSWORD": "password"}},
+                    {"token": "hvs.wrap-two", "env": {"API_KEY": "key"}},
+                ],
+            },
+        }))
+        .unwrap();
+        // Scrubbed from the job state.db keeps, and from its log.
+        for list in [deploy_secrets(&spec), super::deploy_log_secrets(&spec)] {
+            assert!(list.iter().any(|s| s == "hvs.wrap-one"), "{list:?}");
+            assert!(list.iter().any(|s| s == "hvs.wrap-two"), "{list:?}");
+        }
+
+        let fetched = super::fetched_secrets(&std::collections::BTreeMap::from([
+            ("MODE".to_string(), "live".to_string()),
+            (
+                "SIGNING_PEM".to_string(),
+                "-----BEGIN X-----\n  QUJDREVGR0hJSktM\n-----END X-----".to_string(),
+            ),
+        ]));
+        for scrubbed in ["live", "QUJDREVGR0hJSktM", "-----BEGIN X-----"] {
+            assert!(fetched.iter().any(|s| s == scrubbed), "{scrubbed}");
+        }
     }
 
     #[test]
