@@ -91,7 +91,10 @@ impl<'a> History<'a> {
                 summary: format!("{} was killed because it ran out of memory", service.name),
                 detail: None,
                 service: Some(service.key.clone()),
-                data: BTreeMap::from([("finished_at".into(), at.clone())]),
+                data: BTreeMap::from([
+                    ("finished_at".into(), at.clone()),
+                    ("name".into(), service.name.chars().take(255).collect()),
+                ]),
                 suggested_action: Some(
                     "Check the container's memory limit and the machine's memory usage.".into(),
                 ),
@@ -129,9 +132,12 @@ impl<'a> History<'a> {
                 alerts.remove(&cert.leaf_sha256);
                 continue;
             }
+            // A warning raised before expiry must not delay the first critical alert.
             if alerts
                 .get(&cert.leaf_sha256)
-                .is_some_and(|(expiry, _)| *expiry == cert.not_after)
+                .is_some_and(|(expiry, raised)| {
+                    *expiry == cert.not_after && (remaining > 0 || *raised >= *expiry)
+                })
             {
                 continue;
             }
@@ -158,6 +164,7 @@ impl<'a> History<'a> {
                 service: None,
                 data: BTreeMap::from([
                     ("path".into(), cert.path.clone()),
+                    ("leaf_sha256".into(), cert.leaf_sha256.clone()),
                     ("not_after".into(), cert.not_after.to_string()),
                 ]),
                 suggested_action: Some("Check certificate renewal.".into()),
@@ -326,7 +333,49 @@ mod tests {
         assert_eq!(oom.severity, Severity::Critical);
         assert_eq!(oom.service.as_deref(), Some("docker:abcdef123456"));
         assert!(oom.summary.contains("shop"));
+        assert_eq!(oom.data["name"], "shop");
         assert!(events.iter().any(|e| e.kind == EventKind::RestartLoop));
+    }
+
+    #[test]
+    fn oom_names_are_bounded_before_inventory_arrives() {
+        let state = State::in_memory().unwrap();
+        let mut scan = docker_report();
+        scan.services[0].name = "a".repeat(256);
+        let events = scan_events(&History::new(&state), None, &scan, true, 1_780_319_600);
+        let oom = events
+            .iter()
+            .find(|e| e.kind == EventKind::OomKill)
+            .unwrap();
+        assert_eq!(oom.data["name"], "a".repeat(255));
+    }
+
+    #[test]
+    fn expiry_starts_a_new_daily_reminder_period() {
+        let state = State::in_memory().unwrap();
+        let history = History::new(&state);
+        let mut scan = report("web", 443);
+        scan.certificates.push(daemon_protocol::CertificateInfo {
+            leaf_sha256: "a".into(),
+            path: "/a.pem".into(),
+            subject: String::new(),
+            issuer: String::new(),
+            not_after: scan.scanned_at + 3600,
+            names: vec![],
+            renewal: None,
+        });
+        let events = history.certificate_events(&scan).unwrap();
+        assert_eq!(events[0].severity, Severity::Warning);
+        scan.scanned_at += 3599;
+        assert!(history.certificate_events(&scan).unwrap().is_empty());
+        scan.scanned_at += 1;
+        let events = history.certificate_events(&scan).unwrap();
+        assert_eq!(events[0].severity, Severity::Critical);
+        scan.scanned_at += DAY - 1;
+        assert!(history.certificate_events(&scan).unwrap().is_empty());
+        scan.scanned_at += 1;
+        let events = history.certificate_events(&scan).unwrap();
+        assert_eq!(events[0].severity, Severity::Critical);
     }
 
     #[test]
@@ -350,6 +399,10 @@ mod tests {
         let events = history.certificate_events(&scan).unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].data["path"], "/cert.pem");
+        assert_eq!(
+            events[0].data["leaf_sha256"],
+            scan.certificates[0].leaf_sha256
+        );
         scan.certificates.remove(0);
         assert!(history.certificate_events(&scan).unwrap().is_empty());
     }
