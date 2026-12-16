@@ -32,7 +32,7 @@ jobs:
         with:
           script: |
             const SIGN_TEXT = 'I have read the ServerOS CLA and I agree to its terms';
-            const CLA_URL = 'https://github.com/serveroshq/panel/blob/main/CLA.md';
+            const CLA_URL = 'https://github.com/serveroshq/panel/blob/main/.github/CLA.md';
             const BRANCH = 'cla-signatures';
             const FILE = 'signatures.json';
             const MARKER = '<!-- serveros-cla -->';

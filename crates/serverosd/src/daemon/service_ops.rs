@@ -523,16 +523,35 @@ pub async fn release_copies(app: &App, container: &str) -> Option<(String, Strin
     copies_of(app, container).await.ok().flatten()
 }
 
-/// As `release_copies`, failing when the container can't be read rather
-/// than saying it has no copies.
+/// As `release_copies`, failing when the container can't be read and the
+/// ledger has a live release of that name with copies, rather than saying
+/// it has none. One the ledger has no copies for has none, read or not.
 async fn copies_of(
     app: &App,
     container: &str,
 ) -> Result<Option<(String, String, Vec<String>)>, Failure> {
     // By name: `container` may be the container's id.
     let format = format!("{{{{.Name}}}} {{{{index .Config.Labels \"{APP_LABEL}\"}}}}");
-    let out = docker(&["inspect", "--format", &format, container]).await?;
-    Ok(copies_in(app, &out))
+    match docker(&["inspect", "--format", &format, container]).await {
+        Ok(out) => Ok(copies_in(app, &out)),
+        Err(failure) => {
+            let ledger = daemon_deploy::releases::ReleaseLedger::new(&app.state);
+            match live_with_copies(&ledger.live_releases(), container) {
+                Some(_) => Err(failure),
+                None => Ok(None),
+            }
+        }
+    }
+}
+
+/// The live release named `container` that has copies, if any.
+fn live_with_copies<'a>(
+    live: &'a [(String, daemon_deploy::releases::Release)],
+    container: &str,
+) -> Option<&'a (String, daemon_deploy::releases::Release)> {
+    let name = container.trim_start_matches('/');
+    live.iter()
+        .find(|(_, r)| r.container == name && !r.copies.is_empty())
 }
 
 fn copies_in(app: &App, inspected: &str) -> Option<(String, String, Vec<String>)> {
@@ -707,6 +726,38 @@ mod tests {
             daemon_deploy::container::container_name("my app", "abc1234"),
             "serveros-my-app-abc1234"
         );
+    }
+
+    #[test]
+    fn only_a_live_release_with_copies_needs_its_container_read() {
+        let release = |container: &str, copies: usize| daemon_deploy::releases::Release {
+            commit: "abc".into(),
+            image: "x".into(),
+            container: container.into(),
+            port: 21000,
+            deployed_at: 0,
+            status: "live".into(),
+            http: true,
+            compose: false,
+            health: None,
+            container_port: None,
+            network: None,
+            compose_file: None,
+            copies: (2..2 + copies as u32)
+                .map(|n| daemon_deploy::releases::Copy {
+                    container: format!("{container}-c{n}"),
+                    port: 21000 + n as u16,
+                })
+                .collect(),
+        };
+        let live = vec![
+            ("shop".to_string(), release("serveros-shop-abc", 2)),
+            ("blog".to_string(), release("serveros-blog-abc", 0)),
+        ];
+        assert!(live_with_copies(&live, "serveros-shop-abc").is_some());
+        assert!(live_with_copies(&live, "/serveros-shop-abc").is_some());
+        assert!(live_with_copies(&live, "serveros-blog-abc").is_none());
+        assert!(live_with_copies(&live, "3f2a9c1e0b7d").is_none());
     }
 
     #[test]

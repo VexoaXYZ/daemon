@@ -1,0 +1,18 @@
+# Paths a maintainer always reads, whoever wrote or approved the change.
+# The daemon runs as root on people's machines, so that is all of its code,
+# how it is built and installed, and the repository itself. What is left for
+# a trusted contributor's word alone is the docs and the tests. A line ending
+# in / covers everything under it; any other line is one file. Only the copy
+# on main counts.
+
+# The repository, its build and its dependencies
+.github/
+LICENSE
+Cargo.toml
+Cargo.lock
+Makefile
+
+# What runs on machines, and how it gets there
+crates/
+scripts/
+deploy/

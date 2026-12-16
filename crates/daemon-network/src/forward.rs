@@ -1,10 +1,17 @@
 //! Exposed ports: a small TCP forwarder per port, listening on this
-//! machine's network address and copying each connection to a service on
-//! loopback or the Docker bridge.
+//! machine's network address and copying each connection to a container's
+//! published port on loopback, or to a container on a Docker bridge.
+//!
+//! The daemon runs as root and so does the copying, so a forwarder is a
+//! way round "only listens on loopback". Each connection is therefore
+//! checked against what Docker publishes right now ([`may_forward`]): the
+//! panel names the port, but it can't make the daemon reach a service of
+//! the machine's own.
 
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use daemon_jobs::Failure;
 use tokio::net::{TcpListener, TcpStream};
@@ -12,10 +19,84 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
-use super::ifaces::bridge_subnets;
-use super::spec::{may_connect, Cidr, ExposePlan};
+use super::ifaces::{bridge_subnets, bridges};
+use super::spec::{may_connect, may_forward, Cidr, ExposePlan, Published};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long an answer from Docker about its published ports is used for.
+const PUBLISHED_FOR: Duration = Duration::from_secs(5);
+const DOCKER_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// What Docker publishes on this machine, asked at most every few seconds
+/// however many connections arrive.
+#[derive(Default)]
+pub struct Targets {
+    /// A fixed answer instead of asking Docker (tests).
+    fixed: Option<Vec<Published>>,
+    asked: tokio::sync::Mutex<Option<(Instant, Option<Vec<Published>>)>>,
+}
+
+impl Targets {
+    /// A fixed list of published ports, for tests and harnesses with no
+    /// Docker to ask.
+    pub fn fixed(published: Vec<Published>) -> Self {
+        Self {
+            fixed: Some(published),
+            asked: Default::default(),
+        }
+    }
+
+    /// The TCP ports containers publish now, or None when Docker can't be
+    /// asked (then nothing on loopback is forwarded to).
+    async fn published(&self) -> Option<Vec<Published>> {
+        if let Some(fixed) = &self.fixed {
+            return Some(fixed.clone());
+        }
+        let mut asked = self.asked.lock().await;
+        if let Some((at, answer)) = asked.as_ref() {
+            if at.elapsed() < PUBLISHED_FOR {
+                return answer.clone();
+            }
+        }
+        let answer = ask_docker().await;
+        *asked = Some((Instant::now(), answer.clone()));
+        answer
+    }
+
+    async fn allow(&self, target: SocketAddrV4) -> bool {
+        if target.ip().is_loopback() {
+            let published = self.published().await;
+            may_forward(target, published.as_deref(), &[])
+        } else {
+            may_forward(target, None, &bridges())
+        }
+    }
+}
+
+async fn ask_docker() -> Option<Vec<Published>> {
+    let run = tokio::process::Command::new("docker")
+        .args(["ps", "--no-trunc", "--format", "{{.Ports}}"])
+        .env_clear()
+        .env(
+            "PATH",
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        )
+        .env("LC_ALL", "C")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(DOCKER_TIMEOUT, run).await.ok()?.ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .flat_map(Published::parse_line)
+            .collect(),
+    )
+}
 
 struct Port {
     target: SocketAddrV4,
@@ -36,9 +117,31 @@ pub struct Forwarders {
     bind: Option<Ipv4Addr>,
     network: Option<Cidr>,
     ports: BTreeMap<u16, Port>,
+    targets: Arc<Targets>,
 }
 
 impl Forwarders {
+    /// Forwarders that check their targets against `targets` instead of
+    /// asking Docker.
+    pub fn with_targets(targets: Targets) -> Self {
+        Self {
+            targets: Arc::new(targets),
+            ..Self::default()
+        }
+    }
+
+    /// The offered ports whose target nothing may be forwarded to right
+    /// now: no container publishes it (yet), so connections are refused.
+    pub async fn closed(&self) -> Vec<(u16, SocketAddrV4)> {
+        let mut closed = Vec::new();
+        for (port, target) in self.ports() {
+            if !self.targets.allow(target).await {
+                closed.push((port, target));
+            }
+        }
+        closed
+    }
+
     pub fn ports(&self) -> Vec<(u16, SocketAddrV4)> {
         self.ports.iter().map(|(p, f)| (*p, f.target)).collect()
     }
@@ -94,7 +197,13 @@ impl Forwarders {
 
         for (w, listener) in bound {
             let (stop, stopped) = watch::channel(false);
-            let task = tokio::spawn(serve(listener, w.target, network, stopped));
+            let task = tokio::spawn(serve(
+                listener,
+                w.target,
+                network,
+                self.targets.clone(),
+                stopped,
+            ));
             self.ports.insert(
                 w.port,
                 Port {
@@ -119,6 +228,7 @@ async fn serve(
     listener: TcpListener,
     target: SocketAddrV4,
     network: Cidr,
+    targets: Arc<Targets>,
     mut stopped: watch::Receiver<bool>,
 ) {
     loop {
@@ -139,7 +249,14 @@ async fn serve(
             continue;
         }
         let mut stopped = stopped.clone();
+        let targets = targets.clone();
         tokio::spawn(async move {
+            // Asked for every connection: what listens on a port changes
+            // while a forwarder runs.
+            if !targets.allow(target).await {
+                debug!(%peer, %target, "refused a connection: no container publishes that port on this machine");
+                return;
+            }
             tokio::select! {
                 _ = stopped.changed() => {}
                 _ = relay(inbound, peer, target) => {}
@@ -210,12 +327,66 @@ mod tests {
         Ok(buf.to_vec())
     }
 
+    /// As if a container published `target`'s port on loopback.
+    fn published(target: SocketAddrV4) -> Targets {
+        Targets::fixed(vec![Published {
+            ip: Ipv4Addr::LOCALHOST,
+            first: target.port(),
+            last: target.port(),
+        }])
+    }
+
+    #[tokio::test]
+    async fn a_loopback_port_no_container_publishes_is_never_reached() {
+        // A service of the machine's own that only listens on loopback.
+        let target = echo().await;
+        let port = free_port();
+        let network = Cidr::parse("10.88.3.0/24").unwrap();
+        let wanted = [ExposePlan { port, target }];
+
+        // Docker publishes other ports, not this one.
+        let mut forwarders = Forwarders::with_targets(Targets::fixed(vec![Published {
+            ip: Ipv4Addr::LOCALHOST,
+            first: target.port().wrapping_add(1).max(1),
+            last: target.port().wrapping_add(1).max(1),
+        }]));
+        forwarders
+            .replace(Ipv4Addr::LOCALHOST, network, &wanted)
+            .await
+            .unwrap();
+        assert!(round_trip(port).await.is_err());
+        assert_eq!(forwarders.closed().await, vec![(port, target)]);
+        forwarders.stop_all().await;
+
+        // Docker can't be asked at all: nothing gets through either.
+        let mut forwarders = Forwarders::with_targets(Targets {
+            fixed: None,
+            asked: tokio::sync::Mutex::new(Some((Instant::now(), None))),
+        });
+        forwarders
+            .replace(Ipv4Addr::LOCALHOST, network, &wanted)
+            .await
+            .unwrap();
+        assert!(round_trip(port).await.is_err());
+        forwarders.stop_all().await;
+
+        // Once a container publishes it, the same forwarder lets it in.
+        let mut forwarders = Forwarders::with_targets(published(target));
+        forwarders
+            .replace(Ipv4Addr::LOCALHOST, network, &wanted)
+            .await
+            .unwrap();
+        assert_eq!(round_trip(port).await.unwrap(), b"ping");
+        assert!(forwarders.closed().await.is_empty());
+        forwarders.stop_all().await;
+    }
+
     #[tokio::test]
     async fn forwards_and_replaces_the_running_set() {
         let target = echo().await;
         let port = free_port();
         let network = Cidr::parse("10.88.3.0/24").unwrap();
-        let mut forwarders = Forwarders::default();
+        let mut forwarders = Forwarders::with_targets(published(target));
 
         forwarders
             .replace(Ipv4Addr::LOCALHOST, network, &[ExposePlan { port, target }])

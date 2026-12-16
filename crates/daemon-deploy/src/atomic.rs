@@ -8,10 +8,19 @@
 //!
 //! The first atomic release of an app that's a plain folder moves that
 //! folder in as the first kept release and puts a link where it was.
+//!
+//! The app's user owns the releases folder and everything in it, and this
+//! module works in it as root. So it never goes by a path there: each
+//! folder is opened without following links ([`Folders`]) and files are
+//! named inside the opened folder. A link the user planted is replaced or
+//! refused, never followed, and the ledger is read as something the user
+//! could have written.
 
+use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use daemon_core::safefs::Dir;
 use daemon_jobs::{Failure, Progress};
 use daemon_protocol::ReleaseSpec;
 use serde::{Deserialize, Serialize};
@@ -24,7 +33,103 @@ struct Layout {
     app: PathBuf,
     releases: PathBuf,
     shared: PathBuf,
-    ledger: PathBuf,
+}
+
+/// The ledger's name in the releases folder, and the most of it read.
+const LEDGER: &str = "releases.json";
+const LEDGER_MAX_BYTES: u64 = 1024 * 1024;
+
+/// The folders a release works in, opened once without following a link:
+/// the one the app is in, its releases, and what they share.
+struct Folders {
+    parent: Dir,
+    releases: Dir,
+    shared: Dir,
+}
+
+impl Folders {
+    fn open(layout: &Layout, user: &AppUser) -> Result<Self, Failure> {
+        let above = layout.app.parent().unwrap_or(Path::new("/"));
+        let parent = Dir::open(above).map_err(|e| {
+            Failure::new(
+                "prepare",
+                format!("could not open {}: {e}", above.display()),
+            )
+        })?;
+        let releases = open_dir(&parent, &layout.releases, user)?;
+        let shared = open_dir(&releases, &layout.shared, user)?;
+        Ok(Self {
+            parent,
+            releases,
+            shared,
+        })
+    }
+
+    /// A release's folder, by the path the ledger or the app's link has.
+    fn release(&self, layout: &Layout, dir: &Path) -> std::io::Result<Dir> {
+        match dir.file_name() {
+            Some(name) if layout.is_release(dir) => self.releases.sub(name),
+            _ => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a release folder",
+            )),
+        }
+    }
+
+    /// Removes a release folder and everything in it.
+    fn remove_release(&self, layout: &Layout, dir: &Path) -> std::io::Result<()> {
+        match dir.file_name() {
+            Some(name) if layout.is_release(dir) => self.releases.remove_all(name),
+            _ => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "not a release folder",
+            )),
+        }
+    }
+}
+
+/// The folder `path` (the last part of it, in `parent`), made and given to
+/// the app's user when it isn't there. A link there is refused: the user
+/// can put one where root is about to work.
+fn open_dir(parent: &Dir, path: &Path, user: &AppUser) -> Result<Dir, Failure> {
+    let name = path.file_name().unwrap_or_default();
+    let refused = |e: std::io::Error| {
+        Failure::new(
+            "prepare",
+            format!(
+                "{} is a link or not a folder, so ServerOS left it alone ({e})",
+                path.display()
+            ),
+        )
+        .with_next_step("Make it a real folder, or move it away and release again.")
+    };
+    match parent.sub(name) {
+        Ok(dir) => Ok(dir),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            parent.make_dir(name, 0o755).map_err(|e| {
+                Failure::new(
+                    "prepare",
+                    format!("could not create {}: {e}", path.display()),
+                )
+            })?;
+            let dir = parent.sub(name).map_err(refused)?;
+            if let Some((uid, gid)) = user.ids {
+                let _ = dir.set_owner(uid, gid);
+            }
+            Ok(dir)
+        }
+        Err(e) => Err(refused(e)),
+    }
+}
+
+/// The folder a path inside a release or the shared folder is in, and its
+/// own name there.
+fn split(path: &str) -> (&Path, &OsStr) {
+    let path = Path::new(path);
+    (
+        path.parent().unwrap_or(Path::new("")),
+        path.file_name().unwrap_or_default(),
+    )
 }
 
 impl Layout {
@@ -43,7 +148,6 @@ impl Layout {
         Ok(Self {
             app: app.to_path_buf(),
             shared: releases.join("shared"),
-            ledger: releases.join("releases.json"),
             releases,
         })
     }
@@ -79,9 +183,9 @@ impl Layout {
 
     /// Remove a release that didn't go live, unless it's live or kept:
     /// whatever went wrong, the app's own release is never deleted.
-    fn discard(&self, dir: &Path, live: &Path, kept: &[Kept]) {
-        if dir != live && !kept.iter().any(|k| k.dir == dir) && self.is_release(dir) {
-            let _ = remove(dir);
+    fn discard(&self, folders: &Folders, dir: &Path, live: &Path, kept: &[Kept]) {
+        if dir != live && !kept.iter().any(|k| k.dir == dir) {
+            let _ = folders.remove_release(self, dir);
         }
     }
 
@@ -109,16 +213,32 @@ struct Kept {
     at: u64,
 }
 
-fn load(ledger: &Path) -> Vec<Kept> {
-    std::fs::read(ledger)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+/// The ledger, as far as it can be believed. The app's user can write the
+/// file, so a link or anything but a plain file there is not read, and an
+/// entry only counts when it names a release folder: nothing in it can
+/// point this module at another part of the machine.
+fn load(layout: &Layout, folders: &Folders) -> Vec<Kept> {
+    use std::io::Read;
+
+    let Ok(file) = folders.releases.open_file(OsStr::new(LEDGER)) else {
+        return Vec::new();
+    };
+    let mut bytes = Vec::new();
+    if file.take(LEDGER_MAX_BYTES).read_to_end(&mut bytes).is_err() {
+        return Vec::new();
+    }
+    let mut kept: Vec<Kept> = serde_json::from_slice(&bytes).unwrap_or_default();
+    kept.retain(|k| layout.is_release(&k.dir));
+    kept
 }
 
-fn save(ledger: &Path, kept: &[Kept]) {
+/// Writes the ledger as a new file that takes its name: a link the app's
+/// user put there is replaced, never written through.
+fn save(folders: &Folders, kept: &[Kept]) {
     if let Ok(json) = serde_json::to_vec_pretty(kept) {
-        let _ = std::fs::write(ledger, json);
+        let _ = folders
+            .releases
+            .write_atomic(OsStr::new(LEDGER), &json, 0o644, None);
     }
 }
 
@@ -148,49 +268,25 @@ fn check_relative(paths: &[String], what: &str) -> Result<(), Failure> {
     Ok(())
 }
 
-fn owned_by(path: &Path, user: &AppUser) {
+/// Makes the link `name` in `dir`, pointing at `target`, for the app's
+/// user.
+fn link(dir: &Dir, name: &OsStr, target: &Path, user: &AppUser) -> std::io::Result<()> {
+    dir.symlink(target, name)?;
     if let Some((uid, gid)) = user.ids {
-        let _ = std::os::unix::fs::lchown(path, Some(uid), Some(gid));
+        let _ = dir.chown(name, uid, gid);
     }
-}
-
-fn make_dir(path: &Path, user: &AppUser) -> Result<(), Failure> {
-    if !path.is_dir() {
-        std::fs::create_dir_all(path).map_err(|e| {
-            Failure::new(
-                "prepare",
-                format!("could not create {}: {e}", path.display()),
-            )
-        })?;
-        owned_by(path, user);
-    }
-    Ok(())
-}
-
-fn remove(path: &Path) -> std::io::Result<()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(path),
-        Ok(_) => std::fs::remove_file(path),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
-    }
-}
-
-fn link(target: &Path, at: &Path, user: &AppUser) -> std::io::Result<()> {
-    std::os::unix::fs::symlink(target, at)?;
-    owned_by(at, user);
     Ok(())
 }
 
 /// Point the app's link at a release, in one rename.
-fn switch(layout: &Layout, dir: &Path, user: &AppUser) -> Result<(), Failure> {
-    let name = layout.app.file_name().unwrap_or_default().to_string_lossy();
-    let next = layout.app.with_file_name(format!(".{name}.next"));
-    let _ = std::fs::remove_file(&next);
-    link(dir, &next, user)
-        .and_then(|()| std::fs::rename(&next, &layout.app))
+fn switch(layout: &Layout, folders: &Folders, dir: &Path, user: &AppUser) -> Result<(), Failure> {
+    let app = layout.app.file_name().unwrap_or_default();
+    let next = std::ffi::OsString::from(format!(".{}.next", app.to_string_lossy()));
+    let _ = folders.parent.remove_file(&next);
+    link(&folders.parent, &next, dir, user)
+        .and_then(|()| folders.parent.rename(&next, &folders.parent, app))
         .map_err(|e| {
-            let _ = std::fs::remove_file(&next);
+            let _ = folders.parent.remove_file(&next);
             Failure::new(
                 "switch",
                 format!(
@@ -212,14 +308,22 @@ pub(crate) async fn release(
     let layout = Layout::of(Path::new(&spec.path))?;
     check_relative(&spec.shared, "shared")?;
     check_relative(&spec.trim, "trimmed")?;
-    make_dir(&layout.releases, user)?;
-    make_dir(&layout.shared, user)?;
+    let folders = Folders::open(&layout, user)?;
     let token = spec.repo_token.as_ref().map(|t| t.0.as_str());
-    let mut kept = load(&layout.ledger);
+    let mut kept = load(&layout, &folders);
 
     let is_link = std::fs::symlink_metadata(&layout.app).is_ok_and(|m| m.file_type().is_symlink());
     if !is_link {
-        convert(&layout, spec, user, &mut kept, &mut cancel, progress).await?;
+        convert(
+            &layout,
+            &folders,
+            spec,
+            user,
+            &mut kept,
+            &mut cancel,
+            progress,
+        )
+        .await?;
     }
 
     let live = layout.live()?;
@@ -260,6 +364,7 @@ pub(crate) async fn release(
             let dir = layout.fresh(&spec.commit);
             match build(
                 &layout,
+                &folders,
                 spec,
                 user,
                 token,
@@ -272,7 +377,7 @@ pub(crate) async fn release(
             {
                 Ok(steps) => (dir, steps, false),
                 Err(failure) => {
-                    layout.discard(&dir, &live, &kept);
+                    layout.discard(&folders, &dir, &live, &kept);
                     let still = previous
                         .as_deref()
                         .map(short)
@@ -287,14 +392,14 @@ pub(crate) async fn release(
     };
 
     progress.phase("switch", Some(80)).await;
-    switch(&layout, &dir, user)?;
+    switch(&layout, &folders, &dir, user)?;
     progress
         .line(format!("{} now points at {}", spec.path, dir.display()))
         .await;
 
     if let Err(failure) = go_live(spec, reload, progress).await {
         progress.phase("rollback", Some(90)).await;
-        let back = match switch(&layout, &live, user) {
+        let back = match switch(&layout, &folders, &live, user) {
             Ok(()) => {
                 let mut reloaded = Ok(());
                 for wanted in &spec.reload {
@@ -307,7 +412,7 @@ pub(crate) async fn release(
             Err(e) => Err(e),
         };
         if !reused {
-            layout.discard(&dir, &live, &kept);
+            layout.discard(&folders, &dir, &live, &kept);
         }
         let was = previous.as_deref().map(short).unwrap_or("the last release");
         return Err(match back {
@@ -331,8 +436,8 @@ pub(crate) async fn release(
         commit: spec.commit.clone(),
         at: now(),
     });
-    prune(&layout, spec, &mut kept, &dir, progress).await;
-    save(&layout.ledger, &kept);
+    prune(&layout, &folders, spec, &mut kept, &dir, progress).await;
+    save(&folders, &kept);
 
     Ok(ReleaseResult {
         service: spec.service.clone(),
@@ -370,6 +475,7 @@ async fn commit_of(
 /// release, with a link where it was and what's shared moved out of it.
 async fn convert(
     layout: &Layout,
+    folders: &Folders,
     spec: &ReleaseSpec,
     user: &AppUser,
     kept: &mut Vec<Kept>,
@@ -392,28 +498,52 @@ async fn convert(
         ))
         .await;
 
-    std::fs::rename(&layout.app, &dir).map_err(|e| {
-        Failure::new(
-            "prepare",
-            format!("could not move {} into {}: {e}", spec.path, dir.display()),
-        )
-    })?;
-    if let Err(e) = link(&dir, &layout.app, user) {
+    let app_name = layout.app.file_name().unwrap_or_default();
+    let dir_name = dir.file_name().unwrap_or_default();
+    folders
+        .parent
+        .rename(app_name, &folders.releases, dir_name)
+        .map_err(|e| {
+            Failure::new(
+                "prepare",
+                format!("could not move {} into {}: {e}", spec.path, dir.display()),
+            )
+        })?;
+    if let Err(e) = link(&folders.parent, app_name, &dir, user) {
         // Put the folder back rather than leave the app without one.
-        let _ = std::fs::rename(&dir, &layout.app);
+        let _ = folders.releases.rename(dir_name, &folders.parent, app_name);
         return Err(Failure::new(
             "prepare",
             format!("could not link {} to {}: {e}", spec.path, dir.display()),
         ));
     }
 
+    let release = folders
+        .releases
+        .sub(dir_name)
+        .map_err(|e| Failure::new("prepare", format!("could not open {}: {e}", dir.display())))?;
     for path in &spec.shared {
-        let inside = dir.join(path);
-        let out = layout.shared.join(path);
-        if std::fs::symlink_metadata(&inside).is_err() {
+        let (above, name) = split(path);
+        // A folder on the way that is a link (in the app or in what's
+        // shared) is never gone through as root: the path stays where it is.
+        let through_a_link =
+            format!("{path} goes through a link, so it was left in the app as it is");
+        let inside = match release.descend(above) {
+            Ok(inside) => inside,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                progress.line(through_a_link).await;
+                continue;
+            }
+        };
+        if !inside.has(name) {
             continue;
         }
-        if std::fs::symlink_metadata(&out).is_ok() {
+        let Ok(out) = folders.shared.descend_or_create(above, user.ids) else {
+            progress.line(through_a_link).await;
+            continue;
+        };
+        if out.has(name) {
             progress
                 .line(format!(
                     "{path} is already shared, so the copy in the app was left as it is"
@@ -421,11 +551,9 @@ async fn convert(
                 .await;
             continue;
         }
-        if let Some(parent) = out.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        std::fs::rename(&inside, &out)
-            .and_then(|()| link(&out, &inside, user))
+        inside
+            .rename(name, &out, name)
+            .and_then(|()| link(&inside, name, &layout.shared.join(path), user))
             .map_err(|e| Failure::new("prepare", format!("could not share {path}: {e}")))?;
         progress
             .line(format!("{path} is now shared by every release"))
@@ -438,7 +566,7 @@ async fn convert(
             commit,
             at: now(),
         });
-        save(&layout.ledger, kept);
+        save(folders, kept);
     }
     Ok(())
 }
@@ -448,6 +576,7 @@ async fn convert(
 #[allow(clippy::too_many_arguments)]
 async fn build(
     layout: &Layout,
+    folders: &Folders,
     spec: &ReleaseSpec,
     user: &AppUser,
     token: Option<&str>,
@@ -500,6 +629,12 @@ async fn build(
         )
         .await?;
 
+    // The release was just checked out as the app's user from a repository
+    // that can commit links, so the links to what's shared are made inside
+    // the folder as it was opened, and no folder on the way may be a link.
+    let release = folders
+        .release(layout, dir)
+        .map_err(|e| Failure::new("checkout", format!("could not open {}: {e}", dir.display())))?;
     for path in &spec.shared {
         let source = layout.shared.join(path);
         if std::fs::symlink_metadata(&source).is_err() {
@@ -510,13 +645,18 @@ async fn build(
                 .await;
             continue;
         }
-        let at = dir.join(path);
-        if let Some(parent) = at.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        remove(&at)
-            .and_then(|()| link(&source, &at, user))
-            .map_err(|e| Failure::new("checkout", format!("could not link {path}: {e}")))?;
+        let (above, name) = split(path);
+        release
+            .descend_or_create(above, user.ids)
+            .and_then(|at| {
+                at.remove_all(name)?;
+                link(&at, name, &source, user)
+            })
+            .map_err(|e| {
+                Failure::new("checkout", format!("could not link {path}: {e}")).with_next_step(
+                    "A folder on the way to it may be a link in the repository; make it a real folder.",
+                )
+            })?;
     }
 
     run_steps(spec, &checkout, cancel, progress).await
@@ -526,6 +666,7 @@ async fn build(
 /// anything left by failed builds. Only ever touches release folders.
 async fn prune(
     layout: &Layout,
+    folders: &Folders,
     spec: &ReleaseSpec,
     kept: &mut Vec<Kept>,
     live: &Path,
@@ -537,7 +678,7 @@ async fn prune(
             break;
         };
         let old = kept.remove(i);
-        if layout.is_release(&old.dir) && remove(&old.dir).is_ok() {
+        if folders.remove_release(layout, &old.dir).is_ok() {
             progress
                 .line(format!(
                     "removed the release of {} to keep {keep}",
@@ -548,17 +689,21 @@ async fn prune(
     }
 
     for k in kept.iter().filter(|k| k.dir != live) {
+        let Ok(release) = folders.release(layout, &k.dir) else {
+            continue;
+        };
         for path in &spec.trim {
-            let _ = remove(&k.dir.join(path));
+            let (above, name) = split(path);
+            if let Ok(at) = release.descend(above) {
+                let _ = at.remove_all(name);
+            }
         }
     }
 
-    if let Ok(entries) = std::fs::read_dir(&layout.releases) {
-        for entry in entries.flatten() {
-            let dir = entry.path();
-            if dir != live && layout.is_release(&dir) && !kept.iter().any(|k| k.dir == dir) {
-                let _ = remove(&dir);
-            }
+    for name in folders.releases.names().unwrap_or_default() {
+        let dir = layout.releases.join(&name);
+        if dir != live && layout.is_release(&dir) && !kept.iter().any(|k| k.dir == dir) {
+            let _ = folders.releases.remove_all(&name);
         }
     }
 }
@@ -847,11 +992,135 @@ mod tests {
         assert_eq!(read(app.join("built")), "one");
         let live = std::fs::read_link(&app).unwrap();
         assert_eq!(Some(live.display().to_string()), done.release);
-        let kept: Vec<Kept> = load(&root.join("app-releases/releases.json"));
+        let kept: Vec<Kept> = serde_json::from_slice(
+            &std::fs::read(root.join("app-releases/releases.json")).unwrap(),
+        )
+        .unwrap();
         assert_eq!(kept.len(), 2);
         assert!(
             kept[0].dir.join("served").exists(),
             "the converted release is kept"
         );
+    }
+
+    #[tokio::test]
+    async fn links_and_ledger_entries_the_app_user_planted_lead_nowhere() {
+        use std::os::unix::fs::symlink;
+        use std::sync::Arc;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let upstream = root.join("upstream");
+        let app = root.join("app");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(outside.join("victim/node_modules")).unwrap();
+        std::fs::write(outside.join("victim/node_modules/keep"), "x").unwrap();
+        std::fs::create_dir_all(&upstream).unwrap();
+        sh(
+            &upstream,
+            "git init -q -b main && echo one > version && git add -A && git commit -qm one",
+        );
+        sh(&root, "git clone -q upstream app");
+        let mut commits = Vec::new();
+        for n in ["two", "three", "four"] {
+            sh(
+                &upstream,
+                &format!("echo {n} > version && git commit -qam {n}"),
+            );
+            commits.push(sh(&upstream, "git rev-parse HEAD"));
+        }
+        // A commit whose public folder is a link out of the release.
+        sh(
+            &upstream,
+            &format!(
+                "ln -s {} public && git add -A && git commit -qm five",
+                outside.display()
+            ),
+        );
+        let five = sh(&upstream, "git rev-parse HEAD");
+
+        let state = Arc::new(daemon_state::State::in_memory().unwrap());
+        let (tx, _rx) = tokio::sync::mpsc::channel(4096);
+        let progress = Progress::new(uuid::Uuid::new_v4(), state, tx, vec![]);
+        let user = AppUser {
+            name: "test".into(),
+            ids: None,
+            home: root.clone(),
+        };
+        let reload = |_: daemon_protocol::ReleaseReload| -> crate::native::ReloadFuture {
+            Box::pin(async { Ok(()) })
+        };
+        let go = |s: ReleaseSpec| {
+            let (progress, user, reload) = (&progress, &user, &reload);
+            async move { release(progress, watch::channel(false).1, &s, user, reload).await }
+        };
+        let releases = root.join("app-releases");
+        let ledger = releases.join("releases.json");
+
+        go(spec(&app, &upstream, &commits[0], "true"))
+            .await
+            .unwrap();
+        assert!(ledger.is_file());
+
+        // The ledger swapped for a link: the next release replaces the
+        // link with the ledger, and nothing is written where it pointed.
+        let target = outside.join("written-by-serverosd");
+        std::fs::remove_file(&ledger).unwrap();
+        symlink(&target, &ledger).unwrap();
+        go(spec(&app, &upstream, &commits[1], "true"))
+            .await
+            .unwrap();
+        assert!(!target.exists(), "the ledger was written through the link");
+        assert!(ledger.symlink_metadata().unwrap().is_file());
+        assert!(read(ledger.clone()).contains(&commits[1]));
+
+        // A ledger naming a folder elsewhere: it is never trimmed, removed
+        // or switched to, and the entry is dropped.
+        let mut kept: Vec<Kept> = serde_json::from_slice(&std::fs::read(&ledger).unwrap()).unwrap();
+        for at in 1..=3 {
+            kept.insert(
+                0,
+                Kept {
+                    dir: outside.join("victim"),
+                    commit: commits[2].clone(),
+                    at,
+                },
+            );
+        }
+        std::fs::write(&ledger, serde_json::to_vec(&kept).unwrap()).unwrap();
+        let done = go(spec(&app, &upstream, &commits[2], "true"))
+            .await
+            .unwrap();
+        assert!(!done.reused);
+        assert!(std::fs::read_link(&app).unwrap().starts_with(&releases));
+        assert!(outside.join("victim/node_modules/keep").is_file());
+        let kept: Vec<Kept> = serde_json::from_slice(&std::fs::read(&ledger).unwrap()).unwrap();
+        assert!(kept.iter().all(|k| k.dir.starts_with(&releases)));
+
+        // A release whose folder on the way to something shared is a link
+        // the repository committed: turned down, with nothing made or
+        // removed where the link points, and the app still on its release.
+        std::fs::create_dir_all(releases.join("shared/public/uploads")).unwrap();
+        std::fs::create_dir_all(outside.join("uploads")).unwrap();
+        std::fs::write(outside.join("uploads/keep"), "x").unwrap();
+        let live = std::fs::read_link(&app).unwrap();
+        let mut linked = spec(&app, &upstream, &five, "true");
+        linked.shared.push("public/uploads".into());
+        let failure = go(linked).await.unwrap_err();
+        assert_eq!(failure.phase, "checkout");
+        assert!(outside.join("uploads/keep").is_file());
+        assert!(outside.join("uploads").symlink_metadata().unwrap().is_dir());
+        assert_eq!(std::fs::read_link(&app).unwrap(), live);
+
+        // The releases folder itself swapped for a link is refused.
+        let moved = root.join("moved-releases");
+        std::fs::rename(&releases, &moved).unwrap();
+        symlink(&outside, &releases).unwrap();
+        let failure = go(spec(&app, &upstream, &commits[2], "true"))
+            .await
+            .unwrap_err();
+        assert_eq!(failure.phase, "prepare");
+        assert!(!outside.join("releases.json").exists());
+        assert!(!outside.join("shared").exists());
     }
 }

@@ -19,7 +19,7 @@ use crate::access_logs::{
     Container, LogFile, LogTarget, VhostLogs, FORMAT_TRAEFIK, FORMAT_TRAEFIK_COMMON,
 };
 use crate::local_http::{self, Target};
-use crate::procs::{glob_in, read_in, rooted, WebProcess};
+use crate::procs::{glob_in, read_in, WebProcess};
 
 const DEFAULT_FILES: &[&str] = &[
     "/etc/traefik/traefik.yml",
@@ -392,12 +392,15 @@ pub fn sites(loaded: &Loaded, context: &Context) -> Vec<VhostLogs> {
             FORMAT_TRAEFIK_COMMON
         };
         match (file, &context.container) {
-            (Some(path), _) => Some(LogFile {
-                target: LogTarget::File(rooted(&context.root, &path)),
-                path,
-                format: format.into(),
-                format_name: None,
-            }),
+            (Some(path), _) => {
+                crate::access_logs::file_target(&context.root, context.container.as_ref(), &path)
+                    .map(|target| LogFile {
+                        target,
+                        path,
+                        format: format.into(),
+                        format_name: None,
+                    })
+            }
             (None, Some(container)) => Some(LogFile {
                 path: PathBuf::from("/dev/stdout"),
                 format: format.into(),

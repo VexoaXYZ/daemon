@@ -105,12 +105,20 @@ pub fn secrets(job: &Job) -> Vec<String> {
 }
 
 /// Letters, digits and underscores, not starting with a digit, and none of
-/// the names the runner sets itself.
+/// the names the runner sets itself or that docker, the loader or libc
+/// read: docker is run as root with these in its own environment.
 pub fn valid_env_name(name: &str) -> bool {
     let mut chars = name.chars();
     matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-        && !matches!(name, "PATH" | "HOME" | "LC_ALL")
+        && (!daemon_jobs::root_reads(name) || coding_agent_setting(name))
+}
+
+/// The panel's coding agent script reads its settings under these names.
+/// The daemon's own `SERVEROS_` names are refused, but docker never reads
+/// these, so they're safe in its environment.
+fn coding_agent_setting(name: &str) -> bool {
+    name.starts_with("SERVEROS_AGENT_") || name == "SERVEROS_GH_TOKEN"
 }
 
 #[cfg(test)]
@@ -140,6 +148,15 @@ mod tests {
         assert!(!valid_env_name("PATH"));
         assert!(!valid_env_name("HOME"));
         assert!(!valid_env_name("LC_ALL"));
+        assert!(!valid_env_name("LD_PRELOAD"));
+        assert!(!valid_env_name("ld_library_path"));
+        assert!(!valid_env_name("DOCKER_HOST"));
+        assert!(!valid_env_name("GLIBC_TUNABLES"));
+        assert!(!valid_env_name("SERVEROS_ROOT"));
+        assert!(!valid_env_name("serveros_agent_x"));
+        // The coding agent step's own settings.
+        assert!(valid_env_name("SERVEROS_AGENT_SCRIPT"));
+        assert!(valid_env_name("SERVEROS_GH_TOKEN"));
         assert!(!valid_env_name(""));
     }
 

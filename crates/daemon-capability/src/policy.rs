@@ -257,6 +257,70 @@ mod tests {
     }
 
     #[test]
+    fn every_step_of_a_machine_clone_is_a_confirmed_change() {
+        let steps = [
+            (
+                MachineOp::CloneReceive { open: true },
+                "clone.receive",
+                "machine",
+            ),
+            (
+                MachineOp::CloneReceive { open: false },
+                "clone.cleanup",
+                "machine",
+            ),
+            (
+                MachineOp::CloneSend {
+                    host: "203.0.113.9".into(),
+                    stop_writers: true,
+                },
+                "clone.send",
+                "203.0.113.9 (final)",
+            ),
+            (MachineOp::CloneApply, "clone.apply", "machine"),
+            (
+                MachineOp::CloneUnits {
+                    units: vec!["docker.service".into(), "cron.service".into()],
+                    start: false,
+                },
+                "clone.stop",
+                "docker.service,cron.service",
+            ),
+            (
+                MachineOp::CloneUnits {
+                    units: vec!["docker.service".into()],
+                    start: true,
+                },
+                "clone.start",
+                "docker.service",
+            ),
+        ];
+        for (op, verb, target) in steps {
+            let op = Operation::Machine(op);
+            let checks = checks_for(&op);
+            assert_eq!(op.verb(), verb);
+            assert_eq!(op.target(), target);
+            assert!(op.mutates(), "{verb}");
+            assert!(checks.contains(&Check::Confirmation), "{verb}");
+            assert!(checks.contains(&Check::ReadOnlyMode), "{verb}");
+        }
+    }
+
+    #[test]
+    fn restarting_stale_services_is_a_confirmed_change() {
+        let restart = Operation::Machine(MachineOp::RestartStaleServices {
+            units: vec!["nginx.service".into(), "cron.service".into()],
+        });
+        let checks = checks_for(&restart);
+
+        assert_eq!(restart.verb(), "packages.restart");
+        assert_eq!(restart.target(), "nginx.service,cron.service");
+        assert!(restart.mutates());
+        assert!(checks.contains(&Check::Confirmation));
+        assert!(checks.contains(&Check::ReadOnlyMode));
+    }
+
+    #[test]
     fn reading_a_repository_is_allowed_in_read_only_mode_inside_the_jobs_folder() {
         let inspect = Operation::Deploy(crate::ops::DeployOp::InspectSource {
             service: "web".into(),
@@ -329,5 +393,41 @@ mod tests {
         assert!(checks.contains(&Check::Confirmation));
         assert!(checks.contains(&Check::ReadOnlyMode));
         assert!(!checks.contains(&Check::CreatedByUs));
+    }
+
+    #[test]
+    fn an_agent_run_is_confirmed_and_blocked_in_read_only_mode() {
+        let run = Operation::Service(ServiceOp::AgentRun {
+            service: "docker:abc123def456".into(),
+        });
+        let checks = checks_for(&run);
+
+        assert_eq!(run.verb(), "service.agent_run");
+        assert_eq!(run.target(), "docker:abc123def456");
+        assert!(checks.contains(&Check::Confirmation));
+        assert!(checks.contains(&Check::ReadOnlyMode));
+        assert!(!checks.contains(&Check::CreatedByUs));
+    }
+
+    #[test]
+    fn a_serverless_build_is_blocked_in_read_only_mode_like_a_deploy() {
+        let build = Operation::Deploy(crate::ops::DeployOp::ServerlessBuild {
+            run: "serveros-build-app-12-01234567".into(),
+            image: "node:22-bookworm".into(),
+            workspace: PathBuf::from("/var/lib/serveros/jobs/serverless-build-app-12-01234567"),
+        });
+        let checks = checks_for(&build);
+
+        assert_eq!(build.verb(), "deploy.serverless_build");
+        assert_eq!(
+            build.target(),
+            "serveros-build-app-12-01234567 node:22-bookworm"
+        );
+        assert!(build.mutates());
+        assert!(checks.contains(&Check::ReadOnlyMode));
+        // Its folder must be one ServerOS may work in: the jobs folder.
+        assert!(checks.contains(&Check::PermittedRoots));
+        // Like a deploy, it needs no extra confirmation.
+        assert!(!checks.contains(&Check::Confirmation));
     }
 }

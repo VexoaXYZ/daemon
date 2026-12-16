@@ -52,6 +52,19 @@ pub struct Hello {
     /// switch proxies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<String>,
+    /// Whether deploys can carry `secrets` (OpenBao response-wrapping
+    /// tokens) and have them unwrapped here. Missing from daemons that
+    /// would ignore the field and deploy without those settings, so the
+    /// panel only sends it when this is true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deploy_secrets: Option<bool>,
+    /// Whether a wrap's `path` is checked before its token is unwrapped:
+    /// OpenBao is asked where the token was made (`sys/wrapping/lookup`),
+    /// and a token made anywhere else, or sent without a `path`, is refused.
+    /// Missing from daemons that would ignore `path` and unwrap without
+    /// asking.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deploy_secrets_path: Option<bool>,
 }
 
 /// What the panel decides for a machine: each one present is applied and
@@ -291,6 +304,37 @@ pub struct TelemetryBatch {
     /// panels read the batch as they always did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub traffic_sites: Option<Vec<TrafficSite>>,
+    /// What is using the machine but isn't a service, sent beside the
+    /// service samples. Left out when it wasn't measured, so older panels
+    /// read the batch as they always did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other: Option<OtherUsage>,
+}
+
+/// Everything running outside systemd's system services and Docker's
+/// containers: what was started from a login session, tmux or cron,
+/// containers Docker doesn't run, and the kernel's own threads. The totals
+/// cover all of it; `top` names the busiest.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct OtherUsage {
+    /// Of the whole machine, like a service sample's.
+    pub cpu_percent: f32,
+    pub mem_used: u64,
+    pub processes: u32,
+    pub top: Vec<ProcessGroup>,
+}
+
+/// Processes with the same name run by the same user, added together.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ProcessGroup {
+    pub name: String,
+    pub user: String,
+    /// The kernel's own threads, all in one group.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kernel: bool,
+    pub cpu_percent: f32,
+    pub mem_used: u64,
+    pub processes: u32,
 }
 
 /// A site the daemon counts traffic for that ServerOS didn't write: one
@@ -704,6 +748,9 @@ pub enum EventKind {
     DaemonRestarted,
     ClockSkew,
     PreExisting,
+    /// A deploy's one-time OpenBao token was turned down before it ran
+    /// out: someone else unwrapped it first.
+    SecretTokenUsed,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -846,6 +893,66 @@ pub enum Job {
         /// was doing before it's stopped. Missing means 10.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         drain_secs: Option<u32>,
+        /// The app's copies here are served by another machine's proxy
+        /// (see `DeploySpec::elsewhere`): nothing here is published, the
+        /// panel has taken copies out of that proxy before it scales down,
+        /// and 0 stops them all.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        elsewhere: bool,
+        /// The operator confirmed the app's read-write volumes are on
+        /// storage every copy shares, so an app that writes to them may be
+        /// scaled. Kept for the app's later scales and rollbacks.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        shared_storage: bool,
+        /// For an app run from a Compose file: the one stateless service in
+        /// it to run as `replicas` copies, which Compose names
+        /// (`serveros-www-web-1`, `-2`, …). A service that looks like a
+        /// database is refused.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        compose_service: Option<String>,
+    },
+    /// Sends the app's site here to its copies on other machines too, as
+    /// `address:port` on a project network, keeping everything else about
+    /// the site. Replaces the list; empty takes them all out.
+    ///
+    /// With `edge`, this machine serves the app's domains itself though
+    /// the app isn't deployed here: as a dedicated edge proxy, or as a
+    /// machine whose copies were started for another machine's proxy and
+    /// now answer visitors directly too. It gets a site of its own for the
+    /// app, sending `domains` to `remote`, where `127.0.0.1:port` is one of
+    /// the app's copies here. Empty `domains` takes that site away. An
+    /// app's own site is never replaced or removed this way. The panel
+    /// sends `edge` only to daemons that have it: an older one ignores it.
+    Upstreams {
+        service: String,
+        remote: Vec<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        edge: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        domains: Vec<String>,
+        /// The edge site's switches, as on `SiteOptions`. None keeps them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        options: Option<SiteOptions>,
+        /// How the edge site gets HTTPS. Missing means `auto`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tls_mode: Option<EdgeTls>,
+        /// Secrets for `tls_mode`, set only as the job is sent:
+        /// `SERVEROS_ORIGIN_CERT` and `SERVEROS_ORIGIN_KEY` for `origin_ca`.
+        #[serde(default, skip_serializing_if = "JobSecrets::is_empty")]
+        env: JobSecrets,
+    },
+    /// Stops the app's containers that aren't its live release's: the
+    /// release a `keep_previous` deploy left running, and copies of it.
+    ///
+    /// With `rollback`, the other way round, for a rollout called off before
+    /// another machine's proxy moved over: the release the `keep_previous`
+    /// deploy staged is stopped and removed with its copies, and the release
+    /// still running beside it is the live one again, its containers left as
+    /// they are.
+    Retire {
+        service: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        rollback: bool,
     },
     Rollback {
         service: String,
@@ -854,6 +961,11 @@ pub enum Job {
         /// before the deploy that came after the release rolled back to.
         #[serde(default)]
         restore: Vec<SnapshotRef>,
+        /// The machine's number of backups kept, as on `Restore`, for the
+        /// snapshot each restore takes just before it. Older panels don't
+        /// send it.
+        #[serde(default)]
+        keep: Option<usize>,
     },
     Backup {
         service: String,
@@ -864,6 +976,11 @@ pub enum Job {
         reason: String,
         prefix: String,
         destination: BackupDestination,
+        /// How many of the service's backups the machine keeps, the oldest
+        /// removed beyond it; at least 2. Older panels don't send it, and the
+        /// daemon then keeps its default.
+        #[serde(default)]
+        keep: Option<usize>,
     },
     BackupReceiver {
         /// The one key to add (panels before key lists).
@@ -877,6 +994,17 @@ pub enum Job {
     Restore {
         service: String,
         snapshot: String,
+        /// The machine's number of backups kept, as on `BackupTo`, for the
+        /// snapshot taken just before the restore.
+        #[serde(default)]
+        keep: Option<usize>,
+        /// A snapshot another machine sent to this one's backup receiver, to
+        /// restore here instead of one of this machine's own: the path it was
+        /// sent to inside the receiver's folder, ending in `snapshot` (what
+        /// the sender's `backup_to` reported as its location). Used to move
+        /// a service's data to a new machine.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        received: Option<String>,
     },
     PackageUpdates {
         apply: bool,
@@ -907,6 +1035,15 @@ pub enum Job {
         packages: Vec<String>,
         hold: bool,
     },
+    /// Restart the services still running files an update replaced, so the
+    /// update takes effect without a reboot. Only units the daemon finds
+    /// stale when the job runs are restarted; `systemd` re-executes PID 1
+    /// in place when it is.
+    RestartStale {
+        units: Vec<String>,
+        #[serde(default)]
+        systemd: bool,
+    },
     Reboot,
     FirewallRule {
         action: FirewallAction,
@@ -932,6 +1069,50 @@ pub enum Job {
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         env: BTreeMap<String, String>,
     },
+    /// A coding agent's run in a container of its own, removed afterwards
+    /// with its network and files. The container starts from the image of
+    /// `service` (the Coding agent), borrows that container's volumes at
+    /// `tools` read-only, runs `command` with `sh -c` and no privileges, and
+    /// reaches the internet only through an egress proxy that lets through
+    /// the hosts in `allow_hosts`. The repository is cloned by the daemon,
+    /// outside the container, so its token never enters it.
+    AgentRun {
+        /// Names the run's container, network and folder: lowercase
+        /// letters, digits and `-`, up to 40.
+        run: String,
+        service: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tools: Vec<String>,
+        command: String,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        env: BTreeMap<String, String>,
+        /// Settings copied from the Coding agent container's own
+        /// environment when `env` doesn't set them: its PATH, keys set on
+        /// the service. Only these names; nothing else of it is copied.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        service_env: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        checkout: Option<AgentCheckout>,
+        #[serde(default)]
+        timeout_secs: Option<u64>,
+        /// Whole CPUs; the machine's count at most.
+        #[serde(default)]
+        cpus: Option<u16>,
+        #[serde(default)]
+        memory_mb: Option<u64>,
+        /// `host`, `host:port` or `*.domain`. A host without a port is
+        /// allowed on 443 and 80.
+        #[serde(default)]
+        allow_hosts: Vec<String>,
+    },
+    /// A build of an app that runs somewhere else (Cloudflare Workers, AWS
+    /// Lambda, a static site on Cloudflare or S3): the panel's script runs
+    /// in a throwaway container, in a fresh clone of the repository, and
+    /// builds and uploads the app itself. The daemon only runs it, streams
+    /// its output into the log and hands back what it left in
+    /// `/work/out/result.json`. The clone is the daemon's, so the
+    /// repository's token never enters the container.
+    ServerlessBuild(ServerlessBuildSpec),
     /// A query against a database the machine runs itself (PostgreSQL,
     /// MySQL or MariaDB as a systemd unit), for the panel's Database tab.
     /// The daemon runs the client with fixed arguments, and the query only
@@ -1136,6 +1317,57 @@ pub enum Job {
         /// The image id (`sha256:…`).
         image: String,
     },
+    /// Copying a whole machine to another one, step 1, on the destination:
+    /// lets exactly this key write a copy of another machine into
+    /// /var/lib/serveros/clone/root with rsync, and nothing else. The
+    /// result names the account to connect as (`serveros-clone`), the host
+    /// key to pin, the room there is and the OS. Idempotent. The steps and
+    /// what each copies are in docs/moving-machines.md.
+    CloneReceiver {
+        public_key: String,
+    },
+    /// On the source: copies its whole root to the destination's receiver,
+    /// every real filesystem under it, leaving out what belongs to its own
+    /// hardware and identity. `final` first stops the services that write
+    /// (and starts them again if the copy fails), then marks the copy
+    /// finished.
+    CloneSend {
+        host: String,
+        #[serde(default = "default_ssh_port")]
+        port: u16,
+        /// Accepted for the panel's sake; the receiver's own account is
+        /// always the one used.
+        #[serde(default)]
+        user: Option<String>,
+        private_key: String,
+        host_key: String,
+        #[serde(default, rename = "final")]
+        final_round: bool,
+    },
+    /// On the destination, once a finished copy is there: stops what
+    /// writes, puts the copy in place over everything but what belongs to
+    /// this machine, and with `reboot` restarts it about ten seconds after
+    /// answering.
+    CloneApply {
+        #[serde(default)]
+        reboot: bool,
+    },
+    /// Stops the services that write, as the final copy does; `disable`
+    /// keeps them from starting at the next boot.
+    CloneStop {
+        #[serde(default)]
+        disable: bool,
+    },
+    /// Enables and starts exactly these units again (what a stop or a
+    /// final copy reported stopping).
+    CloneStart {
+        units: Vec<String>,
+    },
+    /// On the destination: takes the key off the receiver, and once none
+    /// is left, the receiver and the copy too. Idempotent.
+    CloneCleanup {
+        public_key: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -1315,6 +1547,11 @@ pub struct DeploySpec {
     /// installation token), sent fresh with each deploy and never stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo_token: Option<RepoToken>,
+    /// Settings whose values the daemon fetches from the workspace's
+    /// OpenBao as the deploy starts, so the panel never holds them. Sent
+    /// fresh with each deploy and never stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secrets: Option<SecretRefs>,
     /// The reverse proxy the machine should serve its domains with
     /// (caddy, nginx, apache or traefik). When it isn't the one in use,
     /// the deploy moves every site on the machine over to it first.
@@ -1373,6 +1610,29 @@ pub struct DeploySpec {
     /// scaled), so a deploy never scales an app down by leaving it out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replicas: Option<u32>,
+    /// The release is copies for another machine's proxy, which reaches
+    /// them over a project network: they run without domains or a proxy
+    /// here.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub elsewhere: bool,
+    /// The release that was live keeps running, with its copies, until a
+    /// `retire` job: another machine's proxy still sends to it until it's
+    /// moved to the new one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_previous: bool,
+    /// The deploy puts copies elsewhere back on the release the app's own
+    /// machine rolled back to: as a rollback, without memory for all its
+    /// copies it runs as many as fit rather than fail.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rollback: bool,
+    /// As on `Job::Scale`: the app's read-write volumes are on storage
+    /// every copy shares, so it may run as `replicas` copies all the same.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared_storage: bool,
+    /// As on `Job::Scale`: the Compose file's service to run as `replicas`
+    /// copies, or as many as run now when `replicas` is missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compose_service: Option<String>,
 }
 
 /// How an app's image is made.
@@ -1449,6 +1709,10 @@ pub struct VolumeMount {
     pub name: String,
     /// An absolute path in the container.
     pub path: String,
+    /// Mounted read-only (`:ro`): copies of the app can share it, so an app
+    /// whose volumes are all read-only can be scaled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
 }
 
 /// Limits on what an app's container may use.
@@ -1580,6 +1844,115 @@ fn default_reload_action() -> ServiceAction {
     ServiceAction::Reload
 }
 
+/// How an edge site (`Job::Upstreams` with `edge`) gets HTTPS.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeTls {
+    /// The proxy gets a certificate the usual way, over the HTTP challenge.
+    Auto,
+    /// Over a DNS challenge with the DNS provider's token. No proxy here
+    /// does that yet: the site gets one the usual way instead.
+    Dns01,
+    /// With the certificate and key the job carries (a Cloudflare Origin
+    /// CA certificate), for a site only reached through Cloudflare.
+    OriginCa,
+    /// Plain HTTP: a tunnel in front of the machine does HTTPS.
+    Tunnel,
+}
+
+/// Secret settings a job carries, by name. Its Debug names them but
+/// never says their values, so a logged job doesn't leak them.
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct JobSecrets(pub BTreeMap<String, String>);
+
+impl JobSecrets {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn get(&self, name: &str) -> Option<&str> {
+        self.0.get(name).map(String::as_str)
+    }
+}
+
+impl std::fmt::Debug for JobSecrets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list()
+            .entries(self.0.keys().map(|k| format!("{k}=[redacted]")))
+            .finish()
+    }
+}
+
+/// The repository an agent run works in, cloned by the daemon into the
+/// run's `/work/repo` before the container starts: `branch` checked out,
+/// with `origin/<branch>` at the commit it started from.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentCheckout {
+    /// An `https://` address.
+    pub repo: String,
+    pub branch: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<RepoToken>,
+}
+
+/// What a `serverless_build` job runs. See [`Job::ServerlessBuild`].
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ServerlessBuildSpec {
+    /// Names the build's container and folder: lowercase letters, digits
+    /// and `-`, up to 40, not starting with `-`.
+    pub run: String,
+    /// The Docker image the build runs in, like `node:22-bookworm`. Pulled
+    /// before the build starts.
+    pub image: String,
+    /// Run with `sh -c` as root, in the checkout (or `base_dir` in it).
+    pub command: String,
+    /// Settings for the script. Every value is treated as a secret: kept
+    /// out of the log and the job ledger.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+    /// Cloned by the daemon into `/work/repo`.
+    pub checkout: AgentCheckout,
+    /// The commit to build, 7 to 40 hex characters, instead of the
+    /// branch's newest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    /// The folder in the repository to run in, like `apps/web`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+    /// Whole CPUs; the machine's count at most.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpus: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_mb: Option<u64>,
+    /// Names a Docker volume, `serveros-build-cache-<cache>`, mounted at
+    /// `/cache` and kept between builds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<String>,
+}
+
+/// Names the settings but never their values, so a logged job doesn't
+/// leak them.
+impl std::fmt::Debug for ServerlessBuildSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerlessBuildSpec")
+            .field("run", &self.run)
+            .field("image", &self.image)
+            .field("command", &self.command)
+            .field("env", &self.env.keys().collect::<Vec<_>>())
+            .field("checkout", &self.checkout)
+            .field("commit", &self.commit)
+            .field("base_dir", &self.base_dir)
+            .field("timeout_secs", &self.timeout_secs)
+            .field("cpus", &self.cpus)
+            .field("memory_mb", &self.memory_mb)
+            .field("cache", &self.cache)
+            .finish()
+    }
+}
+
 /// A repository token. Its Debug says nothing, so a logged spec doesn't
 /// leak it.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1589,6 +1962,63 @@ pub struct RepoToken(pub String);
 impl std::fmt::Debug for RepoToken {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("RepoToken([redacted])")
+    }
+}
+
+/// Where a deploy's secret settings come from: an OpenBao, and one
+/// single-use response-wrapping token per secret. The panel asks OpenBao
+/// to wrap each secret it would have read, so it gets a token instead of
+/// the values, and only the machine that unwraps one ever sees them.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SecretRefs {
+    /// The OpenBao's API address, like `https://bao.example.com:8200`.
+    pub address: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    /// The key-value mount's version, 1 or 2: it decides where the keys
+    /// sit in what a token unwraps to.
+    #[serde(default = "default_kv_version")]
+    pub kv: u8,
+    pub wraps: Vec<SecretWrap>,
+}
+
+fn default_kv_version() -> u8 {
+    2
+}
+
+/// One wrapped secret, and the settings filled from it: setting name to
+/// the key in the secret.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SecretWrap {
+    pub token: WrapToken,
+    /// When the token runs out, in Unix seconds: OpenBao's `creation_time`
+    /// plus `ttl` from the `wrap_info` it answered the panel with. A token
+    /// OpenBao turns down before then was used by someone else, which is
+    /// worth an event of its own; after it, it only ran out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
+    /// The API path the panel asked OpenBao to read to make the token, like
+    /// `secret/data/apps/web`: the path in its own request, never the
+    /// `creation_path` OpenBao answered with, since a tampered answer would
+    /// then bring both the token and the path to check it against. OpenBao
+    /// is asked where the token was made before it is unwrapped, and
+    /// anything else is refused, as is a token without a path: every
+    /// released daemon with `deploy_secrets` also says
+    /// `deploy_secrets_path`, and the panel always sends one to those.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    pub env: BTreeMap<String, String>,
+}
+
+/// A response-wrapping token. Its Debug says nothing, so a logged spec
+/// doesn't leak it.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct WrapToken(pub String);
+
+impl std::fmt::Debug for WrapToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WrapToken([redacted])")
     }
 }
 
@@ -1776,6 +2206,35 @@ mod tests {
     }
 
     #[test]
+    fn a_restore_names_a_received_snapshot_only_when_it_is_one() {
+        let own: Job = serde_json::from_str(
+            r#"{"type":"restore","service":"docker:abc","snapshot":"1700-daily"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            own,
+            Job::Restore {
+                service: "docker:abc".into(),
+                snapshot: "1700-daily".into(),
+                received: None,
+                keep: None,
+            }
+        );
+        assert!(serde_json::to_value(&own)
+            .unwrap()
+            .get("received")
+            .is_none());
+
+        let sent: Job = serde_json::from_str(
+            r#"{"type":"restore","service":"docker:abc","snapshot":"1700-move","received":"moves/7/shop-db-1/1700-move"}"#,
+        )
+        .unwrap();
+        assert!(
+            matches!(sent, Job::Restore { received: Some(r), .. } if r == "moves/7/shop-db-1/1700-move")
+        );
+    }
+
+    #[test]
     fn traffic_is_a_job_of_its_own_and_rides_on_telemetry() {
         let job: Job = serde_json::from_str(r#"{"type":"traffic","enabled":true}"#).unwrap();
         assert_eq!(job, Job::Traffic { enabled: true });
@@ -1803,6 +2262,7 @@ mod tests {
             gap_before: false,
             traffic: Vec::new(),
             traffic_sites: Some(Vec::new()),
+            other: None,
         };
         assert_eq!(
             serde_json::to_value(&none).unwrap()["traffic_sites"],
@@ -1828,9 +2288,11 @@ mod tests {
                 ..Default::default()
             }],
             traffic_sites: None,
+            other: None,
         };
         let json = serde_json::to_value(&batch).unwrap();
         assert!(json.get("traffic_sites").is_none());
+        assert!(json.get("other").is_none());
         assert_eq!(json["traffic"][0]["site"], "shop");
         assert_eq!(json["traffic"][0]["paths"][0][0], "/");
         assert_eq!(json["traffic"][0]["paths"][0][1], 3);
@@ -1879,6 +2341,242 @@ mod tests {
             panic!("not a resolve_ref");
         };
         assert_eq!(repo_token, Some(RepoToken("ghs_abc".into())));
+    }
+
+    #[test]
+    fn an_edge_upstreams_job_reads_as_the_panel_sends_it_and_its_secrets_never_print() {
+        // As panel#203 sends it: health and dns_provider aren't used.
+        let raw = serde_json::json!({
+            "type": "upstreams", "service": "shop", "edge": true,
+            "domains": ["shop.example.com"],
+            "remote": ["10.64.3.3:23104", "127.0.0.1:21000"],
+            "health": {"path": "/up", "expected_status": 200},
+            "options": {"maintenance": true},
+            "tls_mode": "origin_ca", "dns_provider": "cloudflare",
+            "env": {"SERVEROS_ORIGIN_CERT": "cert-pem", "SERVEROS_ORIGIN_KEY": "key-pem"},
+        });
+        let job: Job = serde_json::from_value(raw).unwrap();
+        let Job::Upstreams {
+            service,
+            remote,
+            edge,
+            domains,
+            options,
+            tls_mode,
+            env,
+        } = job.clone()
+        else {
+            panic!("not upstreams");
+        };
+        assert_eq!(service, "shop");
+        assert!(edge);
+        assert_eq!(domains, vec!["shop.example.com".to_string()]);
+        assert_eq!(remote.len(), 2);
+        assert!(options.is_some_and(|o| o.maintenance));
+        assert_eq!(tls_mode, Some(EdgeTls::OriginCa));
+        assert_eq!(env.get("SERVEROS_ORIGIN_KEY"), Some("key-pem"));
+        let printed = format!("{job:?}");
+        assert!(
+            !printed.contains("key-pem") && !printed.contains("cert-pem"),
+            "{printed}"
+        );
+        assert!(printed.contains("SERVEROS_ORIGIN_KEY"), "{printed}");
+
+        // A plain upstreams job is written as before.
+        let plain = serde_json::json!({"type": "upstreams", "service": "shop", "remote": ["10.64.3.3:23104"]});
+        let job: Job = serde_json::from_value(plain.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&job).unwrap(), plain);
+    }
+
+    #[test]
+    fn a_volume_can_be_read_only_and_one_without_it_is_written_as_before() {
+        let plain = serde_json::json!({"name": "data", "path": "/data"});
+        let volume: VolumeMount = serde_json::from_value(plain.clone()).unwrap();
+        assert!(!volume.read_only);
+        assert_eq!(serde_json::to_value(&volume).unwrap(), plain);
+
+        let raw = serde_json::json!({
+            "type": "deploy", "service": "web", "commit": "abc",
+            "volumes": [{"name": "assets", "path": "/assets", "read_only": true}, {"name": "data", "path": "/data"}],
+        });
+        let job: Job = serde_json::from_value(raw.clone()).unwrap();
+        let Job::Deploy(spec) = &job else {
+            panic!("not a deploy");
+        };
+        assert!(spec.volumes[0].read_only);
+        assert!(!spec.volumes[1].read_only);
+        assert_eq!(
+            serde_json::to_value(&job).unwrap()["volumes"],
+            raw["volumes"]
+        );
+    }
+
+    #[test]
+    fn scales_and_deploys_can_confirm_shared_storage_and_are_written_as_before_without_it() {
+        let plain = serde_json::json!({"type": "scale", "service": "web", "replicas": 3});
+        let job: Job = serde_json::from_value(plain.clone()).unwrap();
+        assert!(matches!(
+            job,
+            Job::Scale {
+                shared_storage: false,
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_value(&job).unwrap(), plain);
+        let raw = serde_json::json!({"type": "scale", "service": "web", "replicas": 3, "shared_storage": true});
+        let job: Job = serde_json::from_value(raw.clone()).unwrap();
+        assert!(matches!(
+            job,
+            Job::Scale {
+                shared_storage: true,
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_value(&job).unwrap(), raw);
+
+        let plain =
+            serde_json::json!({"type": "deploy", "service": "web", "commit": "abc", "replicas": 2});
+        let job: Job = serde_json::from_value(plain).unwrap();
+        let wire = serde_json::to_value(&job).unwrap();
+        assert!(wire.get("shared_storage").is_none(), "{wire}");
+        let raw = serde_json::json!({"type": "deploy", "service": "web", "commit": "abc", "replicas": 2, "shared_storage": true});
+        let Job::Deploy(spec) = serde_json::from_value::<Job>(raw).unwrap() else {
+            panic!("not a deploy");
+        };
+        assert!(spec.shared_storage);
+    }
+
+    #[test]
+    fn scales_and_deploys_can_name_a_compose_service_and_are_written_as_before_without_it() {
+        let plain = serde_json::json!({"type": "scale", "service": "www", "replicas": 3});
+        let job: Job = serde_json::from_value(plain.clone()).unwrap();
+        assert!(matches!(
+            job,
+            Job::Scale {
+                compose_service: None,
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_value(&job).unwrap(), plain);
+        let raw = serde_json::json!({"type": "scale", "service": "www", "replicas": 3, "compose_service": "web"});
+        let job: Job = serde_json::from_value(raw.clone()).unwrap();
+        let Job::Scale {
+            compose_service, ..
+        } = &job
+        else {
+            panic!("not a scale");
+        };
+        assert_eq!(compose_service.as_deref(), Some("web"));
+        assert_eq!(serde_json::to_value(&job).unwrap(), raw);
+
+        let plain = serde_json::json!({"type": "deploy", "service": "www", "commit": "abc", "compose_file": "compose.yaml"});
+        let job: Job = serde_json::from_value(plain).unwrap();
+        let wire = serde_json::to_value(&job).unwrap();
+        assert!(wire.get("compose_service").is_none(), "{wire}");
+        let raw = serde_json::json!({"type": "deploy", "service": "www", "commit": "abc", "compose_file": "compose.yaml", "replicas": 2, "compose_service": "web"});
+        let Job::Deploy(spec) = serde_json::from_value::<Job>(raw).unwrap() else {
+            panic!("not a deploy");
+        };
+        assert_eq!(spec.compose_service.as_deref(), Some("web"));
+    }
+
+    #[test]
+    fn a_retire_job_can_roll_back_and_a_plain_one_is_written_as_before() {
+        let plain = serde_json::json!({"type": "retire", "service": "web"});
+        let job: Job = serde_json::from_value(plain.clone()).unwrap();
+        assert_eq!(
+            job,
+            Job::Retire {
+                service: "web".into(),
+                rollback: false,
+            }
+        );
+        assert_eq!(serde_json::to_value(&job).unwrap(), plain);
+
+        let raw = serde_json::json!({"type": "retire", "service": "web", "rollback": true});
+        let job: Job = serde_json::from_value(raw.clone()).unwrap();
+        assert_eq!(
+            job,
+            Job::Retire {
+                service: "web".into(),
+                rollback: true,
+            }
+        );
+        assert_eq!(serde_json::to_value(&job).unwrap(), raw);
+    }
+
+    #[test]
+    fn a_deploy_can_carry_wrapped_secrets_and_their_tokens_never_print() {
+        let raw = serde_json::json!({
+            "type": "deploy", "service": "web", "commit": "abc",
+            "secrets": {
+                "address": "https://bao.example.com:8200",
+                "namespace": "team-a",
+                "wraps": [{"token": "hvs.wrap-one", "expires_at": 1796547900, "env": {"DB_PASSWORD": "password"}}],
+            },
+        });
+        let Job::Deploy(spec) = serde_json::from_value::<Job>(raw).unwrap() else {
+            panic!("not a deploy");
+        };
+        let secrets = spec.secrets.clone().expect("secrets");
+        assert_eq!(secrets.address, "https://bao.example.com:8200");
+        assert_eq!(secrets.namespace.as_deref(), Some("team-a"));
+        assert_eq!(secrets.kv, 2, "version 2 unless the panel says otherwise");
+        assert_eq!(secrets.wraps[0].token, WrapToken("hvs.wrap-one".into()));
+        assert_eq!(secrets.wraps[0].expires_at, Some(1796547900));
+        assert_eq!(secrets.wraps[0].env["DB_PASSWORD"], "password");
+        assert_eq!(secrets.wraps[0].path, None, "no path from older panels");
+        assert!(!format!("{spec:?}").contains("hvs.wrap-one"));
+
+        // A wrap can name the path it was made for, and is sent back with it.
+        let with_path: SecretWrap = serde_json::from_value(serde_json::json!({
+            "token": "hvs.wrap-two",
+            "path": "secret/data/apps/web",
+            "env": {"API_KEY": "stripe_key"},
+        }))
+        .unwrap();
+        assert_eq!(with_path.path.as_deref(), Some("secret/data/apps/web"));
+        let sent = serde_json::to_value(&with_path).unwrap();
+        assert_eq!(sent["path"], "secret/data/apps/web");
+        assert!(serde_json::to_value(&secrets.wraps[0])
+            .unwrap()
+            .get("path")
+            .is_none());
+
+        // A deploy without any is sent, and read, as before.
+        let plain: DeploySpec =
+            serde_json::from_value(serde_json::json!({"service": "web", "commit": "abc"})).unwrap();
+        assert!(plain.secrets.is_none());
+        assert!(serde_json::to_value(&plain)
+            .unwrap()
+            .get("secrets")
+            .is_none());
+    }
+
+    #[test]
+    fn a_hello_says_whether_wrap_paths_are_checked() {
+        let facts = serde_json::to_value(MachineFacts::default()).unwrap();
+        let older: Hello = serde_json::from_value(serde_json::json!({
+            "machine_id": "m", "daemon_version": "1.0.0", "daemon_commit": "abc",
+            "channel": "stable", "supported_majors": [1], "facts": facts,
+            "pinned_version": null, "deploy_secrets": true,
+        }))
+        .unwrap();
+        assert_eq!(older.deploy_secrets, Some(true));
+        assert_eq!(older.deploy_secrets_path, None);
+        assert!(serde_json::to_value(&older)
+            .unwrap()
+            .get("deploy_secrets_path")
+            .is_none());
+
+        let newer = Hello {
+            deploy_secrets_path: Some(true),
+            ..older
+        };
+        assert_eq!(
+            serde_json::to_value(&newer).unwrap()["deploy_secrets_path"],
+            true
+        );
     }
 
     #[test]
@@ -2041,6 +2739,15 @@ mod tests {
             }
         );
 
+        let raw = serde_json::json!({"type": "restart_stale", "units": ["nginx.service"]});
+        assert_eq!(
+            serde_json::from_value::<Job>(raw).unwrap(),
+            Job::RestartStale {
+                units: vec!["nginx.service".into()],
+                systemd: false,
+            }
+        );
+
         let raw = serde_json::json!({"type": "package_hold", "packages": ["nginx"], "hold": true});
         assert_eq!(
             serde_json::from_value::<Job>(raw).unwrap(),
@@ -2049,6 +2756,125 @@ mod tests {
                 hold: true,
             }
         );
+    }
+
+    #[test]
+    fn backup_jobs_keep_a_number_only_when_the_panel_sends_one() {
+        let destination = serde_json::json!({
+            "type": "sftp", "host": "backup.example", "user": "u", "private_key": "k", "host_key": null,
+        });
+        let raw = serde_json::json!({
+            "type": "backup_to", "service": "db", "reason": "scheduled", "prefix": "",
+            "destination": destination.clone(),
+        });
+        let Job::BackupTo { keep, .. } = serde_json::from_value::<Job>(raw).unwrap() else {
+            panic!("not a backup_to job");
+        };
+        assert_eq!(keep, None, "older panels send no keep");
+
+        let raw = serde_json::json!({
+            "type": "backup_to", "service": "db", "reason": "scheduled", "prefix": "",
+            "destination": destination, "keep": 3,
+        });
+        let Job::BackupTo { keep, .. } = serde_json::from_value::<Job>(raw).unwrap() else {
+            panic!("not a backup_to job");
+        };
+        assert_eq!(keep, Some(3));
+
+        let raw = serde_json::json!({"type": "restore", "service": "db", "snapshot": "1-manual"});
+        assert_eq!(
+            serde_json::from_value::<Job>(raw).unwrap(),
+            Job::Restore {
+                service: "db".into(),
+                snapshot: "1-manual".into(),
+                keep: None,
+                received: None,
+            }
+        );
+        let raw = serde_json::json!({"type": "restore", "service": "db", "snapshot": "1-manual", "keep": 14});
+        assert_eq!(
+            serde_json::from_value::<Job>(raw).unwrap(),
+            Job::Restore {
+                service: "db".into(),
+                snapshot: "1-manual".into(),
+                keep: Some(14),
+                received: None,
+            }
+        );
+
+        let restore = serde_json::json!([{"service": "x:db", "snapshot": "1-pre-deploy"}]);
+        let raw = serde_json::json!({"type": "rollback", "service": "web", "release": "r1", "restore": restore.clone()});
+        let Job::Rollback { keep, .. } = serde_json::from_value::<Job>(raw).unwrap() else {
+            panic!("not a rollback job");
+        };
+        assert_eq!(keep, None, "older panels send no keep on a rollback");
+        let raw = serde_json::json!({"type": "rollback", "service": "web", "release": "r1", "restore": restore, "keep": 30});
+        let Job::Rollback { keep, .. } = serde_json::from_value::<Job>(raw).unwrap() else {
+            panic!("not a rollback job");
+        };
+        assert_eq!(keep, Some(30));
+    }
+
+    #[test]
+    fn machine_clone_jobs_read_the_panel_s_json() {
+        let raw = serde_json::json!({"type": "clone_receiver", "public_key": "ssh-ed25519 AAAA"});
+        assert_eq!(
+            serde_json::from_value::<Job>(raw).unwrap(),
+            Job::CloneReceiver {
+                public_key: "ssh-ed25519 AAAA".into()
+            }
+        );
+        let raw = serde_json::json!({
+            "type": "clone_send", "host": "104.204.64.198", "port": 22,
+            "user": "serveros-backups", "private_key": "-----BEGIN OPENSSH PRIVATE KEY-----",
+            "host_key": "ssh-ed25519 AAAA", "final": true,
+        });
+        let job = serde_json::from_value::<Job>(raw).unwrap();
+        assert_eq!(
+            job,
+            Job::CloneSend {
+                host: "104.204.64.198".into(),
+                port: 22,
+                user: Some("serveros-backups".into()),
+                private_key: "-----BEGIN OPENSSH PRIVATE KEY-----".into(),
+                host_key: "ssh-ed25519 AAAA".into(),
+                final_round: true,
+            }
+        );
+        // Written back the way the panel writes it.
+        assert_eq!(serde_json::to_value(&job).unwrap()["final"], true);
+        let raw = serde_json::json!({"type": "clone_send", "host": "h", "private_key": "k", "host_key": "ssh-ed25519 AAAA"});
+        let Job::CloneSend {
+            port, final_round, ..
+        } = serde_json::from_value::<Job>(raw).unwrap()
+        else {
+            panic!("not a clone_send job");
+        };
+        assert_eq!((port, final_round), (22, false));
+        for (raw, job) in [
+            (
+                serde_json::json!({"type": "clone_apply", "reboot": true}),
+                Job::CloneApply { reboot: true },
+            ),
+            (
+                serde_json::json!({"type": "clone_stop", "disable": false}),
+                Job::CloneStop { disable: false },
+            ),
+            (
+                serde_json::json!({"type": "clone_start", "units": ["docker.service"]}),
+                Job::CloneStart {
+                    units: vec!["docker.service".into()],
+                },
+            ),
+            (
+                serde_json::json!({"type": "clone_cleanup", "public_key": "ssh-ed25519 AAAA"}),
+                Job::CloneCleanup {
+                    public_key: "ssh-ed25519 AAAA".into(),
+                },
+            ),
+        ] {
+            assert_eq!(serde_json::from_value::<Job>(raw).unwrap(), job);
+        }
     }
 
     #[test]
@@ -2221,6 +3047,122 @@ mod tests {
         // Left out when not set, so older daemons see nothing new.
         let quiet = serde_json::to_string(&MachineSettings::default()).unwrap();
         assert!(!quiet.contains("error_reports"), "{quiet}");
+    }
+
+    #[test]
+    fn agent_run_reads_as_the_panel_sends_it() {
+        let job: Job = serde_json::from_value(serde_json::json!({
+            "type": "agent_run",
+            "run": "wf-12",
+            "service": "docker:abc123",
+            "tools": ["/opt/agent"],
+            "command": "exec sh -c \"$SERVEROS_AGENT_SCRIPT\"",
+            "env": {"SERVEROS_AGENT_KIND": "claude"},
+            "service_env": ["PATH", "ANTHROPIC_API_KEY"],
+            "checkout": {"repo": "https://github.com/acme/shop.git", "branch": "main", "token": "ghs_x"},
+            "timeout_secs": 1200,
+            "cpus": 2,
+            "memory_mb": 4096,
+            "allow_hosts": ["api.anthropic.com", "*.npmjs.org"],
+        }))
+        .unwrap();
+        let Job::AgentRun {
+            run,
+            checkout: Some(checkout),
+            allow_hosts,
+            ..
+        } = &job
+        else {
+            panic!("{job:?}");
+        };
+        assert_eq!(run, "wf-12");
+        assert_eq!(checkout.token, Some(RepoToken("ghs_x".into())));
+        assert_eq!(allow_hosts.len(), 2);
+        assert!(!format!("{job:?}").contains("ghs_x"));
+        let back: Job = serde_json::from_value(serde_json::to_value(&job).unwrap()).unwrap();
+        assert_eq!(back, job);
+
+        // The least a panel can send.
+        let least: Job = serde_json::from_value(serde_json::json!({
+            "type": "agent_run", "run": "r", "service": "docker:a", "command": "true",
+        }))
+        .unwrap();
+        assert!(
+            matches!(least, Job::AgentRun { checkout: None, ref allow_hosts, .. } if allow_hosts.is_empty())
+        );
+    }
+
+    #[test]
+    fn serverless_build_reads_as_the_panel_sends_it() {
+        let job: Job = serde_json::from_value(serde_json::json!({
+            "type": "serverless_build",
+            "run": "app-12-build-7",
+            "image": "node:22-bookworm",
+            "command": "npm ci && npm run build",
+            "env": {"CLOUDFLARE_API_TOKEN": "cf-secret-token", "NODE_ENV": "production"},
+            "checkout": {"repo": "https://github.com/acme/shop.git", "branch": "main", "token": "ghs_x"},
+            "commit": "0123456789abcdef0123456789abcdef01234567",
+            "base_dir": "apps/web",
+            "timeout_secs": 1800,
+            "cpus": 4,
+            "memory_mb": 8192,
+            "cache": "app-12",
+        }))
+        .unwrap();
+        let Job::ServerlessBuild(spec) = &job else {
+            panic!("{job:?}");
+        };
+        assert_eq!(spec.run, "app-12-build-7");
+        assert_eq!(spec.image, "node:22-bookworm");
+        assert_eq!(spec.checkout.token, Some(RepoToken("ghs_x".into())));
+        assert_eq!(spec.base_dir.as_deref(), Some("apps/web"));
+        assert_eq!(spec.cache.as_deref(), Some("app-12"));
+        assert_eq!(spec.memory_mb, Some(8192));
+        // Neither the token nor a setting's value is in its Debug.
+        let debug = format!("{job:?}");
+        assert!(!debug.contains("ghs_x"), "{debug}");
+        assert!(!debug.contains("cf-secret-token"), "{debug}");
+        assert!(debug.contains("CLOUDFLARE_API_TOKEN"), "{debug}");
+        let json = serde_json::to_value(&job).unwrap();
+        assert_eq!(json["type"], "serverless_build");
+        assert_eq!(serde_json::from_value::<Job>(json).unwrap(), job);
+
+        // The least a panel can send, and nothing it didn't is sent back.
+        let least: Job = serde_json::from_value(serde_json::json!({
+            "type": "serverless_build",
+            "run": "r",
+            "image": "node:22",
+            "command": "true",
+            "checkout": {"repo": "https://github.com/acme/site.git", "branch": "main"},
+        }))
+        .unwrap();
+        let Job::ServerlessBuild(spec) = &least else {
+            panic!("{least:?}");
+        };
+        assert!(spec.env.is_empty() && spec.checkout.token.is_none());
+        assert!(spec.commit.is_none() && spec.base_dir.is_none() && spec.cache.is_none());
+        assert!(spec.timeout_secs.is_none() && spec.cpus.is_none() && spec.memory_mb.is_none());
+        let json = serde_json::to_value(&least).unwrap();
+        assert_eq!(json.as_object().unwrap().len(), 5, "{json}");
+
+        // Fields a newer panel adds are left alone, as for every job.
+        let newer: Job = serde_json::from_value(serde_json::json!({
+            "type": "serverless_build", "run": "r", "image": "node:22", "command": "true",
+            "checkout": {"repo": "https://github.com/acme/site.git", "branch": "main"},
+            "something_new": true,
+        }))
+        .unwrap();
+        assert_eq!(newer, least);
+
+        // There's nothing to build without a repository, an image or a script.
+        for missing in ["checkout", "image", "command", "run"] {
+            let mut json = serde_json::json!({
+                "type": "serverless_build", "run": "r", "image": "node:22", "command": "true",
+                "checkout": {"repo": "https://github.com/acme/site.git", "branch": "main"},
+            });
+            json.as_object_mut().unwrap().remove(missing);
+            assert!(serde_json::from_value::<Job>(json).is_err(), "{missing}");
+        }
     }
 
     #[test]

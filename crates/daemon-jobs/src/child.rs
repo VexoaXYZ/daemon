@@ -2,7 +2,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::watch;
 
@@ -33,6 +33,106 @@ impl ChildOutcome {
 
 const TAIL_LINES: usize = 40;
 
+/// Names the dynamic loader, libc and shells read from a process's own
+/// environment: a value under one of these changes what code the process
+/// loads or which files it reads. No child the daemon starts as root is
+/// ever given one, whoever asked.
+pub fn loader_reads(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    ["LD_", "GLIBC_", "MALLOC_", "MUSL_"]
+        .iter()
+        .any(|p| upper.starts_with(p))
+        || matches!(
+            upper.as_str(),
+            "GCONV_PATH"
+                | "GETCONF_DIR"
+                | "HOSTALIASES"
+                | "LOCALDOMAIN"
+                | "LOCPATH"
+                | "NLSPATH"
+                | "NIS_PATH"
+                | "RES_OPTIONS"
+                | "RESOLV_HOST_CONF"
+                | "TZDIR"
+                | "BASH_ENV"
+                | "ENV"
+                | "IFS"
+                | "CDPATH"
+                | "POSIXLY_CORRECT"
+        )
+}
+
+/// Names the programs the daemon runs as root (systemd-run, the docker
+/// client and its plugins, git, the Go runtime) read from their own
+/// environment, on top of [`loader_reads`]. A setting somebody else named
+/// is never handed to one of them under such a name.
+pub fn root_reads(name: &str) -> bool {
+    if loader_reads(name) {
+        return true;
+    }
+    let upper = name.to_ascii_uppercase();
+    [
+        "DOCKER_",
+        "BUILDKIT_",
+        "BUILDX_",
+        "COMPOSE_",
+        "SERVEROS_",
+        "SYSTEMD_",
+        "DBUS_",
+        "LISTEN_",
+        "XDG_",
+        "LC_",
+        "GIT_",
+        "GRPC_",
+        "OTEL_",
+        "SSL_CERT_",
+        "SSH_",
+    ]
+    .iter()
+    .any(|p| upper.starts_with(p))
+        || matches!(
+            upper.as_str(),
+            "PATH"
+                | "HOME"
+                | "USER"
+                | "LOGNAME"
+                | "SHELL"
+                | "TMPDIR"
+                | "TMP"
+                | "TEMP"
+                | "TERM"
+                | "LANG"
+                | "LANGUAGE"
+                | "NOTIFY_SOCKET"
+                | "KUBECONFIG"
+                | "REGISTRY_AUTH_FILE"
+                | "PAGER"
+                | "EDITOR"
+                | "GODEBUG"
+                | "GOTRACEBACK"
+                | "GOGC"
+                | "GOMAXPROCS"
+                | "GOMEMLIMIT"
+                | "GOCOVERDIR"
+                | "GORACE"
+                | "GOROOT"
+                | "GOPATH"
+                | "GOFLAGS"
+        )
+}
+
+/// What a child is given on top of the daemon's own three: the caller's
+/// pairs, without the loader's names when the child runs as root.
+fn child_env<'a>(
+    env: &'a [(&'a str, &'a str)],
+    run_as: Option<(u32, u32)>,
+) -> impl Iterator<Item = (&'a str, &'a str)> {
+    let root = run_as.is_none_or(|(uid, _)| uid == 0);
+    env.iter()
+        .copied()
+        .filter(move |(name, _)| !(root && loader_reads(name)))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_child(
     program: &str,
@@ -44,6 +144,56 @@ pub async fn run_child(
     progress: &Progress,
     run_as: Option<(u32, u32)>,
 ) -> ChildOutcome {
+    run_child_with(
+        program, args, cwd, env, timeout, cancel, progress, run_as, None,
+    )
+    .await
+}
+
+/// What a child reads on its standard input.
+pub type ChildInput = Box<dyn AsyncRead + Send + Unpin>;
+
+/// [`run_child`], with `input` copied to the child's standard input, which
+/// is closed once it ends. A child that exits before reading all of it
+/// just stops the copy: its exit code says what happened.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_child_fed(
+    program: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+    env: &[(&str, &str)],
+    timeout: Duration,
+    cancel: &mut watch::Receiver<bool>,
+    progress: &Progress,
+    run_as: Option<(u32, u32)>,
+    input: ChildInput,
+) -> ChildOutcome {
+    run_child_with(
+        program,
+        args,
+        cwd,
+        env,
+        timeout,
+        cancel,
+        progress,
+        run_as,
+        Some(input),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_child_with(
+    program: &str,
+    args: &[&str],
+    cwd: Option<&Path>,
+    env: &[(&str, &str)],
+    timeout: Duration,
+    cancel: &mut watch::Receiver<bool>,
+    progress: &Progress,
+    run_as: Option<(u32, u32)>,
+    input: Option<ChildInput>,
+) -> ChildOutcome {
     let mut command = Command::new(program);
     command
         .args(args)
@@ -54,8 +204,12 @@ pub async fn run_child(
         )
         .env("LC_ALL", "C.UTF-8")
         .env("HOME", "/var/lib/serveros")
-        .envs(env.iter().copied())
-        .stdin(Stdio::null())
+        .envs(child_env(env, run_as))
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -86,6 +240,13 @@ pub async fn run_child(
         Ok(child) => child,
         Err(e) => return ChildOutcome::Unstartable(format!("could not start {program}: {e}")),
     };
+
+    if let (Some(mut input), Some(mut stdin)) = (input, child.stdin.take()) {
+        tokio::spawn(async move {
+            let _ = tokio::io::copy(&mut input, &mut stdin).await;
+            let _ = stdin.shutdown().await;
+        });
+    }
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -247,6 +408,20 @@ pub async fn capture_child(
     cancel: &mut watch::Receiver<bool>,
     max_lines: usize,
 ) -> Captured {
+    capture_child_as(program, args, env, timeout, cancel, max_lines, None).await
+}
+
+/// [`capture_child`] as another user (`uid`, `gid`), like `run_child`'s
+/// `run_as`: a database's own account, say.
+pub async fn capture_child_as(
+    program: &str,
+    args: &[&str],
+    env: &[(&str, &str)],
+    timeout: Duration,
+    cancel: &mut watch::Receiver<bool>,
+    max_lines: usize,
+    run_as: Option<(u32, u32)>,
+) -> Captured {
     let mut command = Command::new(program);
     command
         .args(args)
@@ -257,14 +432,21 @@ pub async fn capture_child(
         )
         .env("LC_ALL", "C.UTF-8")
         .env("HOME", "/var/lib/serveros")
-        .envs(env.iter().copied())
+        .envs(child_env(env, run_as))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
     #[cfg(unix)]
-    command.process_group(0);
+    {
+        command.process_group(0);
+        if let Some((uid, gid)) = run_as {
+            command.uid(uid).gid(gid);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = run_as;
 
     let mut child = match command.spawn() {
         Ok(child) => child,
@@ -402,6 +584,75 @@ mod tests {
         let (tx, rx) = tokio::sync::mpsc::channel(64);
 
         (Progress::new(id, state, tx, vec!["hunter2".into()]), rx)
+    }
+
+    #[tokio::test]
+    async fn a_root_child_is_never_given_a_name_the_loader_reads() {
+        let (progress, _rx) = progress();
+        let (_cancel_tx, mut cancel) = watch::channel(false);
+        let env = [
+            ("LD_PRELOAD", "/nonexistent/x.so"),
+            ("ld_library_path", "/tmp"),
+            ("GLIBC_TUNABLES", "glibc.malloc.check=3"),
+            ("APP_KEY", "kept"),
+        ];
+        let outcome = run_child(
+            "env",
+            &[],
+            None,
+            &env,
+            Duration::from_secs(5),
+            &mut cancel,
+            &progress,
+            None,
+        )
+        .await;
+        let out = outcome.tail().join("\n");
+        assert!(out.contains("APP_KEY=kept"), "{out}");
+        assert!(!out.to_ascii_uppercase().contains("LD_"), "{out}");
+        assert!(!out.contains("GLIBC_TUNABLES"), "{out}");
+
+        let captured =
+            capture_child("env", &[], &env, Duration::from_secs(5), &mut cancel, 100).await;
+        let Captured::Exited { stdout, .. } = captured else {
+            panic!("env did not run");
+        };
+        let out = stdout.join("\n");
+        assert!(out.contains("APP_KEY=kept"), "{out}");
+        assert!(!out.contains("LD_PRELOAD"), "{out}");
+    }
+
+    #[test]
+    fn names_root_side_programs_read_are_known() {
+        for name in [
+            "LD_PRELOAD",
+            "ld_audit",
+            "GLIBC_TUNABLES",
+            "MALLOC_CHECK_",
+            "GCONV_PATH",
+            "BASH_ENV",
+        ] {
+            assert!(loader_reads(name) && root_reads(name), "{name}");
+        }
+        for name in [
+            "DOCKER_HOST",
+            "DBUS_SYSTEM_BUS_ADDRESS",
+            "SYSTEMD_LOG_LEVEL",
+            "GIT_CONFIG_COUNT",
+            "GODEBUG",
+            "TMPDIR",
+        ] {
+            assert!(root_reads(name) && !loader_reads(name), "{name}");
+        }
+        for name in [
+            "APP_KEY",
+            "NODE_ENV",
+            "TZ",
+            "DATABASE_URL",
+            "GOOGLE_API_KEY",
+        ] {
+            assert!(!root_reads(name), "{name}");
+        }
     }
 
     #[tokio::test]

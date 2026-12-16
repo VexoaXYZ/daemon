@@ -45,10 +45,13 @@ def worker(keep_alive):
     conn = None
     while not os.path.exists(stop):
         reused = conn is not None
+        sent = time.time()
+        stage = "connect"
         try:
             if conn is None:
                 conn = http.client.HTTPConnection("127.0.0.1", 80, timeout=15)
             try:
+                stage = "send"
                 res = send(conn)
             except (http.client.RemoteDisconnected, ConnectionResetError, BrokenPipeError):
                 if not reused:
@@ -58,16 +61,18 @@ def worker(keep_alive):
                 with lock:
                     retried += 1
                 conn = http.client.HTTPConnection("127.0.0.1", 80, timeout=15)
+                reused = False
                 res = send(conn)
             # Once an answer has started, losing the rest of it is a failure,
             # never retried.
+            stage = "body"
             body = res.read().decode(errors="replace").strip()
             status = res.status
             if not keep_alive or res.getheader("Connection", "").lower() == "close":
                 conn.close()
                 conn = None
         except Exception as e:  # no answer at all
-            status, body = 0, repr(e)
+            status, body = 0, f"{stage}{' on a kept-open connection' if reused else ''}: {e!r}"
             if conn is not None:
                 conn.close()
             conn = None
@@ -77,8 +82,8 @@ def worker(keep_alive):
                 version, copy = body.split(" ", 1)
                 versions[version] += 1
                 copies[copy] += 1
-            elif len(failures) < 50:
-                failures.append({"at": round(time.time() - started, 2), "status": status, "body": body[:200]})
+            elif len(failures) < 200:
+                failures.append({"at": round(time.time() - started, 2), "sent": round(sent - started, 2), "status": status, "body": body[:200]})
 
 
 threads = [threading.Thread(target=worker, args=(n % 2 == 0,), daemon=True) for n in range(workers)]
@@ -98,6 +103,7 @@ summary = {
     "versions": dict(versions),
     "failures": failures,
     "seconds": round(time.time() - started, 1),
+    "started": started,
 }
 with open(out, "w") as f:
     json.dump(summary, f, indent=1)

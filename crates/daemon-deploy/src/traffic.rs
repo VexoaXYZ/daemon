@@ -615,15 +615,48 @@ impl Rollups {
     }
 }
 
+/// Opens a log file in a folder the web server's own user can write to
+/// (Caddy and Traefik own theirs). The daemon is root there, so the file is
+/// never a link the server's user left in its place, nor a second name for
+/// a file elsewhere: either would have root read, empty or hand over a
+/// file of the machine's.
+pub(crate) fn open_own(path: &Path, create: bool) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .append(create)
+        .write(!create)
+        .create(create)
+        .mode(0o640)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a plain file of its own",
+        ));
+    }
+    Ok(file)
+}
+
+/// Makes a log file the web server writes to, readable by `owner` (its
+/// user) and nobody else. See [`open_own`].
+pub(crate) fn make_own(path: &Path, owner: Option<(u32, u32)>) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let file = open_own(path, true)?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o640))?;
+    if let Some((uid, gid)) = owner {
+        std::os::unix::fs::fchown(&file, Some(uid), Some(gid))?;
+    }
+    Ok(())
+}
+
 /// What's in a log file, after which it's empty. The proxy appends (every
 /// one of them opens its log with O_APPEND), so its next line lands at the
 /// start again. Unreadable or missing files read as nothing.
 pub fn drain(path: &Path) -> Vec<String> {
-    let Ok(mut file) = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-    else {
+    let Ok(mut file) = open_own(path, false) else {
         return Vec::new();
     };
     let len = file.metadata().map(|m| m.len()).unwrap_or(0);
@@ -662,7 +695,7 @@ pub fn log_files(dir: &Path) -> Vec<(PathBuf, Option<String>, bool)> {
                 return Some((path, Some(stem.to_string()), false));
             }
             // Caddy's backups: <site>-2006-01-02T15-04-05.000.log
-            let (site, when) = stem.split_at(stem.len().checked_sub(24)?);
+            let (site, when) = stem.split_at_checked(stem.len().checked_sub(24)?)?;
             let when = when.strip_prefix('-')?;
             let rolled = when.len() == 23
                 && when.as_bytes()[10] == b'T'
@@ -735,6 +768,59 @@ mod tests {
             referrer: None,
             router: None,
         }
+    }
+
+    #[test]
+    fn a_link_left_where_a_log_goes_is_never_read_emptied_or_handed_over() {
+        use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
+        let tmp = tempfile::tempdir().unwrap();
+        let elsewhere = tmp.path().join("shadow");
+        std::fs::write(&elsewhere, "root:hash\n").unwrap();
+        std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let logs = tmp.path().join("logs");
+        std::fs::create_dir(&logs).unwrap();
+
+        // A link, and a second name for the same file.
+        symlink(&elsewhere, logs.join("link.log")).unwrap();
+        std::fs::hard_link(&elsewhere, logs.join("name.log")).unwrap();
+        for name in ["link.log", "name.log"] {
+            assert!(make_own(&logs.join(name), Some((12345, 12345))).is_err());
+            assert!(drain(&logs.join(name)).is_empty());
+        }
+        let meta = std::fs::metadata(&elsewhere).unwrap();
+        assert_eq!(meta.mode() & 0o777, 0o600);
+        assert_ne!(meta.uid(), 12345);
+        assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "root:hash\n");
+
+        // A plain file is made, read and emptied as before.
+        let log = logs.join("site.log");
+        make_own(&log, None).unwrap();
+        assert_eq!(std::fs::metadata(&log).unwrap().mode() & 0o777, 0o640);
+        std::fs::write(&log, "one\ntwo\n").unwrap();
+        make_own(&log, None).unwrap();
+        assert_eq!(drain(&log), ["one", "two"]);
+        assert_eq!(std::fs::metadata(&log).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn a_log_folder_with_any_file_name_in_it_is_listed_without_a_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in [
+            "shop.log",
+            "shop-2026-12-06T10-00-00.000.log",
+            // 24 bytes from the end falls inside a character.
+            "é-2026-12-06T10-00-00.00é.log",
+            "ééééééééééééé.log",
+            "😀😀😀😀😀😀😀.log",
+        ] {
+            std::fs::write(dir.path().join(name), "").unwrap();
+        }
+        let mut sites: Vec<String> = log_files(dir.path())
+            .into_iter()
+            .filter_map(|(_, site, _)| site)
+            .collect();
+        sites.sort();
+        assert_eq!(sites, ["shop", "shop"]);
     }
 
     #[test]

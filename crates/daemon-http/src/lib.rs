@@ -46,6 +46,9 @@ pub struct Response {
     pub status: u16,
     pub body: Vec<u8>,
     pub content_type: Option<String>,
+    /// The `Date` header as the server sent it: the server's clock when it
+    /// answered.
+    pub date: Option<String>,
 }
 
 impl Response {
@@ -220,6 +223,7 @@ impl Client {
             .ok_or_else(|| HttpError::Url(url.into()))?
             .to_string();
         let port = parsed.port().unwrap_or(443);
+        let host_header = host_header(url).ok_or_else(|| HttpError::Url(url.into()))?;
         let path = match parsed.query() {
             Some(q) => format!("{}?{}", parsed.path(), q),
             None => parsed.path().to_string(),
@@ -252,7 +256,7 @@ impl Client {
                 })?;
 
             let mut request = format!(
-                "{method} {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: {}\r\nAccept: application/json, */*\r\nConnection: close\r\n",
+                "{method} {path} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: {}\r\nAccept: application/json, */*\r\nConnection: close\r\n",
                 self.user_agent
             );
 
@@ -307,6 +311,8 @@ impl Client {
 
                 raw.extend_from_slice(&chunk[..n]);
 
+                // Headers and chunk framing get room on the wire; the body
+                // itself is held to `max_body` once that is taken off.
                 if raw.len() > self.max_body + 64 * 1024 {
                     return Err(HttpError::TooLarge {
                         host: host.clone(),
@@ -315,7 +321,14 @@ impl Client {
                 }
             }
 
-            parse_response(&raw, &host)
+            let response = parse_response(&raw, &host)?;
+            if response.body.len() > self.max_body {
+                return Err(HttpError::TooLarge {
+                    host: host.clone(),
+                    limit: self.max_body,
+                });
+            }
+            Ok(response)
         };
 
         tokio::time::timeout(self.timeout, work)
@@ -395,6 +408,20 @@ fn interleave(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
     out
 }
 
+/// The `Host` header [`Client`] sends for `url`: the port is named unless
+/// it's the scheme's default (RFC 9110, section 7.2), and an IPv6 address
+/// keeps its brackets. A request signature that covers `host` has to be
+/// made over exactly this.
+pub fn host_header(url: &str) -> Option<String> {
+    let parsed = Url::parse(url).ok()?;
+    let host = parsed.host_str()?;
+
+    Some(match parsed.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    })
+}
+
 fn host_of(url: &str) -> String {
     Url::parse(url)
         .ok()
@@ -440,6 +467,7 @@ fn parse_response(raw: &[u8], host: &str) -> Result<Response, HttpError> {
     let status = parsed.code.ok_or_else(malformed)?;
     let mut chunked = false;
     let mut content_type = None;
+    let mut date = None;
 
     for header in parsed.headers.iter() {
         let name = header.name.to_ascii_lowercase();
@@ -448,6 +476,7 @@ fn parse_response(raw: &[u8], host: &str) -> Result<Response, HttpError> {
         match name.as_str() {
             "transfer-encoding" if value.to_ascii_lowercase().contains("chunked") => chunked = true,
             "content-type" => content_type = Some(value),
+            "date" => date = Some(value),
             _ => {}
         }
     }
@@ -463,6 +492,7 @@ fn parse_response(raw: &[u8], host: &str) -> Result<Response, HttpError> {
         status,
         body,
         content_type,
+        date,
     })
 }
 
@@ -551,6 +581,18 @@ mod tests {
         assert_eq!(response.status, 200);
         assert_eq!(response.body, b"{}");
         assert_eq!(response.content_type.as_deref(), Some("application/json"));
+        assert_eq!(response.date, None);
+    }
+
+    #[test]
+    fn keeps_the_date_the_server_sent() {
+        let raw = b"HTTP/1.1 400 Bad Request\r\ndate:  Tue, 08 Dec 2026 10:00:00 GMT \r\nContent-Length: 2\r\n\r\n{}";
+        let response = parse_response(raw, "example").unwrap();
+
+        assert_eq!(
+            response.date.as_deref(),
+            Some("Tue, 08 Dec 2026 10:00:00 GMT")
+        );
     }
 
     #[test]
@@ -627,9 +669,28 @@ mod tests {
         let (head, got) = received.await.unwrap();
         assert_eq!(response.status, 200);
         assert!(head.starts_with("PUT /bucket/key HTTP/1.1\r\n"));
+        assert!(head.contains(&format!("\r\nHost: localhost:{port}\r\n")));
         assert!(head.contains("x-amz-content-sha256: abc\r\n"));
         assert_eq!(got.len(), body.len());
         assert!(got == body, "the file arrived changed");
+    }
+
+    #[test]
+    fn the_host_header_names_the_port_only_when_it_is_not_the_default() {
+        for (url, host) in [
+            ("https://s3.example.test/b/k", "s3.example.test"),
+            ("https://s3.example.test:443/b/k", "s3.example.test"),
+            ("https://s3.example.test:9000/b/k", "s3.example.test:9000"),
+            ("https://s3.example.test:80/", "s3.example.test:80"),
+            ("http://s3.example.test:80/", "s3.example.test"),
+            ("http://s3.example.test:443/", "s3.example.test:443"),
+            ("https://192.0.2.1:9000/", "192.0.2.1:9000"),
+            ("https://[2001:db8::1]/", "[2001:db8::1]"),
+            ("https://[2001:db8::1]:443/", "[2001:db8::1]"),
+            ("https://[2001:db8::1]:9000/", "[2001:db8::1]:9000"),
+        ] {
+            assert_eq!(host_header(url).as_deref(), Some(host), "{url}");
+        }
     }
 
     #[test]

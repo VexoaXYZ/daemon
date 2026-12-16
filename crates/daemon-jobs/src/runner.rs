@@ -182,6 +182,7 @@ impl Runner {
             };
 
             held.flush().await;
+            let error = error.map(|failure| scrubbed(failure, &held));
             finish(&state, &updates, id, status, result, error).await;
         });
     }
@@ -293,6 +294,22 @@ impl Runner {
     }
 }
 
+/// A failure as state.db keeps it and the panel gets it: every field
+/// scrubbed as the job's log is, whoever wrote it, so a message or an
+/// output tail built from a command's output keeps no value either.
+fn scrubbed(failure: Failure, progress: &Progress) -> Failure {
+    Failure {
+        phase: failure.phase,
+        message: progress.scrub(&failure.message),
+        output_tail: failure
+            .output_tail
+            .iter()
+            .map(|line| progress.scrub(line))
+            .collect(),
+        next_step: failure.next_step.map(|step| progress.scrub(&step)),
+    }
+}
+
 /// The job as state.db keeps it: a setting, token or password the handler
 /// knows of is replaced wherever it is a whole value, and scrubbed from
 /// longer text as the log is, so it never rests on disk.
@@ -387,6 +404,8 @@ pub fn job_kind(job: &Job) -> &'static str {
         Job::Release(_) => "release",
         Job::Rollback { .. } => "rollback",
         Job::Scale { .. } => "scale",
+        Job::Upstreams { .. } => "upstreams",
+        Job::Retire { .. } => "retire",
         Job::Backup { .. } => "backup",
         Job::BackupTo { .. } => "backup_to",
         Job::BackupReceiver { .. } => "backup_receiver",
@@ -396,12 +415,15 @@ pub fn job_kind(job: &Job) -> &'static str {
         Job::PackageInstallVersions { .. } => "package_install_versions",
         Job::PackageAdd { .. } => "package_add",
         Job::PackageHold { .. } => "package_hold",
+        Job::RestartStale { .. } => "restart_stale",
         Job::Reboot => "reboot",
         Job::FirewallRule { .. } => "firewall_rule",
         Job::SshKey { .. } => "ssh_key",
         Job::Adopt { .. } => "adopt",
         Job::Unadopt { .. } => "unadopt",
         Job::ServiceExec { .. } => "service_exec",
+        Job::AgentRun { .. } => "agent_run",
+        Job::ServerlessBuild(_) => "serverless_build",
         Job::DatabaseQuery { .. } => "database_query",
         Job::ServiceRemove { .. } => "service_remove",
         Job::ServiceRepair { .. } => "service_repair",
@@ -425,6 +447,12 @@ pub fn job_kind(job: &Job) -> &'static str {
         Job::DockerPrune { .. } => "docker_prune",
         Job::ImageUpdate { .. } => "image_update",
         Job::ImagePackages { .. } => "image_packages",
+        Job::CloneReceiver { .. } => "clone_receiver",
+        Job::CloneSend { .. } => "clone_send",
+        Job::CloneApply { .. } => "clone_apply",
+        Job::CloneStop { .. } => "clone_stop",
+        Job::CloneStart { .. } => "clone_start",
+        Job::CloneCleanup { .. } => "clone_cleanup",
     }
 }
 
@@ -469,6 +497,21 @@ mod tests {
                     Job::Facts => {
                         Err(Failure::new("facts", "procfs missing")
                             .with_output(vec!["boom".into()]))
+                    }
+                    Job::DockerInstall => {
+                        // As a deploy takes in values fetched from OpenBao.
+                        ctx.progress
+                            .add_secrets(["example pass phrase".into(), "zq7".into()]);
+                        ctx.progress
+                            .line("password: example pass phrase rejected for zq7")
+                            .await;
+                        Err(
+                            Failure::new("login", "login as zq7 failed: example pass phrase")
+                                .with_output(vec![
+                                    "Step 1/2 : RUN login".into(),
+                                    "password: example pass phrase rejected".into(),
+                                ]),
+                        )
                     }
                     Job::Reboot => {
                         tokio::time::sleep(Duration::from_secs(30)).await;
@@ -559,6 +602,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failures_keep_no_known_values_in_the_update_or_state_db() {
+        let state = Arc::new(State::in_memory().unwrap());
+        let (tx, mut rx) = mpsc::channel(64);
+        let runner = Runner::new(
+            Arc::clone(&state),
+            Arc::new(EchoHandler),
+            tx,
+            Duration::from_secs(5),
+        );
+        let id = Uuid::new_v4();
+
+        runner.submit(id, command(Job::DockerInstall)).await;
+        let updates = collect_until_terminal(&mut rx).await;
+        let error = updates.last().unwrap().error.clone().unwrap();
+        let logged: Vec<String> = updates.iter().flat_map(|u| u.log.clone()).collect();
+
+        assert_eq!(logged, ["password: [redacted] rejected for [redacted]"]);
+        assert_eq!(error.message, "login as [redacted] failed: [redacted]");
+        assert_eq!(
+            error.output_tail,
+            ["Step 1/2 : RUN login", "password: [redacted] rejected"]
+        );
+        let record = state.job(id).unwrap().unwrap();
+        for stored in [record.log, record.error.unwrap()] {
+            assert!(!stored.contains("pass phrase"), "{stored}");
+            assert!(!stored.contains("zq7"), "{stored}");
+        }
+    }
+
+    #[tokio::test]
     async fn slow_jobs_time_out_and_read_only_refuses_mutations() {
         let state = Arc::new(State::in_memory().unwrap());
         let (tx, mut rx) = mpsc::channel(64);
@@ -589,6 +662,35 @@ mod tests {
             collect_until_terminal(&mut rx).await.last().unwrap().state,
             JobState::Refused
         );
+
+        // Every step of copying a machine changes one.
+        for job in [
+            Job::CloneReceiver {
+                public_key: "ssh-ed25519 AAAA".into(),
+            },
+            Job::CloneSend {
+                host: "203.0.113.9".into(),
+                port: 22,
+                user: None,
+                private_key: "k".into(),
+                host_key: "ssh-ed25519 AAAA".into(),
+                final_round: false,
+            },
+            Job::CloneApply { reboot: false },
+            Job::CloneStop { disable: false },
+            Job::CloneStart { units: vec![] },
+            Job::CloneCleanup {
+                public_key: "ssh-ed25519 AAAA".into(),
+            },
+        ] {
+            assert!(mutates(&job), "{}", job_kind(&job));
+            assert!(job_kind(&job).starts_with("clone_"));
+            runner.submit(Uuid::new_v4(), command(job)).await;
+            assert_eq!(
+                collect_until_terminal(&mut rx).await.last().unwrap().state,
+                JobState::Refused
+            );
+        }
 
         let tunnel = Job::Tunnel {
             action: daemon_protocol::TunnelAction::Down,
@@ -666,6 +768,32 @@ mod tests {
         assert_eq!(
             collect_until_terminal(&mut rx).await.last().unwrap().state,
             JobState::Succeeded
+        );
+
+        // A serverless build is refused like a deploy.
+        let build = Job::ServerlessBuild(daemon_protocol::ServerlessBuildSpec {
+            run: "app-1".into(),
+            image: "node:22".into(),
+            command: "npm run build".into(),
+            env: Default::default(),
+            checkout: daemon_protocol::AgentCheckout {
+                repo: "https://github.com/acme/web.git".into(),
+                branch: "main".into(),
+                token: None,
+            },
+            commit: None,
+            base_dir: None,
+            timeout_secs: None,
+            cpus: None,
+            memory_mb: None,
+            cache: None,
+        });
+        assert_eq!(job_kind(&build), "serverless_build");
+        assert!(mutates(&build));
+        runner.submit(Uuid::new_v4(), command(build)).await;
+        assert_eq!(
+            collect_until_terminal(&mut rx).await.last().unwrap().state,
+            JobState::Refused
         );
 
         runner.submit(Uuid::new_v4(), command(Job::Discover)).await;

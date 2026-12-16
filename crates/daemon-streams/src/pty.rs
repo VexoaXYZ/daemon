@@ -149,7 +149,9 @@ impl Pty {
         unsafe {
             libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
         }
-        tokio::io::unix::AsyncFd::new(fd)
+        // SAFETY: the AsyncFd owns `fd`, so it stays open and is the same
+        // descriptor until the AsyncFd is dropped.
+        Ok(unsafe { tokio::io::unix::AsyncFd::register(fd) }?)
     }
 }
 

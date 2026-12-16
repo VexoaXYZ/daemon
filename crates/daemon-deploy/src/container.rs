@@ -290,6 +290,7 @@ pub fn check_volumes(volumes: &[daemon_protocol::VolumeMount]) -> Result<(), Fai
 
 /// Every volume a release mounts, as (volume, folder): the folders the
 /// image declares, then the app's own, which win where both name a folder.
+/// A read-only one's folder ends in `:ro`, as `docker run -v` takes it.
 pub fn with_app_volumes(
     service: &str,
     declared: Vec<(String, String)>,
@@ -298,9 +299,14 @@ pub fn with_app_volumes(
     let own: Vec<(String, String)> = own
         .iter()
         .map(|v| {
+            let path = v.path.trim_end_matches('/');
             (
                 app_volume_name(service, &v.name),
-                v.path.trim_end_matches('/').to_string(),
+                if v.read_only {
+                    format!("{path}{READ_ONLY}")
+                } else {
+                    path.to_string()
+                },
             )
         })
         .collect();
@@ -308,11 +314,24 @@ pub fn with_app_volumes(
         .into_iter()
         .filter(|(_, path)| {
             let path = path.trim_end_matches('/');
-            !own.iter().any(|(_, p)| p == path)
+            !own.iter().any(|(_, p)| folder(p) == path)
         })
         .collect();
     all.extend(own);
     all
+}
+
+/// What a mount's folder ends in when it's read-only.
+pub const READ_ONLY: &str = ":ro";
+
+/// Whether a (volume, folder) mount is read-only.
+pub fn read_only(folder: &str) -> bool {
+    folder.ends_with(READ_ONLY)
+}
+
+/// A mount's folder without `:ro`.
+pub fn folder(path: &str) -> &str {
+    path.strip_suffix(READ_ONLY).unwrap_or(path)
 }
 
 const BUILD_NEXT_STEP: &str = "Fix the build locally, push, and redeploy.";
@@ -357,10 +376,19 @@ pub struct DockerfileOptions<'a> {
     pub settings: Option<&'a BuildSettings>,
 }
 
-/// Names the docker client and the daemon's children run by themselves, so
-/// a build setting can't take their place in the client's environment.
-const RESERVED_NAMES: &[&str] = &["PATH", "HOME", "LC_ALL", "TMPDIR", "USER", "SHELL"];
-const RESERVED_PREFIXES: &[&str] = &["DOCKER_", "BUILDKIT_", "BUILDX_", "SERVEROS_"];
+/// Whether a build setting's name is one the build tools read themselves:
+/// docker, its plugins and systemd-run are started as root with the
+/// settings in their own environment, so a setting can't be called
+/// anything they, the loader or libc would act on. The proxy names stay:
+/// they are build arguments Docker defines.
+fn build_tools_read(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    daemon_jobs::root_reads(name)
+        && !matches!(
+            upper.as_str(),
+            "HTTP_PROXY" | "HTTPS_PROXY" | "NO_PROXY" | "ALL_PROXY" | "FTP_PROXY"
+        )
+}
 
 /// A build's settings (`BuildSpec::args`), ready to hand to docker or
 /// Railpack by name, with their values in the child's environment only.
@@ -400,10 +428,7 @@ impl BuildSettings {
                     "Use letters, digits and underscores, starting with a letter, like NODE_ENV.",
                 ));
             }
-            let upper = name.to_ascii_uppercase();
-            if RESERVED_NAMES.contains(&upper.as_str())
-                || RESERVED_PREFIXES.iter().any(|p| upper.starts_with(p))
-            {
+            if build_tools_read(name) {
                 settings.skipped.push(name.clone());
                 continue;
             }
@@ -658,24 +683,21 @@ pub fn limit_args(limits: &ResourceLimits) -> Result<Vec<String>, Failure> {
     Ok(args)
 }
 
-/// Settings the docker client reads from its own environment, or that the
-/// daemon sets for it. An app's setting with one of these names can't be
-/// handed over by name, so it goes in a root-only env file instead.
+/// Settings the docker client, the loader or anything else the daemon
+/// starts as root reads from its own environment. An app's setting with
+/// one of these names is never handed over by name.
 pub fn is_client_env(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
-    matches!(
-        upper.as_str(),
-        "PATH"
-            | "HOME"
-            | "LC_ALL"
-            | "TMPDIR"
-            | "HTTP_PROXY"
-            | "HTTPS_PROXY"
-            | "NO_PROXY"
-            | "ALL_PROXY"
-    ) || upper.starts_with("DOCKER_")
-        || upper.starts_with("BUILDKIT_")
+    daemon_jobs::root_reads(name)
+        || matches!(
+            upper.as_str(),
+            "HTTP_PROXY" | "HTTPS_PROXY" | "NO_PROXY" | "ALL_PROXY" | "FTP_PROXY"
+        )
 }
+
+/// The longest value that goes in the env file: docker reads the file a
+/// line at a time and gives up on a line over 64 KiB.
+const ENV_FILE_VALUE_MAX: usize = 32 * 1024;
 
 /// Letters, digits and underscores.
 pub fn valid_env_name(name: &str) -> bool {
@@ -683,10 +705,12 @@ pub fn valid_env_name(name: &str) -> bool {
 }
 
 /// How an app's settings reach its container without their values ever
-/// being on a command line: `-e NAME` for each, with the value in the
-/// docker client's own environment, which docker passes on as it is (so a
-/// value can span lines). The few names the client itself reads go in
-/// the env file instead.
+/// being on a command line. A value of one line goes in a root-only env
+/// file, so its name never becomes a variable of the docker client, which
+/// runs as root. A value that spans lines (or is too long for a line of
+/// the file) can't go there: it is handed over as `-e NAME` with the value
+/// in the client's own environment, which docker passes on as it is, and
+/// only under a name nothing on the root side reads.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct EnvPlan {
     pub args: Vec<String>,
@@ -720,14 +744,17 @@ pub fn plan_env(env: &BTreeMap<String, String>) -> Result<EnvPlan, Failure> {
                 format!("{name} has a null character in it"),
             ));
         }
-        if is_client_env(name) {
-            if value.contains(['\n', '\r']) {
-                return Err(Failure::new(
-                    "env",
-                    format!("{name} can't span more than one line"),
-                ));
-            }
+        let one_line = !value.contains(['\n', '\r']) && value.len() <= ENV_FILE_VALUE_MAX;
+        if one_line {
             plan.file.insert(name.clone(), value.clone());
+        } else if is_client_env(name) {
+            return Err(Failure::new(
+                "env",
+                format!("{name} can't span more than one line"),
+            )
+            .with_next_step(
+                "Docker and the system read this name themselves, so its value has to be one short line. Use another name for a longer value.",
+            ));
         } else {
             plan.add(name, value);
         }
@@ -1334,6 +1361,8 @@ pub async fn remove_image(tag: &str, progress: &Progress) {
     .await;
 }
 
+/// Brings a Compose stack up from its files. `scale`: one of its services
+/// runs as that many copies, rather than as many as its file says.
 #[allow(clippy::too_many_arguments)]
 pub async fn compose_up(
     dir: &Path,
@@ -1341,6 +1370,7 @@ pub async fn compose_up(
     project: &str,
     env_file: Option<&Path>,
     extra_env: &[(&str, &str)],
+    scale: Option<(&str, u32)>,
     timeout: Duration,
     cancel: &mut watch::Receiver<bool>,
     progress: &Progress,
@@ -1359,6 +1389,10 @@ pub async fn compose_up(
     }
 
     args.extend(["up", "-d", "--build", "--remove-orphans"].map(String::from));
+    if let Some((service, copies)) = scale {
+        args.push("--scale".into());
+        args.push(format!("{service}={copies}"));
+    }
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let env = [builder_env(has_buildx(cancel).await), extra_env].concat();
     let outcome = run_child(
@@ -1378,6 +1412,34 @@ pub async fn compose_up(
     } else {
         Err(failure_from("build", outcome, "docker compose up"))
     }
+}
+
+/// The running containers of one service of a Compose project, as Compose
+/// named them (`serveros-www-web-1`).
+pub async fn compose_service_containers(
+    project: &str,
+    service: &str,
+) -> Result<Vec<String>, String> {
+    let project = format!("label=com.docker.compose.project={project}");
+    let service = format!("label=com.docker.compose.service={service}");
+    let out = docker_output(&[
+        "ps",
+        "--filter",
+        &project,
+        "--filter",
+        &service,
+        "--format",
+        "{{.Names}}",
+    ])
+    .await?;
+    let mut names: Vec<String> = out
+        .lines()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .map(String::from)
+        .collect();
+    names.sort();
+    Ok(names)
 }
 
 /// Where one of a Compose stack's containers is at.
@@ -1797,14 +1859,13 @@ mod tests {
             ("http_proxy", "http://proxy:3128"),
         ]))
         .unwrap();
-        assert_eq!(plan.args, ["-e", "APP_KEY", "-e", "JWT_KEY"]);
-        assert!(plan
-            .client_env
-            .contains(&("JWT_KEY".to_string(), pem.to_string())));
-        // What the docker client reads itself goes in the file instead.
+        // Only a value that spans lines is handed over by name.
+        assert_eq!(plan.args, ["-e", "JWT_KEY"]);
+        assert_eq!(plan.client_env, [("JWT_KEY".to_string(), pem.to_string())]);
+        // The rest, and what the docker client reads itself, is in the file.
         assert_eq!(
             plan.file.keys().collect::<Vec<_>>(),
-            ["DOCKER_HOST", "PATH", "http_proxy"]
+            ["APP_KEY", "DOCKER_HOST", "PATH", "http_proxy"]
         );
 
         let run = RunSpec {
@@ -1828,6 +1889,59 @@ mod tests {
         assert!(plan_env(&env(&[("", "x")])).is_err());
         assert!(plan_env(&env(&[("PATH", "a\nb")])).is_err());
         assert!(plan_env(&env(&[("2FA_SECRET", "x")])).is_ok());
+    }
+
+    #[test]
+    fn a_setting_named_for_the_loader_never_reaches_a_root_process() {
+        // At runtime it still reaches the app, through the file.
+        let plan = plan_env(&env(&[
+            ("LD_PRELOAD", "/usr/lib/libjemalloc.so.2"),
+            ("LD_LIBRARY_PATH", "/app/lib"),
+            ("GLIBC_TUNABLES", "glibc.malloc.arena_max=2"),
+            ("DBUS_SYSTEM_BUS_ADDRESS", "unixexec:path=/tmp/x"),
+            ("GIT_CONFIG_COUNT", "1"),
+        ]))
+        .unwrap();
+        assert!(plan.args.is_empty() && plan.client_env.is_empty());
+        assert_eq!(plan.file.len(), 5);
+        // A value the file can't hold is refused under such a name, never
+        // handed over by name.
+        for name in ["LD_PRELOAD", "ld_audit", "GCONV_PATH", "SYSTEMD_LOG_LEVEL"] {
+            assert!(plan_env(&env(&[(name, "a\nb")])).is_err(), "{name}");
+            let long = "x".repeat(ENV_FILE_VALUE_MAX + 1);
+            assert!(plan_env(&env(&[(name, &long)])).is_err(), "{name}");
+        }
+
+        // A build leaves them out and says so.
+        let settings = BuildSettings::from_args(&env(&[
+            ("LD_PRELOAD", "./x.so"),
+            ("ld_library_path", "."),
+            ("GLIBC_TUNABLES", "x"),
+            ("GCONV_PATH", "."),
+            ("DOCKER_HOST", "tcp://elsewhere:2375"),
+            ("DBUS_SYSTEM_BUS_ADDRESS", "unixexec:path=/tmp/x"),
+            ("GIT_SSH_COMMAND", "./x"),
+            ("NODE_ENV", "production"),
+            ("HTTP_PROXY", "http://proxy:3128"),
+        ]))
+        .unwrap();
+        assert_eq!(settings.names, ["HTTP_PROXY", "NODE_ENV"]);
+        assert_eq!(settings.env.len(), 2);
+        assert_eq!(settings.skipped.len(), 7);
+        let args = build_args(
+            true,
+            "Dockerfile",
+            "serveros/shop:abc",
+            "f00d",
+            true,
+            &DockerfileOptions {
+                target: None,
+                no_cache: false,
+                settings: Some(&settings),
+            },
+        )
+        .join(" ");
+        assert!(!args.contains("LD_") && !args.contains("GLIBC"), "{args}");
     }
 
     #[test]
@@ -1899,14 +2013,18 @@ mod tests {
 
     #[test]
     fn a_release_command_runs_in_a_container_of_its_own() {
-        let plan = plan_env(&env(&[("DATABASE_URL", "postgres://a:b@db/app")])).unwrap();
+        let plan = plan_env(&env(&[
+            ("DATABASE_URL", "postgres://a:b@db/app"),
+            ("JWT_KEY", "one\ntwo"),
+        ]))
+        .unwrap();
         let volumes = vec![("serveros-shop-data".to_string(), "/data".to_string())];
         let run = RunSpec {
             name: &release_container_name("serveros-shop-abc"),
             image: "serveros/shop:abc",
             service: "shop",
             env: &plan,
-            env_file: None,
+            env_file: Some(Path::new("/var/lib/serveros/apps/shop/abc.env")),
             volumes: &volumes,
             network: Some("serveros"),
             log_rotation: true,
@@ -1915,7 +2033,9 @@ mod tests {
         let line = args.join(" ");
         assert!(line.starts_with("create --name serveros-shop-abc-release "));
         assert!(line.contains("-v serveros-shop-data:/data"));
-        assert!(line.contains("-e DATABASE_URL"));
+        assert!(line.contains("-e JWT_KEY"));
+        assert!(line.contains("--env-file /var/lib/serveros/apps/shop/abc.env"));
+        assert!(!line.contains("DATABASE_URL"));
         assert!(!line.contains("postgres://"));
         // Nothing sends it traffic: no port, no name on the network.
         assert!(!line.contains("-p ") && !line.contains("--alias"));
@@ -2020,7 +2140,57 @@ mod tests {
         daemon_protocol::VolumeMount {
             name: name.into(),
             path: path.into(),
+            read_only: false,
         }
+    }
+
+    #[test]
+    fn a_read_only_volume_is_mounted_with_ro_and_still_wins_its_folder() {
+        let declared = vec![
+            ("serveros-shop_assets".to_string(), "/assets".to_string()),
+            ("serveros-shop_cache".to_string(), "/cache".to_string()),
+        ];
+        let own = [
+            daemon_protocol::VolumeMount {
+                read_only: true,
+                ..mount("assets", "/assets/")
+            },
+            mount("uploads", "/uploads"),
+        ];
+        let all = with_app_volumes("shop", declared, &own);
+        assert_eq!(
+            all,
+            [
+                ("serveros-shop_cache".to_string(), "/cache".to_string()),
+                ("serveros-shop-assets".to_string(), "/assets:ro".to_string()),
+                ("serveros-shop-uploads".to_string(), "/uploads".to_string()),
+            ]
+        );
+        let read_only: Vec<bool> = all.iter().map(|(_, p)| read_only(p)).collect();
+        assert_eq!(read_only, [false, true, false]);
+        assert_eq!(folder("/assets:ro"), "/assets");
+        assert_eq!(folder("/uploads"), "/uploads");
+
+        let env = EnvPlan::default();
+        let run = RunSpec {
+            name: "serveros-shop-abc",
+            image: "serveros-shop:abc",
+            service: "shop",
+            env: &env,
+            env_file: None,
+            volumes: &all,
+            network: None,
+            log_rotation: false,
+        };
+        let args = run.common_args();
+        assert!(
+            args.contains(&"serveros-shop-assets:/assets:ro".to_string()),
+            "{args:?}"
+        );
+        assert!(
+            args.contains(&"serveros-shop-uploads:/uploads".to_string()),
+            "{args:?}"
+        );
     }
 
     #[test]

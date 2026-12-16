@@ -136,11 +136,11 @@ impl App {
                     memory_mb: limits.build_memory_mb,
                 },
             },
-            snapshotter: Snapshotter {
-                backups_dir: paths.backups_dir(),
-                disk_high_water_percent: limits.disk_high_water_percent,
-                retention: daemon_backup::DEFAULT_RETENTION,
-            },
+            snapshotter: Snapshotter::new(
+                paths.backups_dir(),
+                limits.disk_high_water_percent,
+                daemon_backup::DEFAULT_RETENTION,
+            ),
             sessions: Sessions::new(
                 std::time::Duration::from_secs(limits.terminal_idle_timeout_secs),
                 false,

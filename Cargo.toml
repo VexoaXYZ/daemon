@@ -23,6 +23,7 @@ members = [
     "crates/daemon-selfupdate",
     "crates/daemon-uninstall",
     "crates/daemon-network",
+    "crates/daemon-machine-clone",
     "crates/release-tool",
     "crates/serveros-gateway",
 ]
@@ -57,6 +58,7 @@ daemon-supervisor = { path = "crates/daemon-supervisor" }
 daemon-selfupdate = { path = "crates/daemon-selfupdate" }
 daemon-uninstall = { path = "crates/daemon-uninstall" }
 daemon-network = { path = "crates/daemon-network" }
+daemon-machine-clone = { path = "crates/daemon-machine-clone" }
 
 anyhow = "1"
 thiserror = "2"
@@ -79,10 +81,10 @@ rcgen = "0.13"
 x509-parser = "0.16"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 # X25519 public keys for WireGuard; already in the tree through ed25519-dalek.
-curve25519-dalek = "4.1"
+curve25519-dalek = "5.1"
 sha2 = "0.10"
 hex = "0.4"
-base64 = "0.22"
+base64 = "0.23"
 rand = "0.8"
 nix = { version = "0.29", features = ["process", "signal", "fs", "user", "term", "poll"] }
 libc = "0.2"

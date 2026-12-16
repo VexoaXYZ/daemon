@@ -6,6 +6,8 @@ pub mod links;
 pub mod logskip;
 pub mod paths;
 pub mod redact;
+#[cfg(unix)]
+pub mod safefs;
 
 pub use buildinfo::BuildInfo;
 pub use config::Config;

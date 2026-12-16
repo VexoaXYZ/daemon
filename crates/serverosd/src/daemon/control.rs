@@ -87,6 +87,8 @@ fn hello(app: &App) -> Hello {
         error_reports: Some(config.error_reports.enabled),
         pinned_version: Some(config.updates.pinned_version.clone()),
         proxy: Some(config.integrations.proxy.name().to_string()),
+        deploy_secrets: Some(true),
+        deploy_secrets_path: Some(true),
     }
 }
 
@@ -202,6 +204,7 @@ async fn backfill(app: &App, link: &Link, from: i64, to: i64) {
                 gap_before,
                 traffic: Vec::new(),
                 traffic_sites: None,
+                other: None,
             }))
             .await;
     }
@@ -279,6 +282,7 @@ async fn dispatch(app: &Arc<App>, inbound: Inbound) {
                         gap_before,
                         traffic: Vec::new(),
                         traffic_sites: None,
+                        other: None,
                     }))
                     .await;
                 }

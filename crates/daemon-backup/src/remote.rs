@@ -71,7 +71,9 @@ pub fn sign_put(
     timestamp: &str,
 ) -> Vec<(String, String)> {
     let date = &timestamp[..8];
-    let host = target.host();
+    // S3 checks the signature against the Host it receives. A URL that
+    // doesn't parse is never sent, so the fallback signs nothing real.
+    let host = daemon_http::host_header(&target.url(key)).unwrap_or_else(|| target.host());
     let canonical_headers =
         format!("host:{host}\nx-amz-content-sha256:{body_sha256}\nx-amz-date:{timestamp}\n");
     let signed_headers = "host;x-amz-content-sha256;x-amz-date";
@@ -186,6 +188,50 @@ mod tests {
                 "20260913T120000Z"
             ),
             headers
+        );
+    }
+
+    #[test]
+    fn signs_the_host_that_is_sent_to_a_custom_port() {
+        let signature = |endpoint: &str| {
+            let target = S3Target {
+                endpoint: endpoint.into(),
+                region: "eu-west-2".into(),
+                bucket: "backups".into(),
+                access_key: "AKIAEXAMPLE".into(),
+                secret_key: "secret".into(),
+                path_style: true,
+            };
+            let key = "app/snap.tar.gz";
+            let headers = sign_put(
+                &target,
+                key,
+                &hex::encode(Sha256::digest(b"")),
+                "20260913T120000Z",
+            );
+            let auth = &headers.last().unwrap().1;
+            (
+                daemon_http::host_header(&target.url(key)).unwrap(),
+                auth.rsplit_once("Signature=").unwrap().1.to_string(),
+            )
+        };
+
+        // Both signatures were worked out outside this code, from the host
+        // named beside them.
+        assert_eq!(
+            signature("s3.example.test:9000"),
+            (
+                "s3.example.test:9000".into(),
+                "53ec8c832d509b49a9335fef24d1ff808df2bde20dad79b8bee0d3bace51a15d".into()
+            )
+        );
+        // A default port written out is not sent, so it is not signed.
+        assert_eq!(
+            signature("s3.example.test:443"),
+            (
+                "s3.example.test".into(),
+                "e655af1fbc3c2d03f71068d17f6f6157ef0b34ee5fb720f21f1e8944dffddd66".into()
+            )
         );
     }
 

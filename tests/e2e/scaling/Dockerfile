@@ -5,7 +5,7 @@
 FROM debian:bookworm
 RUN apt-get update -q \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y -q --no-install-recommends \
-      ca-certificates curl git socat jq procps iproute2 iptables kmod caddy python3 \
+      ca-certificates curl git socat jq procps iproute2 iptables kmod caddy python3 iputils-ping \
  && rm -rf /var/lib/apt/lists/*
 COPY systemctl /usr/local/bin/systemctl
 COPY load.py /usr/local/bin/load.py

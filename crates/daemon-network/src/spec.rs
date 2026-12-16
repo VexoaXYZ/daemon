@@ -264,6 +264,12 @@ pub fn plan(spec: &NetworkSpec) -> Result<Plan, Failure> {
                 entry.target
             ))
         })?;
+        if LOOPBACK_RANGE.contains(*target.ip()) && never_offered(target.port()) {
+            return Err(invalid(format!(
+                "{} can't be offered: that port is how the machine's web server, Docker or ServerOS itself is controlled",
+                entry.target
+            )));
+        }
         expose.push(ExposePlan {
             port: entry.port,
             target,
@@ -320,6 +326,84 @@ fn parse_target(text: &str) -> Option<SocketAddrV4> {
     };
     let allowed = LOOPBACK_RANGE.contains(*target.ip()) || DOCKER_RANGE.contains(*target.ip());
     (allowed && target.port() > 0).then_some(target)
+}
+
+/// Loopback ports no network is ever given, whoever asks: Caddy's admin
+/// API (2019), Docker's API (2375, 2376), and the daemon's own listeners
+/// for the proxy (47019, 47020). Each controls the machine, or every site
+/// on it, with no credential beyond being on loopback.
+const NEVER_OFFERED: &[u16] = &[2019, 2375, 2376, 47019, 47020];
+
+pub fn never_offered(port: u16) -> bool {
+    NEVER_OFFERED.contains(&port)
+}
+
+/// Whether a forwarder may connect to `target` right now. The check when
+/// the job arrives only says the address is on loopback or in Docker's
+/// range; this is what stands between a project's peers and containers
+/// and everything else that listens there.
+///
+/// - On loopback, only a port a Docker container publishes (`published`,
+///   read from Docker a moment ago): a database or an app ServerOS runs.
+///   A service of the machine's own that only listens on loopback (a
+///   proxy's admin API, another database, the daemon) is never reached.
+///   `None` means Docker couldn't be asked, and nothing is let through.
+/// - In Docker's range, only a container's address: one on a bridge of
+///   this machine (`bridges`, each bridge's own address and subnet), and
+///   not the machine's own address on it, which is the machine itself.
+pub fn may_forward(
+    target: SocketAddrV4,
+    published: Option<&[Published]>,
+    bridges: &[(Ipv4Addr, Cidr)],
+) -> bool {
+    let ip = *target.ip();
+    if LOOPBACK_RANGE.contains(ip) {
+        return !never_offered(target.port())
+            && published
+                .is_some_and(|published| published.iter().any(|p| p.covers(ip, target.port())));
+    }
+    DOCKER_RANGE.contains(ip)
+        && bridges.iter().any(|(_, subnet)| subnet.contains(ip))
+        && !bridges.iter().any(|(own, _)| *own == ip)
+}
+
+/// TCP ports of the machine one Docker container publishes: on `ip`
+/// (0.0.0.0 for every address), from `first` to `last`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Published {
+    pub ip: Ipv4Addr,
+    pub first: u16,
+    pub last: u16,
+}
+
+impl Published {
+    fn covers(&self, ip: Ipv4Addr, port: u16) -> bool {
+        (self.ip.is_unspecified() || self.ip == ip) && (self.first..=self.last).contains(&port)
+    }
+
+    /// The TCP ports in one line of `docker ps --format '{{.Ports}}'`:
+    /// `127.0.0.1:20001->3000/tcp, 0.0.0.0:8000-8010->8000-8010/tcp,
+    /// [::]:80->80/tcp, 5432/tcp`. Only IPv4 ones with a host side count.
+    pub fn parse_line(line: &str) -> Vec<Self> {
+        line.split(',')
+            .filter_map(|entry| {
+                let (host, container) = entry.trim().split_once("->")?;
+                if !container.ends_with("/tcp") {
+                    return None;
+                }
+                let (ip, ports) = host.rsplit_once(':')?;
+                let ip: Ipv4Addr = ip.parse().ok()?;
+                let (first, last) = match ports.split_once('-') {
+                    Some((first, last)) => (first.parse().ok()?, last.parse().ok()?),
+                    None => {
+                        let port = ports.parse().ok()?;
+                        (port, port)
+                    }
+                };
+                (first > 0 && first <= last).then_some(Self { ip, first, last })
+            })
+            .collect()
+    }
 }
 
 /// Who may connect to an exposed port: peers on the network, the machine
@@ -495,6 +579,99 @@ mod tests {
         let mut s = spec();
         s.expose[0].target = "172.17.0.4:9000".into();
         assert!(plan(&s).is_ok());
+    }
+
+    #[test]
+    fn ports_that_control_the_machine_are_never_offered() {
+        for port in [2019, 2375, 2376, 47019, 47020] {
+            let mut bad = spec();
+            bad.expose = vec![NetworkExpose {
+                port,
+                target: format!("127.0.0.1:{port}"),
+            }];
+            assert!(plan(&bad).is_err(), "{port}");
+            // Under another port of the network too, and on any loopback
+            // address.
+            bad.expose = vec![NetworkExpose {
+                port: 15000,
+                target: format!("127.0.0.2:{port}"),
+            }];
+            assert!(plan(&bad).is_err(), "{port}");
+        }
+    }
+
+    #[test]
+    fn a_forwarder_only_reaches_what_docker_publishes_or_runs() {
+        let target = |s: &str| s.parse::<SocketAddrV4>().unwrap();
+        let published = Published::parse_line(
+            "127.0.0.1:20001->3000/tcp, 0.0.0.0:8000-8010->8000-8010/tcp, [::]:8000-8010->8000-8010/tcp, 10.0.0.5:9000->9000/tcp, 127.0.0.1:53->53/udp, 6379/tcp, :::443->443/tcp",
+        );
+        assert_eq!(
+            published,
+            [
+                Published {
+                    ip: Ipv4Addr::new(127, 0, 0, 1),
+                    first: 20001,
+                    last: 20001
+                },
+                Published {
+                    ip: Ipv4Addr::UNSPECIFIED,
+                    first: 8000,
+                    last: 8010
+                },
+                Published {
+                    ip: Ipv4Addr::new(10, 0, 0, 5),
+                    first: 9000,
+                    last: 9000
+                },
+            ]
+        );
+        assert!(Published::parse_line("").is_empty());
+        assert!(
+            Published::parse_line("nonsense->x/tcp, 1.2.3.4:0->1/tcp, 1.2.3.4:9-3->1/tcp")
+                .is_empty()
+        );
+
+        let on = |t: &str| may_forward(target(t), Some(&published), &[]);
+        assert!(on("127.0.0.1:20001"));
+        assert!(on("127.0.0.1:8005"));
+        // Loopback services of the machine's own: Caddy's admin API, a
+        // database nobody published, the daemon's listeners.
+        assert!(!on("127.0.0.1:2019"));
+        assert!(!on("127.0.0.1:5432"));
+        assert!(!on("127.0.0.1:47019"));
+        // Published, but not where the target is.
+        assert!(!on("127.0.0.1:9000"));
+        assert!(!on("127.0.0.2:20001"));
+        // UDP and unpublished ports don't count.
+        assert!(!on("127.0.0.1:53"));
+        assert!(!on("127.0.0.1:6379"));
+        // Never one of the control ports, even if a container publishes it.
+        let admin = Published::parse_line("0.0.0.0:2019->2019/tcp");
+        assert!(!may_forward(target("127.0.0.1:2019"), Some(&admin), &[]));
+        // Docker couldn't be asked: nothing.
+        assert!(!may_forward(target("127.0.0.1:20001"), None, &[]));
+
+        // In Docker's range: a container on one of the machine's bridges,
+        // never the machine's own address there, never anything else.
+        let bridges = [
+            (
+                Ipv4Addr::new(172, 17, 0, 1),
+                Cidr::parse("172.17.0.0/16").unwrap(),
+            ),
+            (
+                Ipv4Addr::new(172, 18, 0, 1),
+                Cidr::parse("172.18.0.0/16").unwrap(),
+            ),
+        ];
+        let at = |t: &str| may_forward(target(t), None, &bridges);
+        assert!(at("172.17.0.2:5432"));
+        assert!(at("172.18.0.9:6379"));
+        assert!(!at("172.17.0.1:2375"));
+        assert!(!at("172.18.0.1:5432"));
+        assert!(!at("172.31.0.9:5432"));
+        assert!(!at("10.0.0.5:5432"));
+        assert!(!may_forward(target("172.17.0.2:5432"), None, &[]));
     }
 
     #[test]

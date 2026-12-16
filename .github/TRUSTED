@@ -1,0 +1,10 @@
+# Trusted contributors: people whose work the maintainers know well.
+#
+# A pull request from someone here, or approved by someone here, gets the
+# "ready to merge" label once CI and the CLA pass, so a maintainer can merge
+# it without reading it line by line. Nobody approves their own pull request.
+# Changes under a path in MAINTAINER_PATHS always wait for a maintainer.
+#
+# Being listed gives no access to the repository. Only maintainers merge.
+# Only the copy on main counts. One entry per line: github:username
+github:VexoaXYZ

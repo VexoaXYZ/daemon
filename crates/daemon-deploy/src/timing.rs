@@ -610,15 +610,10 @@ pub async fn apply_fix(
         })?;
     }
     for copy in &fix.copies {
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(copy)
-            .and_then(|_| std::fs::set_permissions(copy, std::fs::Permissions::from_mode(0o640)))
+        // The folder is the server's own user's from here on: a link it
+        // left where a copy goes is never followed.
+        crate::traffic::make_own(copy, owner)
             .map_err(|e| refuse(format!("could not make {}: {e}", copy.display())))?;
-        if let Some((uid, gid)) = owner {
-            let _ = std::os::unix::fs::chown(copy, Some(uid), Some(gid));
-        }
     }
 
     for (n, edit) in fix.edits.iter().enumerate() {
