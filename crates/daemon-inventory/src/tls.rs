@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use daemon_protocol::CertificateInfo;
+use sha2::{Digest, Sha256};
 
 pub fn parse_certificate(pem: &[u8], path: &str) -> Option<CertificateInfo> {
     let der = rustls_pemfile::certs(&mut &pem[..]).next()?.ok()?;
@@ -24,6 +25,7 @@ pub fn parse_certificate(pem: &[u8], path: &str) -> Option<CertificateInfo> {
         .unwrap_or_default();
 
     Some(CertificateInfo {
+        leaf_sha256: format!("{:x}", Sha256::digest(&der)),
         path: path.into(),
         subject: cert.subject().to_string(),
         issuer: cert.issuer().to_string(),
