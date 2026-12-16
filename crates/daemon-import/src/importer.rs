@@ -7,7 +7,7 @@ use daemon_services::adoption::{self, AdoptionPreview};
 use daemon_services::{ManagedService, Registry};
 use daemon_state::State;
 use serde::Serialize;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::enrich::{self, DataDirInfo};
 use crate::history::History;
@@ -23,6 +23,8 @@ pub struct ImportOutcome {
 pub struct Importer {
     state: Arc<State>,
     scanner: Scanner,
+    oom_since: i64,
+    scan_lock: tokio::sync::Mutex<()>,
     pub mounts: Vec<PathBuf>,
 }
 
@@ -31,12 +33,19 @@ impl Importer {
         Self {
             state,
             scanner,
+            // Look back one default discovery interval at startup. Keep the
+            // cutoff fixed so failed inspections cannot age out a new exit.
+            oom_since: time::OffsetDateTime::now_utc().unix_timestamp()
+                - daemon_core::config::DiscoveryConfig::default().interval_secs as i64,
+            scan_lock: tokio::sync::Mutex::new(()),
             mounts: vec![PathBuf::from("/")],
         }
     }
 
     pub async fn scan(&self) -> Result<(InventoryReport, Vec<Event>)> {
-        let mut report = self.scanner.scan().await;
+        // Manual and scheduled discovery share the same event history.
+        let _guard = self.scan_lock.lock().await;
+        let (mut report, docker_listed) = self.scanner.scan_with_docker_status().await;
         let history = History::new(&self.state);
         let previous = history.last_report()?;
         let owners = history.port_owners()?;
@@ -79,8 +88,22 @@ impl Importer {
             }
         }
 
-        let events = daemon_inventory::diff(previous.as_ref(), &report);
+        let (mut events, oom_exits) =
+            history.service_events(previous.as_ref(), &report, docker_listed, self.oom_since)?;
         history.remember_report(&report)?;
+        // Certificate reminders keep their own state; failing to read or save it mustn't
+        // drop the service events of a scan whose report is already saved.
+        match history.certificate_events(&report) {
+            Ok(certificates) => events.extend(certificates),
+            Err(error) => warn!(%error, "couldn't check certificates for expiry"),
+        }
+        // The report is already saved, so failing here would drop this scan's diff events;
+        // an unsaved OOM marker only means the exit is reported once more next scan.
+        if let Some(json) = oom_exits {
+            if let Err(error) = history.remember_oom_exits(&json) {
+                warn!(%error, "couldn't save the reported OOM exits");
+            }
+        }
 
         info!(
             services = report.services.len(),

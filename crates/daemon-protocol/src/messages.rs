@@ -685,6 +685,9 @@ pub struct UnknownListener {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CertificateInfo {
+    /// Local alert identity, independent of the path or chain.
+    #[serde(skip)]
+    pub leaf_sha256: String,
     pub path: String,
     pub subject: String,
     pub issuer: String,

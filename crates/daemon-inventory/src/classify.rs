@@ -427,6 +427,9 @@ pub fn classify(findings: &Findings) -> Classified {
         if !container.image_digests.is_empty() {
             details.insert("image_digests".into(), container.image_digests.join(","));
         }
+        if let Some(at) = &container.oom_killed_at {
+            details.insert("oom_killed_at".into(), at.clone());
+        }
         if let Some(policy) = &container.restart_policy {
             details.insert("restart_policy".into(), policy.clone());
         }

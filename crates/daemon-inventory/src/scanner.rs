@@ -30,6 +30,11 @@ impl Default for Scanner {
 
 impl Scanner {
     pub async fn scan(&self) -> InventoryReport {
+        self.scan_with_docker_status().await.0
+    }
+
+    /// A successful empty listing confirms removals. An unreachable socket does not.
+    pub async fn scan_with_docker_status(&self) -> (InventoryReport, bool) {
         let started = Instant::now();
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
         let mut warnings = Vec::new();
@@ -59,18 +64,18 @@ impl Scanner {
             }
         };
 
-        let (containers, docker_version) = match tokio::time::timeout(
+        let (containers, docker_version, docker_listed) = match tokio::time::timeout(
             per_source,
             docker::discover(&self.docker_socket, Duration::from_secs(5)),
         )
         .await
         {
-            Ok(Some((c, v))) => (c, v),
-            Ok(None) => (Vec::new(), None),
+            Ok(Some((c, v))) => (c, v, true),
+            Ok(None) => (Vec::new(), None, false),
             Err(_) => {
                 complete = false;
                 warnings.push("docker scan overran its budget".into());
-                (Vec::new(), None)
+                (Vec::new(), None, false)
             }
         };
 
@@ -156,7 +161,7 @@ impl Scanner {
             "inventory scan finished"
         );
 
-        report
+        (report, docker_listed)
     }
 }
 
@@ -337,6 +342,29 @@ mod tests {
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].kind, EventKind::PreExisting);
         assert!(events[0].summary.contains("already failed"));
+    }
+
+    #[test]
+    fn docker_oom_exit_keeps_the_exact_finish_time() {
+        let mut container = docker::Container {
+            id: "abcdef123456789".into(),
+            name: "shop".into(),
+            state: "exited".into(),
+            ..Default::default()
+        };
+        docker::apply_inspect(
+            &mut container,
+            include_str!("../../../tests/fixtures/docker-oom.json"),
+        );
+        let findings = Findings {
+            containers: vec![container],
+            ..Default::default()
+        };
+        let services = classify::classify(&findings).services;
+        assert_eq!(
+            services[0].details["oom_killed_at"],
+            "2026-06-01T13:14:15.123456789Z"
+        );
     }
 
     #[test]

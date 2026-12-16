@@ -1,0 +1,9 @@
+{
+  "State": {
+    "Status": "exited",
+    "OOMKilled": true,
+    "ExitCode": 137,
+    "FinishedAt": "2026-06-01T13:14:15.123456789Z"
+  },
+  "HostConfig": {"RestartPolicy": {"Name": "no"}}
+}
