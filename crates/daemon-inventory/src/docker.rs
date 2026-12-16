@@ -19,6 +19,7 @@ pub struct Container {
     pub state: String,
     pub status: String,
     pub ports: Vec<u16>,
+    pub oom_killed_at: Option<String>,
     pub restart_policy: Option<String>,
     pub compose_project: Option<String>,
     pub compose_service: Option<String>,
@@ -120,6 +121,7 @@ pub fn parse_containers(body: &str) -> Result<Vec<Container>, serde_json::Error>
                 state: c.state,
                 status: c.status,
                 ports,
+                oom_killed_at: None,
                 restart_policy: None,
                 labels: c.labels,
                 created: c.created,
@@ -146,12 +148,28 @@ pub fn parse_image_digests(
 }
 
 pub fn parse_restart_policy(body: &str) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let mut container = Container::default();
+    apply_inspect(&mut container, body);
+    container.restart_policy
+}
 
-    value
+pub(crate) fn apply_inspect(container: &mut Container, body: &str) {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return;
+    };
+
+    container.restart_policy = value
         .pointer("/HostConfig/RestartPolicy/Name")
         .and_then(|v| v.as_str())
-        .map(str::to_string)
+        .map(str::to_string);
+
+    let state = &value["State"];
+    if state["OOMKilled"] == true && (state["Running"] != true || state["Restarting"] == true) {
+        container.oom_killed_at = state["FinishedAt"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+    }
 }
 
 pub fn parse_version(body: &str) -> Option<String> {
@@ -315,7 +333,7 @@ pub async fn discover(
         )
         .await
         {
-            container.restart_policy = parse_restart_policy(&body);
+            apply_inspect(container, &body);
         }
     }
 
@@ -365,6 +383,16 @@ mod tests {
         let digests = parse_image_digests(images).unwrap();
         assert_eq!(digests["sha256:111"], vec!["postgres@sha256:aaa"]);
         assert!(digests["sha256:222"].is_empty());
+    }
+
+    #[test]
+    fn exit_code_137_alone_does_not_mean_oom() {
+        let mut container = Container::default();
+        apply_inspect(
+            &mut container,
+            r#"{"State":{"ExitCode":137,"OOMKilled":false,"FinishedAt":"2026-06-01T13:14:15Z"}}"#,
+        );
+        assert_eq!(container.oom_killed_at, None);
     }
 
     #[test]

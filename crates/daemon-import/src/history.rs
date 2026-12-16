@@ -1,11 +1,13 @@
 use std::collections::BTreeMap;
 
-use daemon_protocol::InventoryReport;
+use daemon_protocol::{Event, EventKind, InventoryReport, Severity};
 use daemon_state::State;
 
 use crate::Result;
 
 const LAST_REPORT: &str = "import.last_report";
+const CERTIFICATE_ALERTS: &str = "import.certificate_alerts";
+const DAY: i64 = 24 * 60 * 60;
 const PORT_OWNERS: &str = "import.port_owners";
 
 pub struct History<'a> {
@@ -38,6 +40,65 @@ impl<'a> History<'a> {
             .kv_set(PORT_OWNERS, &serde_json::to_string(&owners)?)?;
 
         Ok(())
+    }
+
+    pub(crate) fn certificate_events(&self, report: &InventoryReport) -> Result<Vec<Event>> {
+        let now = report.scanned_at;
+        // Keep the expiry and last alert per path across restarts and incomplete scans.
+        let mut alerts: BTreeMap<String, (i64, i64)> = self
+            .state
+            .kv_get(CERTIFICATE_ALERTS)?
+            .map(|json| serde_json::from_str(&json))
+            .transpose()?
+            .unwrap_or_default();
+        let previous_count = alerts.len();
+        alerts.retain(|_, (_, raised)| now.saturating_sub(*raised) < DAY);
+        let mut events = Vec::new();
+        for cert in &report.certificates {
+            let remaining = cert.not_after.saturating_sub(now);
+            if remaining > 14 * DAY {
+                alerts.remove(&cert.path);
+                continue;
+            }
+            if alerts
+                .get(&cert.path)
+                .is_some_and(|(expiry, _)| *expiry == cert.not_after)
+            {
+                continue;
+            }
+            alerts.insert(cert.path.clone(), (cert.not_after, now));
+            let name = cert
+                .names
+                .first()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&cert.path);
+            let expired = remaining <= 0;
+            events.push(Event {
+                kind: EventKind::CertificateExpiring,
+                severity: if expired {
+                    Severity::Critical
+                } else {
+                    Severity::Warning
+                },
+                summary: if expired {
+                    format!("The certificate for {name} has expired")
+                } else {
+                    format!("The certificate for {name} expires within 14 days")
+                },
+                detail: Some(cert.path.clone()),
+                service: None,
+                data: BTreeMap::from([
+                    ("path".into(), cert.path.clone()),
+                    ("not_after".into(), cert.not_after.to_string()),
+                ]),
+                suggested_action: Some("Check certificate renewal.".into()),
+            });
+        }
+        if !events.is_empty() || alerts.len() != previous_count {
+            self.state
+                .kv_set(CERTIFICATE_ALERTS, &serde_json::to_string(&alerts)?)?;
+        }
+        Ok(events)
     }
 
     pub fn port_owners(&self) -> Result<BTreeMap<u16, String>> {
@@ -86,6 +147,51 @@ mod tests {
             warnings: vec![],
             firewall: None,
         }
+    }
+
+    #[test]
+    fn certificate_alerts_survive_missing_scans_and_repeat_after_a_day() {
+        let state = State::in_memory().unwrap();
+        let history = History::new(&state);
+        let mut scan = report("web", 443);
+        let cert = daemon_protocol::CertificateInfo {
+            path: "/a.pem".into(),
+            subject: String::new(),
+            issuer: String::new(),
+            not_after: scan.scanned_at + 14 * DAY,
+            names: vec!["shop.test".into()],
+            renewal: None,
+        };
+        scan.certificates.push(cert.clone());
+        scan.certificates.push(daemon_protocol::CertificateInfo {
+            path: "/b.pem".into(),
+            not_after: scan.scanned_at,
+            ..cert
+        });
+        let events = history.certificate_events(&scan).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].kind, EventKind::CertificateExpiring);
+        assert_eq!(events[0].severity, Severity::Warning);
+        assert!(events[0].summary.contains("shop.test"));
+        assert_eq!(events[1].severity, Severity::Critical);
+        assert_eq!(events[1].data["path"], "/b.pem");
+        assert_eq!(events[1].data["not_after"], "1");
+        history.certificate_events(&report("web", 443)).unwrap();
+        scan.scanned_at += DAY - 1;
+        assert!(History::new(&state)
+            .certificate_events(&scan)
+            .unwrap()
+            .is_empty());
+        scan.scanned_at += 1;
+        assert_eq!(history.certificate_events(&scan).unwrap().len(), 2);
+
+        scan.certificates[1].not_after = scan.scanned_at + 14 * DAY + 1;
+        assert!(history.certificate_events(&scan).unwrap().is_empty());
+        scan.scanned_at += 1;
+        let renewed = history.certificate_events(&scan).unwrap();
+        assert_eq!(renewed.len(), 1);
+        assert_eq!(renewed[0].severity, Severity::Warning);
+        assert_eq!(renewed[0].data["path"], "/b.pem");
     }
 
     #[test]

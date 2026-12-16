@@ -23,6 +23,7 @@ pub struct ImportOutcome {
 pub struct Importer {
     state: Arc<State>,
     scanner: Scanner,
+    scan_lock: tokio::sync::Mutex<()>,
     pub mounts: Vec<PathBuf>,
 }
 
@@ -31,11 +32,14 @@ impl Importer {
         Self {
             state,
             scanner,
+            scan_lock: tokio::sync::Mutex::new(()),
             mounts: vec![PathBuf::from("/")],
         }
     }
 
     pub async fn scan(&self) -> Result<(InventoryReport, Vec<Event>)> {
+        // Manual and scheduled discovery share the same event history.
+        let _guard = self.scan_lock.lock().await;
         let mut report = self.scanner.scan().await;
         let history = History::new(&self.state);
         let previous = history.last_report()?;
@@ -79,8 +83,9 @@ impl Importer {
             }
         }
 
-        let events = daemon_inventory::diff(previous.as_ref(), &report);
+        let mut events = daemon_inventory::diff(previous.as_ref(), &report);
         history.remember_report(&report)?;
+        events.extend(history.certificate_events(&report)?);
 
         info!(
             services = report.services.len(),
