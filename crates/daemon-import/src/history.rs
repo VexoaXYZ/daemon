@@ -5,6 +5,7 @@ use daemon_state::State;
 
 use crate::Result;
 
+const OOM_EXITS: &str = "import.oom_exits";
 const LAST_REPORT: &str = "import.last_report";
 const CERTIFICATE_ALERTS: &str = "import.certificate_alerts";
 const DAY: i64 = 24 * 60 * 60;
@@ -42,9 +43,71 @@ impl<'a> History<'a> {
         Ok(())
     }
 
+    pub(crate) fn service_events(
+        &self,
+        previous: Option<&InventoryReport>,
+        current: &InventoryReport,
+        docker_listed: bool,
+        oom_since: i64,
+    ) -> Result<Vec<Event>> {
+        let mut events = daemon_inventory::diff(previous, current);
+        if !docker_listed {
+            return Ok(events);
+        }
+
+        // Docker keeps OOMKilled set until restart. An inspect failure leaves
+        // the container in the listing, so retain its last reported exit.
+        let mut reported: BTreeMap<String, String> = self
+            .state
+            .kv_get(OOM_EXITS)?
+            .map(|json| serde_json::from_str(&json))
+            .transpose()?
+            .unwrap_or_default();
+        let previous_count = reported.len();
+        let mut present = std::collections::BTreeSet::new();
+        let mut changed = false;
+        for service in &current.services {
+            if !service.key.starts_with("docker:") {
+                continue;
+            }
+            present.insert(&service.key);
+            let Some(at) = service.details.get("oom_killed_at") else {
+                continue;
+            };
+            if reported.get(&service.key) == Some(at) {
+                continue;
+            }
+            let recent =
+                time::OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339)
+                    .is_ok_and(|t| t.unix_timestamp() >= oom_since);
+            if !recent {
+                continue;
+            }
+            reported.insert(service.key.clone(), at.clone());
+            changed = true;
+            events.push(Event {
+                kind: EventKind::OomKill,
+                severity: Severity::Critical,
+                summary: format!("{} was killed because it ran out of memory", service.name),
+                detail: None,
+                service: Some(service.key.clone()),
+                data: BTreeMap::from([("finished_at".into(), at.clone())]),
+                suggested_action: Some(
+                    "Check the container's memory limit and the machine's memory usage.".into(),
+                ),
+            });
+        }
+        reported.retain(|key, _| present.contains(key));
+        if changed || reported.len() != previous_count {
+            self.state
+                .kv_set(OOM_EXITS, &serde_json::to_string(&reported)?)?;
+        }
+        Ok(events)
+    }
+
     pub(crate) fn certificate_events(&self, report: &InventoryReport) -> Result<Vec<Event>> {
         let now = report.scanned_at;
-        // Keep the expiry and last alert per path across restarts and incomplete scans.
+        // Keep the expiry and last alert per leaf across restarts and incomplete scans.
         let mut alerts: BTreeMap<String, (i64, i64)> = self
             .state
             .kv_get(CERTIFICATE_ALERTS)?
@@ -57,16 +120,16 @@ impl<'a> History<'a> {
         for cert in &report.certificates {
             let remaining = cert.not_after.saturating_sub(now);
             if remaining > 14 * DAY {
-                alerts.remove(&cert.path);
+                alerts.remove(&cert.leaf_sha256);
                 continue;
             }
             if alerts
-                .get(&cert.path)
+                .get(&cert.leaf_sha256)
                 .is_some_and(|(expiry, _)| *expiry == cert.not_after)
             {
                 continue;
             }
-            alerts.insert(cert.path.clone(), (cert.not_after, now));
+            alerts.insert(cert.leaf_sha256.clone(), (cert.not_after, now));
             let name = cert
                 .names
                 .first()
@@ -149,12 +212,108 @@ mod tests {
         }
     }
 
+    fn docker_report() -> InventoryReport {
+        let mut scan = report("shop", 8080);
+        scan.scanned_at = 1_780_319_700;
+        let service = &mut scan.services[0];
+        service.key = "docker:abcdef123456".into();
+        service.manager = ServiceManager::Docker;
+        service.status = ServiceStatus::Restarting;
+        service.details.insert(
+            "oom_killed_at".into(),
+            "2026-06-01T13:14:15.123456789Z".into(),
+        );
+        scan
+    }
+
+    #[test]
+    fn recent_oom_survives_failed_inspects_and_unavailable_docker() {
+        let state = State::in_memory().unwrap();
+        let history = History::new(&state);
+        let scan = docker_report();
+        let mut failed = scan.clone();
+        failed.services[0].details.clear();
+        let mut missing = scan.clone();
+        missing.services.clear();
+        let count = |previous, current: &InventoryReport, listed| {
+            history
+                .service_events(previous, current, listed, 1_780_319_600)
+                .unwrap()
+                .iter()
+                .filter(|e| e.kind == EventKind::OomKill)
+                .count()
+        };
+        assert!(history
+            .service_events(None, &scan, true, scan.scanned_at)
+            .unwrap()
+            .is_empty());
+        assert_eq!(count(None, &scan, true), 1);
+        assert_eq!(count(Some(&scan), &failed, true), 0);
+        assert_eq!(count(Some(&failed), &scan, true), 0);
+        assert_eq!(count(Some(&scan), &missing, false), 0);
+        assert_eq!(count(Some(&missing), &scan, true), 0);
+        assert_eq!(count(Some(&scan), &missing, true), 0);
+        assert_eq!(count(Some(&missing), &failed, true), 0);
+        assert_eq!(count(Some(&failed), &scan, true), 1);
+        let mut later = scan.clone();
+        later.services[0]
+            .details
+            .insert("oom_killed_at".into(), "2026-06-01T13:15:00Z".into());
+        assert_eq!(count(Some(&scan), &later, true), 1);
+    }
+
+    #[test]
+    fn oom_also_reports_a_restart_loop() {
+        let state = State::in_memory().unwrap();
+        let mut before = docker_report();
+        before.scanned_at -= 60;
+        before.services[0].status = ServiceStatus::Running;
+        before.services[0].details.clear();
+        let events = History::new(&state)
+            .service_events(Some(&before), &docker_report(), true, before.scanned_at)
+            .unwrap();
+        let oom = events
+            .iter()
+            .find(|e| e.kind == EventKind::OomKill)
+            .unwrap();
+        assert_eq!(oom.severity, Severity::Critical);
+        assert_eq!(oom.service.as_deref(), Some("docker:abcdef123456"));
+        assert!(oom.summary.contains("shop"));
+        assert!(events.iter().any(|e| e.kind == EventKind::RestartLoop));
+    }
+
+    #[test]
+    fn certificate_alerts_follow_the_leaf_across_paths() {
+        let state = State::in_memory().unwrap();
+        let history = History::new(&state);
+        let mut scan = report("shop", 443);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["shop.test".into()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let pem = cert.pem();
+        let parse = daemon_inventory::tls::parse_certificate;
+        let leaf = parse(pem.as_bytes(), "/cert.pem").unwrap();
+        scan.scanned_at = leaf.not_after - DAY;
+        scan.certificates = vec![
+            leaf,
+            parse(format!("{pem}{pem}").as_bytes(), "/fullchain.pem").unwrap(),
+        ];
+        let events = history.certificate_events(&scan).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].data["path"], "/cert.pem");
+        scan.certificates.remove(0);
+        assert!(history.certificate_events(&scan).unwrap().is_empty());
+    }
+
     #[test]
     fn certificate_alerts_survive_missing_scans_and_repeat_after_a_day() {
         let state = State::in_memory().unwrap();
         let history = History::new(&state);
         let mut scan = report("web", 443);
         let cert = daemon_protocol::CertificateInfo {
+            leaf_sha256: "a".into(),
             path: "/a.pem".into(),
             subject: String::new(),
             issuer: String::new(),
@@ -164,6 +323,7 @@ mod tests {
         };
         scan.certificates.push(cert.clone());
         scan.certificates.push(daemon_protocol::CertificateInfo {
+            leaf_sha256: "b".into(),
             path: "/b.pem".into(),
             not_after: scan.scanned_at,
             ..cert

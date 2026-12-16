@@ -30,6 +30,11 @@ impl Default for Scanner {
 
 impl Scanner {
     pub async fn scan(&self) -> InventoryReport {
+        self.scan_with_docker_status().await.0
+    }
+
+    /// A successful empty listing confirms removals. An unreachable socket does not.
+    pub async fn scan_with_docker_status(&self) -> (InventoryReport, bool) {
         let started = Instant::now();
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
         let mut warnings = Vec::new();
@@ -59,18 +64,18 @@ impl Scanner {
             }
         };
 
-        let (containers, docker_version) = match tokio::time::timeout(
+        let (containers, docker_version, docker_listed) = match tokio::time::timeout(
             per_source,
             docker::discover(&self.docker_socket, Duration::from_secs(5)),
         )
         .await
         {
-            Ok(Some((c, v))) => (c, v),
-            Ok(None) => (Vec::new(), None),
+            Ok(Some((c, v))) => (c, v, true),
+            Ok(None) => (Vec::new(), None, false),
             Err(_) => {
                 complete = false;
                 warnings.push("docker scan overran its budget".into());
-                (Vec::new(), None)
+                (Vec::new(), None, false)
             }
         };
 
@@ -156,7 +161,7 @@ impl Scanner {
             "inventory scan finished"
         );
 
-        report
+        (report, docker_listed)
     }
 }
 
@@ -180,29 +185,6 @@ pub fn diff(previous: Option<&InventoryReport>, current: &InventoryReport) -> Ve
         .collect();
 
     for (key, service) in &after {
-        // Docker keeps OOMKilled set until the next start. FinishedAt distinguishes
-        // two kills even when the intervening restart fell between scans.
-        if let (Some(previous), Some(at)) = (previous, service.details.get("oom_killed_at")) {
-            let old = before.get(key).and_then(|s| s.details.get("oom_killed_at"));
-            let recent =
-                time::OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339)
-                    .is_ok_and(|t| t.unix_timestamp() >= previous.scanned_at);
-            if old != Some(at) && (old.is_some() || recent) {
-                events.push(Event {
-                    kind: EventKind::OomKill,
-                    severity: Severity::Critical,
-                    summary: format!("{} was killed because it ran out of memory", service.name),
-                    detail: None,
-                    service: Some(service.key.clone()),
-                    data: BTreeMap::from([("finished_at".into(), at.clone())]),
-                    suggested_action: Some(
-                        "Check the container's memory limit and the machine's memory usage.".into(),
-                    ),
-                });
-                continue;
-            }
-        }
-
         match before.get(key) {
             None if previous.is_some() => events.push(Event {
                 kind: EventKind::ServiceDiscovered,
@@ -363,7 +345,7 @@ mod tests {
     }
 
     #[test]
-    fn reports_each_docker_oom_exit_once_even_if_a_restart_was_missed() {
+    fn docker_oom_exit_keeps_the_exact_finish_time() {
         let mut container = docker::Container {
             id: "abcdef123456789".into(),
             name: "shop".into(),
@@ -378,28 +360,11 @@ mod tests {
             containers: vec![container],
             ..Default::default()
         };
-        let mut after = report(classify::classify(&findings).services);
-        let before = report(vec![service("docker:abcdef123456", ServiceStatus::Running)]);
-        let events = diff(Some(&before), &after);
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].kind, EventKind::OomKill);
-        assert_eq!(events[0].severity, Severity::Critical);
-        assert_eq!(events[0].service.as_deref(), Some("docker:abcdef123456"));
-        assert!(events[0].summary.contains("shop"));
-        assert!(diff(None, &after).is_empty());
-        assert!(diff(Some(&after), &after).is_empty());
-
-        let first = after.clone();
-        after.services[0]
-            .details
-            .insert("oom_killed_at".into(), "2026-06-01T13:15:00Z".into());
-        assert_eq!(diff(Some(&first), &after)[0].kind, EventKind::OomKill);
-
-        let mut gap = report(vec![]);
-        gap.scanned_at = 1_800_000_000;
-        assert!(diff(Some(&gap), &after)
-            .iter()
-            .all(|e| e.kind != EventKind::OomKill));
+        let services = classify::classify(&findings).services;
+        assert_eq!(
+            services[0].details["oom_killed_at"],
+            "2026-06-01T13:14:15.123456789Z"
+        );
     }
 
     #[test]

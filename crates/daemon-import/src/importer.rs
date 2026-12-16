@@ -23,6 +23,7 @@ pub struct ImportOutcome {
 pub struct Importer {
     state: Arc<State>,
     scanner: Scanner,
+    oom_since: i64,
     scan_lock: tokio::sync::Mutex<()>,
     pub mounts: Vec<PathBuf>,
 }
@@ -32,6 +33,10 @@ impl Importer {
         Self {
             state,
             scanner,
+            // Look back one default discovery interval at startup. Keep the
+            // cutoff fixed so failed inspections cannot age out a new exit.
+            oom_since: time::OffsetDateTime::now_utc().unix_timestamp()
+                - daemon_core::config::DiscoveryConfig::default().interval_secs as i64,
             scan_lock: tokio::sync::Mutex::new(()),
             mounts: vec![PathBuf::from("/")],
         }
@@ -40,7 +45,7 @@ impl Importer {
     pub async fn scan(&self) -> Result<(InventoryReport, Vec<Event>)> {
         // Manual and scheduled discovery share the same event history.
         let _guard = self.scan_lock.lock().await;
-        let mut report = self.scanner.scan().await;
+        let (mut report, docker_listed) = self.scanner.scan_with_docker_status().await;
         let history = History::new(&self.state);
         let previous = history.last_report()?;
         let owners = history.port_owners()?;
@@ -83,7 +88,8 @@ impl Importer {
             }
         }
 
-        let mut events = daemon_inventory::diff(previous.as_ref(), &report);
+        let mut events =
+            history.service_events(previous.as_ref(), &report, docker_listed, self.oom_since)?;
         history.remember_report(&report)?;
         events.extend(history.certificate_events(&report)?);
 
