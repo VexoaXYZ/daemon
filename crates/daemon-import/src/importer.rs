@@ -91,7 +91,12 @@ impl Importer {
         let (mut events, oom_exits) =
             history.service_events(previous.as_ref(), &report, docker_listed, self.oom_since)?;
         history.remember_report(&report)?;
-        events.extend(history.certificate_events(&report)?);
+        // Certificate reminders keep their own state; failing to read or save it mustn't
+        // drop the service events of a scan whose report is already saved.
+        match history.certificate_events(&report) {
+            Ok(certificates) => events.extend(certificates),
+            Err(error) => warn!(%error, "couldn't check certificates for expiry"),
+        }
         // The report is already saved, so failing here would drop this scan's diff events;
         // an unsaved OOM marker only means the exit is reported once more next scan.
         if let Some(json) = oom_exits {
